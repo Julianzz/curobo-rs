@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Typed errors for scene construction, mutation, and distance queries.
+//! Typed errors for scene and mesh construction, mutation, and distance queries.
 
 use crate::storage::{ObstacleHandle, ObstacleType};
 
@@ -55,5 +55,55 @@ pub enum SceneError {
     VoxelOverflow {
         /// Name of the overflowing field.
         field: &'static str,
+    },
+}
+
+/// Failure while loading a triangle mesh.
+#[derive(Debug, thiserror::Error)]
+pub enum MeshError {
+    /// The mesh has no vertices or no triangles.
+    #[error("mesh has no triangles")]
+    Empty,
+    /// An OBJ line could not be parsed.
+    #[error("OBJ line {line} is malformed: {detail}")]
+    ObjSyntax {
+        /// One-based OBJ line number.
+        line: usize,
+        /// What was wrong with the line.
+        detail: &'static str,
+    },
+    /// A face references a vertex that does not exist.
+    #[error("face {face} references vertex {index} but the mesh has {vertex_count} vertices")]
+    IndexOutOfBounds {
+        /// Index of the failing face.
+        face: usize,
+        /// Vertex index as written in the face (OBJ 1-based, or negative).
+        index: i64,
+        /// Vertices defined when the face was parsed.
+        vertex_count: usize,
+    },
+    /// A face has more vertices than the supported triangle and quad cases.
+    #[error("face {face} has {vertices} vertices; only triangles and quads are supported")]
+    UnsupportedFace {
+        /// Index of the failing face.
+        face: usize,
+        /// Vertex count of the face.
+        vertices: usize,
+    },
+    /// A mesh coordinate was NaN or infinite.
+    #[error("{field} is not finite: {value}")]
+    NonFinite {
+        /// Name of the offending value.
+        field: &'static str,
+        /// Offending value.
+        value: f32,
+    },
+    /// A mesh file could not be read.
+    #[error("failed to read mesh file {path}: {message}")]
+    Io {
+        /// Path supplied by the caller.
+        path: String,
+        /// Underlying I/O error message.
+        message: String,
     },
 }

@@ -1,0 +1,934 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Triangle meshes with a deterministic BVH and CPU distance queries.
+//!
+//! A [`TriangleMesh`] owns `f32` vertices, triangle indices, and a bounding
+//! volume hierarchy built once when the mesh is constructed. The query surface
+//! mirrors the Warp mesh queries cuRobo runs on device
+//! (`wp.mesh_query_point`, `wp.mesh_query_ray`):
+//!
+//! * [`TriangleMesh::closest_point`] returns the nearest surface point,
+//! * [`TriangleMesh::signed_distance`] is negative inside the surface and
+//!   positive outside it, with the sign taken from a ray-parity containment
+//!   test,
+//! * [`TriangleMesh::ray`] returns the nearest surface hit along a ray.
+//!
+//! Everything here runs on the CPU with `f32` math. There is no Warp, Python,
+//! or GPU runtime dependency, and no double-precision value is computed or
+//! stored.
+//!
+//! # Determinism
+//!
+//! The BVH build is reproducible: every split sorts the current triangle range
+//! by `(centroid on the widest centroid axis, triangle index)` and splits it at
+//! the median, so a given vertex list and triangle list always produce the same
+//! node array and the same leaf order ([`TriangleMesh::bvh_triangle_order`]).
+//! No hash map, thread pool, or order-dependent floating-point reduction takes
+//! part.
+//!
+//! # Conventions
+//!
+//! * Vertices, query points, distances, and ray parameters are `f32` meters in
+//!   the mesh frame.
+//! * The signed-distance sign assumes a closed surface. The containment test
+//!   counts the intersections of a fixed non-axis-aligned ray with the triangle
+//!   set, so the odd-count region is "inside". An open mesh (for example the
+//!   Franka collision meshes) has no well-defined interior; its sign is only
+//!   meaningful outside the opened surface. This matches the cuRobo mesh SDF,
+//!   whose sign comes from the Warp ray-parity containment test.
+//! * A degenerate triangle, defined by Warp's sliver test
+//!   `|cross(b - a, c - a)| < 1e-6 * (|b - a|^2 + |c - a|^2 + |c - b|^2)`, is
+//!   queried as its longest edge, and a triangle whose vertices all coincide is
+//!   a single point. Such a triangle never registers a ray hit. No query
+//!   panics, and every distance query on a non-empty mesh returns a value.
+//! * [`TriangleMesh::signed_distance_clamped`] mirrors the cuRobo `max_dist`
+//!   contract: when the nearest surface point is farther than `max_distance`
+//!   it returns `max_distance` (positive, as Warp's "not found" path does),
+//!   even for a point deep inside the mesh.
+
+use std::fs;
+use std::path::Path;
+
+use curobo_types::Vec3;
+
+use crate::error::MeshError;
+
+/// Maximum number of triangles stored in one BVH leaf, matching Warp's
+/// `WARP_BVH_LEAF_SIZE`.
+const LEAF_SIZE: usize = 4;
+
+/// Maximum BVH depth. A node reached at this depth becomes a leaf even when it
+/// holds more than [`LEAF_SIZE`] triangles, which bounds the query stack.
+const MAX_DEPTH: usize = 64;
+
+/// Depth-first query stack. A node at [`MAX_DEPTH`] is a leaf, so a traversal
+/// holds at most one pending sibling per level.
+const STACK_SIZE: usize = MAX_DEPTH + 2;
+
+/// Warp's sliver threshold `|cross| / (|e0|^2 + |e1|^2 + |e2|^2)`.
+const SLIVER_RATIO: f32 = 1.0e-6;
+
+/// Query ray for the containment (inside/outside) test.
+///
+/// The components are deliberately not axis-aligned, so an axis-aligned facet
+/// or grid of the mesh is not parallel to the ray.
+const CONTAINMENT_DIRECTION: [f32; 3] = [0.438_241_66, 0.906_311_8, 0.024_577_85];
+
+/// Distance below which the signed-distance gradient is reported as zero,
+/// matching the `1e-8` guard in `wp_mesh_query.py`.
+const GRADIENT_EPS: f32 = 1.0e-8;
+
+/// Nearest point on a mesh surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosestPoint {
+    /// Closest surface point in the mesh frame.
+    pub point: Vec3,
+    /// Distance from the query point to [`ClosestPoint::point`], in meters.
+    pub distance: f32,
+    /// Index of the triangle that contains [`ClosestPoint::point`].
+    pub triangle: usize,
+}
+
+/// Nearest surface hit of a ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayHit {
+    /// Ray parameter `t` in meters: `point = origin + t * direction`.
+    pub distance: f32,
+    /// Hit position in the mesh frame.
+    pub point: Vec3,
+    /// Index of the hit triangle.
+    pub triangle: usize,
+    /// Barycentric weights `[w, u, v]` of the hit inside the triangle.
+    pub barycentric: [f32; 3],
+}
+
+/// Axis-aligned bounding box over `f32` meters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aabb {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl Aabb {
+    /// Empty box that absorbs the first point it is extended with.
+    const EMPTY: Self = Self {
+        min: [f32::INFINITY; 3],
+        max: [f32::NEG_INFINITY; 3],
+    };
+
+    fn from_point(point: Vec3) -> Self {
+        let position = point.to_array();
+        Self {
+            min: position,
+            max: position,
+        }
+    }
+
+    fn extend(&mut self, point: Vec3) {
+        let position = point.to_array();
+        for ((minimum, maximum), value) in
+            self.min.iter_mut().zip(self.max.iter_mut()).zip(position)
+        {
+            *minimum = (*minimum).min(value);
+            *maximum = (*maximum).max(value);
+        }
+    }
+
+    fn union(&mut self, other: Self) {
+        let other = other.min.iter().zip(other.max.iter());
+        for ((minimum, maximum), (other_minimum, other_maximum)) in
+            self.min.iter_mut().zip(self.max.iter_mut()).zip(other)
+        {
+            *minimum = (*minimum).min(*other_minimum);
+            *maximum = (*maximum).max(*other_maximum);
+        }
+    }
+
+    fn distance_squared(&self, point: Vec3) -> f32 {
+        let position = point.to_array();
+        let mut total = 0.0;
+        for ((minimum, maximum), value) in self.min.iter().zip(self.max.iter()).zip(position) {
+            let below = minimum - value;
+            let above = value - maximum;
+            let gap = below.max(above).max(0.0);
+            total += gap * gap;
+        }
+        total
+    }
+
+    fn contains(&self, point: Vec3) -> bool {
+        let position = point.to_array();
+        (0..3).all(|axis| position[axis] >= self.min[axis] && position[axis] <= self.max[axis])
+    }
+
+    fn extent(&self, axis: usize) -> f32 {
+        self.max[axis] - self.min[axis]
+    }
+
+    /// Whether `origin + t * direction` can touch this box for `t` in
+    /// `[0, t_max]`.
+    fn hit_by_ray(&self, origin: Vec3, direction: Vec3, t_max: f32) -> bool {
+        let start = origin.to_array();
+        let step = direction.to_array();
+        let mut t_start = 0.0f32;
+        let mut t_end = t_max;
+        for axis in 0..3 {
+            let inverse = 1.0 / step[axis];
+            let first = (self.min[axis] - start[axis]) * inverse;
+            let second = (self.max[axis] - start[axis]) * inverse;
+            let (near, far) = if first <= second {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            t_start = t_start.max(near);
+            t_end = t_end.min(far);
+            if t_start > t_end {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One BVH node: a leaf when [`BvhNode::count`] is non-zero, else an interior
+/// node with two children.
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    bounds: Aabb,
+    /// First position in [`Bvh::order`] for a leaf.
+    start: u32,
+    /// Triangles in the leaf; zero marks an interior node.
+    count: u32,
+    left: u32,
+    right: u32,
+}
+
+/// Bounding volume hierarchy over triangle indices.
+#[derive(Clone, Debug)]
+struct Bvh {
+    /// Depth-first node array; node 0 is the root.
+    nodes: Vec<BvhNode>,
+    /// Triangle indices in leaf order.
+    order: Vec<u32>,
+}
+
+impl Bvh {
+    fn build(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Self {
+        let count = triangles.len();
+        let mut centroids = Vec::with_capacity(count);
+        let mut bounds = Vec::with_capacity(count);
+        for indices in triangles {
+            let corners = corners(vertices, indices);
+            centroids.push((corners[0] + corners[1] + corners[2]) * (1.0 / 3.0));
+            let mut triangle_bounds = Aabb::from_point(corners[0]);
+            triangle_bounds.extend(corners[1]);
+            triangle_bounds.extend(corners[2]);
+            bounds.push(triangle_bounds);
+        }
+        let mut bvh = Self {
+            nodes: Vec::new(),
+            order: (0..count as u32).collect(),
+        };
+        bvh.build_node(0, count, 0, &centroids, &bounds);
+        bvh
+    }
+
+    fn build_node(
+        &mut self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        centroids: &[Vec3],
+        bounds: &[Aabb],
+    ) -> u32 {
+        let index = self.nodes.len() as u32;
+        self.nodes.push(BvhNode {
+            bounds: Aabb::EMPTY,
+            start: 0,
+            count: 0,
+            left: 0,
+            right: 0,
+        });
+
+        let mut node_bounds = Aabb::EMPTY;
+        for position in start..end {
+            node_bounds.union(bounds[self.order[position] as usize]);
+        }
+
+        let count = end - start;
+        if count <= LEAF_SIZE || depth == MAX_DEPTH {
+            self.nodes[index as usize] = BvhNode {
+                bounds: node_bounds,
+                start: start as u32,
+                count: count as u32,
+                left: 0,
+                right: 0,
+            };
+            return index;
+        }
+
+        let mut centroid_bounds = Aabb::EMPTY;
+        for position in start..end {
+            centroid_bounds.extend(centroids[self.order[position] as usize]);
+        }
+        let mut axis = 0;
+        let mut widest = centroid_bounds.extent(0);
+        for candidate in 1..3 {
+            let extent = centroid_bounds.extent(candidate);
+            if extent > widest {
+                axis = candidate;
+                widest = extent;
+            }
+        }
+
+        // Total order: centroid on the split axis, then triangle index. The
+        // index tie-break makes the permutation independent of the sort
+        // algorithm and of coincident centroids.
+        self.order[start..end].sort_unstable_by(|first, second| {
+            let first_centroid = centroids[*first as usize].to_array()[axis];
+            let second_centroid = centroids[*second as usize].to_array()[axis];
+            first_centroid
+                .total_cmp(&second_centroid)
+                .then(first.cmp(second))
+        });
+
+        let middle = start + count / 2;
+        let left = self.build_node(start, middle, depth + 1, centroids, bounds);
+        let right = self.build_node(middle, end, depth + 1, centroids, bounds);
+        self.nodes[index as usize] = BvhNode {
+            bounds: node_bounds,
+            start: 0,
+            count: 0,
+            left,
+            right,
+        };
+        index
+    }
+}
+
+/// Triangle mesh with a deterministic BVH.
+///
+/// Build it with [`TriangleMesh::from_triangles`], [`TriangleMesh::from_obj_str`],
+/// or [`TriangleMesh::from_obj_file`]; each query then walks the same BVH, so a
+/// mesh is constructed once and queried many times.
+#[derive(Clone, Debug)]
+pub struct TriangleMesh {
+    vertices: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    bounds: Aabb,
+    bvh: Bvh,
+}
+
+impl TriangleMesh {
+    /// Build a mesh from vertices and triangle indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::Empty`] when there are no vertices or no triangles,
+    /// and [`MeshError::IndexOutOfBounds`] when a triangle references a vertex
+    /// that does not exist.
+    pub fn from_triangles(
+        vertices: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+    ) -> Result<Self, MeshError> {
+        if vertices.is_empty() || triangles.is_empty() {
+            return Err(MeshError::Empty);
+        }
+        for (face, indices) in triangles.iter().enumerate() {
+            for &index in indices {
+                if index as usize >= vertices.len() {
+                    return Err(MeshError::IndexOutOfBounds {
+                        face,
+                        index: i64::from(index),
+                        vertex_count: vertices.len(),
+                    });
+                }
+            }
+        }
+
+        let mut bounds = Aabb::from_point(vertices[0]);
+        for vertex in &vertices[1..] {
+            bounds.extend(*vertex);
+        }
+        let bvh = Bvh::build(&vertices, &triangles);
+        Ok(Self {
+            vertices,
+            triangles,
+            bounds,
+            bvh,
+        })
+    }
+
+    /// Load a Wavefront OBJ mesh held in `text`.
+    ///
+    /// `v` lines define vertices, `f` lines define triangles or quads, and every
+    /// other line is ignored. Quad faces are split with the cuRobo
+    /// `triangulate_quads_kernel` rule: of the two diagonals, the one whose two
+    /// triangles agree better on their normal (`dot(n_a1, n_a2)` against
+    /// `dot(n_b1, n_b2)`) wins, with the second diagonal as the tie-break.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::Empty`] for a file with no triangle faces,
+    /// [`MeshError::ObjSyntax`] for a malformed number or face token,
+    /// [`MeshError::IndexOutOfBounds`] for a face index outside the vertices
+    /// defined so far, and [`MeshError::UnsupportedFace`] for a face with more
+    /// than four vertices.
+    pub fn from_obj_str(text: &str) -> Result<Self, MeshError> {
+        let mut vertices: Vec<Vec3> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+
+        for (offset, line) in text.lines().enumerate() {
+            let line_number = offset + 1;
+            let mut tokens = line.split_whitespace();
+            let Some(keyword) = tokens.next() else {
+                continue;
+            };
+            match keyword {
+                "v" => vertices.push(parse_obj_vertex(&mut tokens, line_number)?),
+                "f" => parse_obj_face(&mut tokens, line_number, &vertices, &mut triangles)?,
+                _ => {}
+            }
+        }
+
+        Self::from_triangles(vertices, triangles)
+    }
+
+    /// Load a Wavefront OBJ mesh from a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::Io`] when the file cannot be read, and every error
+    /// [`TriangleMesh::from_obj_str`] can return.
+    pub fn from_obj_file(path: impl AsRef<Path>) -> Result<Self, MeshError> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path).map_err(|error| MeshError::Io {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        Self::from_obj_str(&text)
+    }
+
+    /// Number of vertices.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    /// Mesh bounds as `[[min_x, min_y, min_z], [max_x, max_y, max_z]]`.
+    pub fn bounds(&self) -> [[f32; 3]; 2] {
+        [self.bounds.min, self.bounds.max]
+    }
+
+    /// Number of BVH nodes.
+    pub fn bvh_node_count(&self) -> usize {
+        self.bvh.nodes.len()
+    }
+
+    /// Corners of triangle `index`, or `None` when the index is out of range.
+    pub fn triangle(&self, index: usize) -> Option<[Vec3; 3]> {
+        self.triangles
+            .get(index)
+            .map(|indices| corners(&self.vertices, indices))
+    }
+
+    /// Triangle indices in the deterministic BVH leaf order.
+    ///
+    /// Two meshes built from the same vertices and triangle indices report the
+    /// same slice.
+    pub fn bvh_triangle_order(&self) -> &[u32] {
+        &self.bvh.order
+    }
+
+    /// Nearest surface point to `point`.
+    ///
+    /// Ties keep the triangle that the traversal reaches first; the seed is
+    /// triangle 0, so the answer is deterministic.
+    pub fn closest_point(&self, point: Vec3) -> ClosestPoint {
+        let mut nearest = {
+            let corners = self.corners(0);
+            let candidate = closest_point_on_triangle(point, corners[0], corners[1], corners[2]);
+            let offset = candidate - point;
+            (offset.norm_squared(), candidate, 0usize)
+        };
+
+        let mut stack = [0u32; STACK_SIZE];
+        let mut depth = 0;
+        stack[depth] = 0;
+        depth += 1;
+        while depth > 0 {
+            depth -= 1;
+            let node = self.bvh.nodes[stack[depth] as usize];
+            if node.bounds.distance_squared(point) >= nearest.0 {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for position in node.start..end {
+                    let index = self.bvh.order[position as usize];
+                    let corners = self.corners(index);
+                    let candidate =
+                        closest_point_on_triangle(point, corners[0], corners[1], corners[2]);
+                    let offset = candidate - point;
+                    let squared = offset.norm_squared();
+                    if squared < nearest.0 {
+                        nearest = (squared, candidate, index as usize);
+                    }
+                }
+                continue;
+            }
+
+            let left = self.bvh.nodes[node.left as usize];
+            let right = self.bvh.nodes[node.right as usize];
+            let left_squared = left.bounds.distance_squared(point);
+            let right_squared = right.bounds.distance_squared(point);
+            // Push the farther child first so the nearer one is visited first.
+            let (near, near_squared, far, far_squared) = if left_squared <= right_squared {
+                (node.left, left_squared, node.right, right_squared)
+            } else {
+                (node.right, right_squared, node.left, left_squared)
+            };
+            if far_squared <= nearest.0 {
+                stack[depth] = far;
+                depth += 1;
+            }
+            if near_squared <= nearest.0 {
+                stack[depth] = near;
+                depth += 1;
+            }
+        }
+
+        ClosestPoint {
+            point: nearest.1,
+            distance: nearest.0.sqrt(),
+            triangle: nearest.2,
+        }
+    }
+
+    /// Signed distance to the surface: negative inside, positive outside.
+    ///
+    /// The sign comes from [`TriangleMesh::contains`], which assumes a closed
+    /// surface.
+    pub fn signed_distance(&self, point: Vec3) -> f32 {
+        let closest = self.closest_point(point);
+        if self.contains(point) {
+            -closest.distance
+        } else {
+            closest.distance
+        }
+    }
+
+    /// Signed distance, clamped to `max_distance` in the cuRobo sense.
+    ///
+    /// When the nearest surface point is farther than `max_distance` the value
+    /// is `max_distance` (positive), mirroring the Warp "not found within
+    /// `max_dist`" result that `compute_local_sdf` substitutes. A NaN or
+    /// negative `max_distance` is returned unchanged.
+    pub fn signed_distance_clamped(&self, point: Vec3, max_distance: f32) -> f32 {
+        if max_distance.is_nan() || max_distance < 0.0 {
+            return max_distance;
+        }
+        let closest = self.closest_point(point);
+        if closest.distance > max_distance {
+            return max_distance;
+        }
+        if self.contains(point) {
+            -closest.distance
+        } else {
+            closest.distance
+        }
+    }
+
+    /// Signed distance and its gradient, mirroring `compute_local_sdf_with_grad`.
+    ///
+    /// The gradient `d(signed_distance)/d(point)` points toward increasing
+    /// distance (outward) and is zero when the query point lies within
+    /// `1e-8` meters of the surface.
+    pub fn signed_distance_with_gradient(&self, point: Vec3) -> (f32, Vec3) {
+        let closest = self.closest_point(point);
+        let sign = if self.contains(point) { -1.0 } else { 1.0 };
+        let gradient = if closest.distance > GRADIENT_EPS {
+            (point - closest.point) * (sign / closest.distance)
+        } else {
+            Vec3::ZERO
+        };
+        (sign * closest.distance, gradient)
+    }
+
+    /// Whether `point` is inside the surface.
+    ///
+    /// Inside means an odd number of crossings of a fixed ray from `point`
+    /// through the triangle set. A point outside the mesh bounds is outside
+    /// without a traversal, and a crossing exactly at `point` is not counted,
+    /// so a point on the surface reports a distance of zero of either sign.
+    pub fn contains(&self, point: Vec3) -> bool {
+        if !self.bounds.contains(point) {
+            return false;
+        }
+        let direction = Vec3::from_array(CONTAINMENT_DIRECTION).unwrap_or(Vec3::X);
+        self.crossings(point, direction) % 2 == 1
+    }
+
+    /// Nearest surface hit along `origin + t * direction` for `t` in
+    /// `[0, max_distance]`.
+    ///
+    /// `direction` is normalized internally, so `max_distance`, the returned
+    /// [`RayHit::distance`], and [`RayHit::point`] are in meters. Triangles are
+    /// hit from both sides, a zero-length direction or a negative
+    /// `max_distance` yields `None`, and a degenerate triangle is never hit.
+    /// Ties keep the smallest parameter, then the first triangle reached in the
+    /// deterministic traversal.
+    pub fn ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RayHit> {
+        let Ok(direction) = direction.normalized() else {
+            return None;
+        };
+        if max_distance.is_nan() || max_distance < 0.0 {
+            return None;
+        }
+
+        let mut nearest: Option<(f32, u32, [f32; 3])> = None;
+        let mut stack = [0u32; STACK_SIZE];
+        let mut depth = 0;
+        stack[depth] = 0;
+        depth += 1;
+        while depth > 0 {
+            depth -= 1;
+            let node = self.bvh.nodes[stack[depth] as usize];
+            let limit = nearest.map_or(max_distance, |hit| hit.0.min(max_distance));
+            if !node.bounds.hit_by_ray(origin, direction, limit) {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for position in node.start..end {
+                    let index = self.bvh.order[position as usize];
+                    let corners = self.corners(index);
+                    let Some((parameter, barycentric)) =
+                        ray_triangle(origin, direction, corners[0], corners[1], corners[2])
+                    else {
+                        continue;
+                    };
+                    if parameter > max_distance {
+                        continue;
+                    }
+                    if nearest.is_none_or(|hit| parameter < hit.0) {
+                        nearest = Some((parameter, index, barycentric));
+                    }
+                }
+                continue;
+            }
+
+            let left = self.bvh.nodes[node.left as usize];
+            let right = self.bvh.nodes[node.right as usize];
+            let limit = nearest.map_or(max_distance, |hit| hit.0.min(max_distance));
+            let left_hit = left.bounds.hit_by_ray(origin, direction, limit);
+            let right_hit = right.bounds.hit_by_ray(origin, direction, limit);
+            // Push the farther child first so the nearer one is visited first.
+            let left_squared = if left_hit {
+                left.bounds.distance_squared(origin)
+            } else {
+                f32::INFINITY
+            };
+            let right_squared = if right_hit {
+                right.bounds.distance_squared(origin)
+            } else {
+                f32::INFINITY
+            };
+            let (near, near_hit, far, far_hit) = if left_squared <= right_squared {
+                (node.left, left_hit, node.right, right_hit)
+            } else {
+                (node.right, right_hit, node.left, left_hit)
+            };
+            if far_hit {
+                stack[depth] = far;
+                depth += 1;
+            }
+            if near_hit {
+                stack[depth] = near;
+                depth += 1;
+            }
+        }
+
+        nearest.map(|(parameter, triangle, barycentric)| RayHit {
+            distance: parameter,
+            point: origin + direction * parameter,
+            triangle: triangle as usize,
+            barycentric,
+        })
+    }
+
+    fn corners(&self, index: u32) -> [Vec3; 3] {
+        corners(&self.vertices, &self.triangles[index as usize])
+    }
+
+    fn crossings(&self, origin: Vec3, direction: Vec3) -> u32 {
+        let mut count = 0u32;
+        let mut stack = [0u32; STACK_SIZE];
+        let mut depth = 0;
+        stack[depth] = 0;
+        depth += 1;
+        while depth > 0 {
+            depth -= 1;
+            let node = self.bvh.nodes[stack[depth] as usize];
+            if !node.bounds.hit_by_ray(origin, direction, f32::INFINITY) {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for position in node.start..end {
+                    let index = self.bvh.order[position as usize];
+                    let corners = self.corners(index);
+                    if let Some((parameter, _)) =
+                        ray_triangle(origin, direction, corners[0], corners[1], corners[2])
+                        && parameter > 0.0
+                    {
+                        count += 1;
+                    }
+                }
+                continue;
+            }
+            stack[depth] = node.left;
+            depth += 1;
+            stack[depth] = node.right;
+            depth += 1;
+        }
+        count
+    }
+}
+
+fn corners(vertices: &[Vec3], indices: &[u32; 3]) -> [Vec3; 3] {
+    [
+        vertices[indices[0] as usize],
+        vertices[indices[1] as usize],
+        vertices[indices[2] as usize],
+    ]
+}
+
+/// Whether the triangle is below Warp's sliver threshold.
+fn is_sliver(edge0: Vec3, edge1: Vec3, edge2: Vec3) -> bool {
+    let scale = edge0.norm_squared() + edge1.norm_squared() + edge2.norm_squared();
+    if scale == 0.0 {
+        return true;
+    }
+    edge0.cross(edge1).norm() < SLIVER_RATIO * scale
+}
+
+fn closest_point_on_edge(point: Vec3, start: Vec3, end: Vec3) -> Vec3 {
+    let edge = end - start;
+    let length_squared = edge.norm_squared();
+    if length_squared == 0.0 {
+        return start;
+    }
+    let parameter = ((point - start).dot(edge) / length_squared).clamp(0.0, 1.0);
+    start + edge * parameter
+}
+
+fn closest_point_on_longest_edge(point: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let mut longest = (b - a).norm_squared();
+    let mut best = (a, b);
+    let ac = (c - a).norm_squared();
+    if ac > longest {
+        longest = ac;
+        best = (a, c);
+    }
+    if (c - b).norm_squared() > longest {
+        best = (b, c);
+    }
+    closest_point_on_edge(point, best.0, best.1)
+}
+
+/// Closest point on a triangle, with the degenerate cases mapped to the
+/// triangle's longest edge and a fully collapsed triangle mapped to its vertex.
+fn closest_point_on_triangle(point: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let bc = c - b;
+    if is_sliver(ab, ac, bc) {
+        return closest_point_on_longest_edge(point, a, b, c);
+    }
+
+    // Ericson, Real-Time Collision Detection: which Voronoi region of the
+    // triangle contains the projection of the query point.
+    let ap = point - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = point - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+
+    let cp = point - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + bc * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+
+    let denominator = va + vb + vc;
+    if !denominator.is_finite() || denominator <= 0.0 {
+        return closest_point_on_longest_edge(point, a, b, c);
+    }
+    let inverse = 1.0 / denominator;
+    a + ab * (vb * inverse) + ac * (vc * inverse)
+}
+
+/// Möller-Trumbore intersection of the ray `origin + t * direction`.
+///
+/// Returns the parameter and barycentric weights `[w, u, v]` for `t >= 0`. The
+/// direction is assumed to be normalized by the caller.
+fn ray_triangle(
+    origin: Vec3,
+    direction: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+) -> Option<(f32, [f32; 3])> {
+    let edge1 = b - a;
+    let edge2 = c - a;
+    let pvec = direction.cross(edge2);
+    let determinant = edge1.dot(pvec);
+    if determinant == 0.0 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let tvec = origin - a;
+    let u = tvec.dot(pvec) * inverse;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(edge1);
+    let v = direction.dot(qvec) * inverse;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let parameter = edge2.dot(qvec) * inverse;
+    if !parameter.is_finite() || parameter < 0.0 {
+        return None;
+    }
+    Some((parameter, [1.0 - u - v, u, v]))
+}
+
+fn parse_obj_vertex<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    line: usize,
+) -> Result<Vec3, MeshError> {
+    let mut components = [0.0f32; 3];
+    for component in &mut components {
+        let Some(token) = tokens.next() else {
+            return Err(MeshError::ObjSyntax {
+                line,
+                detail: "vertex needs three coordinates",
+            });
+        };
+        *component = token.parse::<f32>().map_err(|_| MeshError::ObjSyntax {
+            line,
+            detail: "vertex coordinate is not a number",
+        })?;
+    }
+    match Vec3::from_array(components) {
+        Ok(vertex) => Ok(vertex),
+        Err(error) => Err(match error {
+            curobo_types::MathError::NonFinite { value, .. } => MeshError::NonFinite {
+                field: "OBJ vertex",
+                value,
+            },
+            _ => MeshError::NonFinite {
+                field: "OBJ vertex",
+                value: f32::NAN,
+            },
+        }),
+    }
+}
+
+fn parse_obj_face<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    line: usize,
+    vertices: &[Vec3],
+    triangles: &mut Vec<[u32; 3]>,
+) -> Result<(), MeshError> {
+    let face = triangles.len();
+    let mut indices: Vec<u32> = Vec::new();
+    for token in tokens {
+        let position = token.split('/').next().unwrap_or_default();
+        let index = position.parse::<i64>().map_err(|_| MeshError::ObjSyntax {
+            line,
+            detail: "face vertex index is not an integer",
+        })?;
+        let resolved = if index < 0 {
+            vertices.len() as i64 + index
+        } else {
+            index - 1
+        };
+        if resolved < 0 || resolved >= vertices.len() as i64 {
+            return Err(MeshError::IndexOutOfBounds {
+                face,
+                index,
+                vertex_count: vertices.len(),
+            });
+        }
+        indices.push(resolved as u32);
+    }
+
+    match indices.len() {
+        3 => triangles.push([indices[0], indices[1], indices[2]]),
+        4 => {
+            let corners = [
+                vertices[indices[0] as usize],
+                vertices[indices[1] as usize],
+                vertices[indices[2] as usize],
+                vertices[indices[3] as usize],
+            ];
+            let first_a = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            let first_b = (corners[2] - corners[0]).cross(corners[3] - corners[0]);
+            let second_a = (corners[3] - corners[1]).cross(corners[0] - corners[1]);
+            let second_b = (corners[2] - corners[1]).cross(corners[3] - corners[1]);
+            let first = unit_or_zero(first_a).dot(unit_or_zero(first_b));
+            let second = unit_or_zero(second_a).dot(unit_or_zero(second_b));
+            if first > second {
+                triangles.push([indices[0], indices[1], indices[2]]);
+                triangles.push([indices[0], indices[2], indices[3]]);
+            } else {
+                triangles.push([indices[1], indices[3], indices[0]]);
+                triangles.push([indices[1], indices[2], indices[3]]);
+            }
+        }
+        count => {
+            return Err(MeshError::UnsupportedFace {
+                face,
+                vertices: count,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unit_or_zero(vector: Vec3) -> Vec3 {
+    vector.normalized().unwrap_or(Vec3::ZERO)
+}

@@ -13,6 +13,13 @@ expressions, so no Python or CUDA runtime is needed.
 convention (`sample_voxel_sdf_with_grad`) on analytic grids. It shares no code
 with the Rust implementation; the Rust crate is compared against it because the
 committed `primitive_sdf` fixture has no voxel-grid case.
+
+`mesh_queries.json` holds the mesh golden: closest points, distances, and signed
+distances from `trimesh`'s independent proximity query, and ray hits from a
+NumPy Moeller-Trumbore loop over every triangle. The signed distance is negated
+to cuRobo's convention (negative inside); `trimesh` reports the opposite sign.
+For the closed unit cube the dump also checks the mesh result against the
+analytic box SDF before writing.
 """
 
 import argparse
@@ -21,12 +28,21 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
+import trimesh
 
 REPO = Path(__file__).resolve().parents[5]
 PYTHON_GEOM = REPO / "curobo/_src/geom"
+TESTS = Path(__file__).resolve().parents[1]
+MESH_FIXTURES = TESTS / "fixtures"
+FRANKA_MESH_SOURCE = REPO / "curobo/content/assets/robot/franka_description/meshes/collision/link1.obj"
 VOXEL_MAX_DISTANCE = 100.0
+MESH_SEED = 20261121
+FRANKA_QUERY_COUNT = 10_000
+CUBE_QUERY_COUNT = 3_000
+RAY_COUNT = 300
 
 
 def sha256(path: Path) -> str:
@@ -231,6 +247,349 @@ def voxel_cases() -> list[dict[str, object]]:
     return cases
 
 
+def f32(value: float) -> float:
+    """Nine significant digits, finer than f32 and shorter than the exact f64 value."""
+    return float(f"{float(value):.9g}")
+
+
+def f32_list(values: np.ndarray) -> list[float]:
+    return [f32(value) for value in np.asarray(values, dtype=np.float64)]
+
+
+def f32_rows(values: np.ndarray) -> list[list[float]]:
+    return [[f32(component) for component in row] for row in np.asarray(values, dtype=np.float64)]
+
+
+def read_obj_triangles(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read `v` and triangular `f` lines in file order, without any mesh library."""
+    vertices: list[list[float]] = []
+    faces: list[list[int]] = []
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "v":
+            vertices.append([float(component) for component in parts[1:4]])
+        elif parts[0] == "f":
+            indices = [int(token.split("/")[0]) - 1 for token in parts[1:]]
+            if len(indices) != 3:
+                raise SystemExit(f"{path} has a non-triangle face; this dump reads triangles only")
+            faces.append(indices)
+    return np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def mesh_proximity(vertices: np.ndarray, faces: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """trimesh's independent proximity query, converted to cuRobo's sign convention."""
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    query = trimesh.proximity.ProximityQuery(mesh)
+    closest, distance, _triangle = query.on_surface(points)
+    signed = -query.signed_distance(points)
+    return np.asarray(closest), np.asarray(distance), np.asarray(signed)
+
+
+def triangle_distances(vertices: np.ndarray, faces: np.ndarray, point: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact distance and closest point for every triangle, by Voronoi region."""
+    a = vertices[faces[:, 0]]
+    b = vertices[faces[:, 1]]
+    c = vertices[faces[:, 2]]
+    ab = b - a
+    ac = c - a
+    ap = point - a
+    d1 = np.einsum("ij,ij->i", ab, ap)
+    d2 = np.einsum("ij,ij->i", ac, ap)
+    bp = point - b
+    d3 = np.einsum("ij,ij->i", ab, bp)
+    d4 = np.einsum("ij,ij->i", ac, bp)
+    cp = point - c
+    d5 = np.einsum("ij,ij->i", ab, cp)
+    d6 = np.einsum("ij,ij->i", ac, cp)
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+
+    denominator = va + vb + vc
+    inverse = np.where(denominator != 0.0, 1.0 / np.where(denominator != 0.0, denominator, 1.0), 0.0)
+    closest = a + ab * (vb * inverse)[:, None] + ac * (vc * inverse)[:, None]
+
+    ab_denominator = d1 - d3
+    ab_edge = a + ab * np.where(ab_denominator != 0.0, d1 / np.where(ab_denominator != 0.0, ab_denominator, 1.0), 0.0)[:, None]
+    ac_denominator = d2 - d6
+    ac_edge = a + ac * np.where(ac_denominator != 0.0, d2 / np.where(ac_denominator != 0.0, ac_denominator, 1.0), 0.0)[:, None]
+    bc_denominator = (d4 - d3) + (d5 - d6)
+    bc_fraction = np.where(bc_denominator != 0.0, (d4 - d3) / np.where(bc_denominator != 0.0, bc_denominator, 1.0), 0.0)
+    bc_edge = b + (c - b) * bc_fraction[:, None]
+
+    closest = np.where(((va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0))[:, None], bc_edge, closest)
+    closest = np.where(((vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0))[:, None], ac_edge, closest)
+    closest = np.where(((d6 >= 0.0) & (d5 <= d6))[:, None], c, closest)
+    closest = np.where(((vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0))[:, None], ab_edge, closest)
+    closest = np.where(((d3 >= 0.0) & (d4 <= d3))[:, None], b, closest)
+    closest = np.where(((d1 <= 0.0) & (d2 <= 0.0))[:, None], a, closest)
+    return np.linalg.norm(closest - point, axis=1), closest
+
+
+def closest_golden(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    make_points: Callable[[int], np.ndarray],
+    wanted: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact closest points, cross-checked against trimesh, without near-ties.
+
+    A query whose two nearest triangles are within 0.1 mm would make the closest
+    point ambiguous, and trimesh tends to snap to its own candidate there, so
+    those queries are dropped and more are sampled.
+    """
+    points: list[np.ndarray] = []
+    closest_points: list[np.ndarray] = []
+    distances: list[float] = []
+    signed_distances: list[float] = []
+    for _ in range(50):
+        if len(points) >= wanted:
+            break
+        batch = make_points(wanted)
+        trimesh_closest, trimesh_distance, trimesh_signed = mesh_proximity(vertices, faces, batch)
+        for index, point in enumerate(batch):
+            distance, exact = triangle_distances(vertices, faces, point)
+            order = np.argsort(distance)
+            if len(order) > 1 and distance[order[1]] - distance[order[0]] < 1.0e-4:
+                continue
+            best = distance[order[0]]
+            if abs(best - float(trimesh_distance[index])) > 1.0e-7:
+                raise SystemExit(f"trimesh distance {trimesh_distance[index]} disagrees with exact {best}")
+            if np.linalg.norm(exact[order[0]] - trimesh_closest[index]) > 1.0e-6:
+                raise SystemExit("trimesh closest point disagrees with exact geometry")
+            if abs(abs(float(trimesh_signed[index])) - best) > 1.0e-7:
+                raise SystemExit("trimesh signed distance magnitude disagrees with exact distance")
+            points.append(point)
+            closest_points.append(exact[order[0]])
+            distances.append(float(best))
+            signed_distances.append(float(np.sign(float(trimesh_signed[index]))) * best)
+            if len(points) >= wanted:
+                break
+    if len(points) < wanted:
+        raise SystemExit(f"only {len(points)} unambiguous queries found, needed {wanted}")
+    return (
+        np.stack(points),
+        np.stack(closest_points),
+        np.asarray(distances),
+        np.asarray(signed_distances),
+    )
+
+
+def uniform_points(bounds_min: np.ndarray, bounds_max: np.ndarray, count: int, rng: np.random.Generator) -> np.ndarray:
+    return bounds_min + rng.random((count, 3)) * (bounds_max - bounds_min)
+
+
+def near_surface_points(vertices: np.ndarray, faces: np.ndarray, count: int, rng: np.random.Generator) -> np.ndarray:
+    """Surface samples pushed 0.5--20 mm along a random direction."""
+    corners = vertices[faces]
+    face_index = rng.integers(0, len(faces), size=count)
+    barycentric = rng.random((count, 2))
+    outside = barycentric.sum(axis=1) > 1.0
+    barycentric[outside] = 1.0 - barycentric[outside]
+    a = corners[face_index, 0]
+    b = corners[face_index, 1]
+    c = corners[face_index, 2]
+    surface = a + (b - a) * barycentric[:, :1] + (c - a) * barycentric[:, 1:]
+    direction = rng.normal(size=(count, 3))
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    offset = rng.uniform(0.0005, 0.02, size=(count, 1))
+    return surface + direction * offset
+
+
+def analytic_box_distance(points: np.ndarray, half: float = 0.5) -> np.ndarray:
+    """Exact signed distance to the closed cube, used to validate the oracle."""
+    separated = np.abs(points) - half
+    outside = np.linalg.norm(np.maximum(separated, 0.0), axis=1)
+    inside = np.minimum(separated.max(axis=1), 0.0)
+    return outside + inside
+
+
+def mesh_ray_hits(vertices: np.ndarray, faces: np.ndarray, origin: np.ndarray, direction: np.ndarray) -> list[tuple[float, int, tuple[float, float, float]]]:
+    """NumPy Moeller-Trumbore over every triangle, sorted by ray parameter."""
+    a = vertices[faces[:, 0]]
+    b = vertices[faces[:, 1]]
+    c = vertices[faces[:, 2]]
+    edge1 = b - a
+    edge2 = c - a
+    pvec = np.cross(direction, edge2)
+    determinant = np.einsum("ij,ij->i", edge1, pvec)
+    hits = []
+    for index in np.nonzero(determinant != 0.0)[0]:
+        inverse = 1.0 / determinant[index]
+        tvec = origin - a[index]
+        u = float(tvec @ pvec[index]) * inverse
+        if u < 0.0 or u > 1.0:
+            continue
+        qvec = np.cross(tvec, edge1[index])
+        v = float(qvec @ direction) * inverse
+        if v < 0.0 or u + v > 1.0:
+            continue
+        t = float(edge2[index] @ qvec) * inverse
+        if t < 0.0:
+            continue
+        hits.append((t, int(index), (1.0 - u - v, u, v)))
+    hits.sort()
+    return hits
+
+
+def mesh_ray_cases(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    count: int,
+    rng: np.random.Generator,
+    center: np.ndarray,
+    spread: float,
+    miss_fraction: float,
+) -> dict[str, object]:
+    """Rays that hit the surface unambiguously, plus a few recorded misses."""
+    required_misses = max(8, count // 20)
+    origins: list[np.ndarray] = []
+    directions: list[np.ndarray] = []
+    distances: list[float | None] = []
+    points: list[np.ndarray | None] = []
+    triangles: list[int] = []
+    accepted = 0
+    misses = 0
+    for _ in range(count * 200):
+        if accepted >= count and misses >= required_misses:
+            break
+        origin = center + rng.uniform(-spread, spread, size=3)
+        target = center + rng.uniform(-spread, spread, size=3)
+        direction = target - origin
+        length = float(np.linalg.norm(direction))
+        if length < 1.0e-6:
+            continue
+        direction = direction / length
+        if rng.random() < miss_fraction:
+            direction = -direction
+        hits = mesh_ray_hits(vertices, faces, origin, direction)
+        if hits:
+            best_t, best_face, barycentric = hits[0]
+            if accepted >= count or best_t < 1.0e-3 or min(barycentric) < 5.0e-3:
+                continue
+            if len(hits) > 1 and hits[1][0] - best_t < 1.0e-3:
+                continue
+            accepted += 1
+            origins.append(origin)
+            directions.append(direction)
+            distances.append(best_t)
+            points.append(origin + direction * best_t)
+            triangles.append(best_face)
+        else:
+            if misses >= required_misses:
+                continue
+            misses += 1
+            origins.append(origin)
+            directions.append(direction)
+            distances.append(None)
+            points.append(None)
+            triangles.append(-1)
+    if accepted < count:
+        raise SystemExit(f"only {accepted} unambiguous rays found, needed {count}")
+    return {
+        "origins": f32_rows(np.stack(origins)),
+        "directions": f32_rows(np.stack(directions)),
+        "distance": [None if value is None else f32(value) for value in distances],
+        "points": [None if value is None else [f32(component) for component in value] for value in points],
+        "triangles": triangles,
+    }
+
+
+def mesh_cases() -> dict[str, object]:
+    """Mesh closest-point, signed-distance, and ray goldens for the crate fixtures."""
+    fixture = MESH_FIXTURES / "franka_link1.obj"
+    if sha256(fixture) != sha256(FRANKA_MESH_SOURCE):
+        raise SystemExit(f"{fixture} is not the repository Franka link1 mesh")
+    rng = np.random.default_rng(MESH_SEED)
+
+    franka_vertices, franka_faces = read_obj_triangles(fixture)
+    franka_min = franka_vertices.min(axis=0)
+    franka_max = franka_vertices.max(axis=0)
+
+    def franka_points(count: int) -> np.ndarray:
+        surface_count = count * 3 // 10
+        return np.concatenate(
+            [
+                uniform_points(franka_min - 0.06, franka_max + 0.06, count - surface_count, rng),
+                near_surface_points(franka_vertices, franka_faces, surface_count, rng),
+            ],
+            axis=0,
+        )
+
+    franka_queries, franka_closest, franka_distance, _ = closest_golden(
+        franka_vertices, franka_faces, franka_points, FRANKA_QUERY_COUNT
+    )
+
+    cube_vertices, cube_faces = read_obj_triangles(MESH_FIXTURES / "unit_cube.obj")
+
+    def cube_points(count: int) -> np.ndarray:
+        return uniform_points(np.full(3, -0.95), np.full(3, 0.95), count, rng)
+
+    cube_queries, cube_closest, cube_distance, cube_signed = closest_golden(
+        cube_vertices, cube_faces, cube_points, CUBE_QUERY_COUNT
+    )
+    analytic = analytic_box_distance(cube_queries)
+    analytic_error = float(np.max(np.abs(cube_signed - analytic)))
+    if analytic_error > 1.0e-6:
+        raise SystemExit(f"cube sign disagrees with the analytic box SDF by {analytic_error}")
+    distance_error = float(np.max(np.abs(cube_distance - np.abs(analytic))))
+    if distance_error > 1.0e-6:
+        raise SystemExit(f"cube distance disagrees with the analytic box SDF by {distance_error}")
+
+    cube_rays = mesh_ray_cases(cube_vertices, cube_faces, RAY_COUNT, rng, np.zeros(3), 1.6, 0.12)
+    franka_rays = mesh_ray_cases(
+        franka_vertices,
+        franka_faces,
+        RAY_COUNT,
+        rng,
+        (franka_min + franka_max) / 2.0,
+        0.35,
+        0.12,
+    )
+
+    return {
+        "generator": "tests/expected/generate_expected.py",
+        "oracle": (
+            "closest points and distances are an independent NumPy Voronoi-region evaluation, "
+            "cross-checked against trimesh's proximity query; queries whose two nearest triangles "
+            "are within 0.1 mm are dropped because their closest point is ambiguous"
+        ),
+        "signed_distance_convention": (
+            "negative inside and positive outside (cuRobo/Warp); the sign comes from trimesh's "
+            "containment test, which reports outside negative, and is validated against the "
+            "analytic unit-cube SDF"
+        ),
+        "open_surface_note": (
+            "franka_link1 is not watertight, so it carries unsigned distances only; "
+            "unit_cube is closed and carries signed distances"
+        ),
+        "franka_link1": {
+            "file": "franka_link1.obj",
+            "source": "curobo/content/assets/robot/franka_description/meshes/collision/link1.obj",
+            "source_sha256": sha256(FRANKA_MESH_SOURCE),
+            "vertex_count": int(len(franka_vertices)),
+            "triangle_count": int(len(franka_faces)),
+            "bounds": [f32_list(franka_min), f32_list(franka_max)],
+            "queries": f32_rows(franka_queries),
+            "closest": f32_rows(franka_closest),
+            "distance": f32_list(franka_distance),
+        },
+        "unit_cube": {
+            "file": "unit_cube.obj",
+            "vertex_count": int(len(cube_vertices)),
+            "triangle_count": int(len(cube_faces)),
+            "queries": f32_rows(cube_queries),
+            "closest": f32_rows(cube_closest),
+            "distance": f32_list(cube_distance),
+            "signed_distance": f32_list(cube_signed),
+            "analytic_max_error": f32(analytic_error),
+        },
+        "rays": {"unit_cube": cube_rays, "franka_link1": franka_rays},
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=str(Path(__file__).resolve().parent), help="directory for the JSON dumps")
@@ -280,7 +639,19 @@ def main() -> int:
 
     voxel = {"generator": "tests/expected/generate_expected.py", "cases": voxel_cases()}
     (out / "voxel_sdf.json").write_text(json.dumps(voxel, indent=2) + "\n")
-    print(f"wrote {out / 'scene_defaults.json'} and {out / 'voxel_sdf.json'}")
+
+    mesh = mesh_cases()
+    (out / "mesh_queries.json").write_text(json.dumps(mesh, separators=(",", ":")) + "\n")
+    print(
+        "wrote",
+        out / "scene_defaults.json",
+        out / "voxel_sdf.json",
+        out / "mesh_queries.json",
+        f"({mesh['franka_link1']['triangle_count']} franka triangles,",
+        f"{len(mesh['franka_link1']['queries'])} franka queries,",
+        f"{len(mesh['unit_cube']['queries'])} cube queries, cube analytic max error",
+        f"{mesh['unit_cube']['analytic_max_error']})",
+    )
     return 0
 
 
