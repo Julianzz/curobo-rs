@@ -17,7 +17,7 @@ pub const SPEED_SPANS: usize = SPEED_CONTROLS - CUBIC_DEGREE;
 
 /// Sixth-order Gauss-Legendre nodes mapped to `[0, 1]`, as
 /// `np.polynomial.legendre.leggauss(6)` is mapped in Python.
-const GAUSS_NODES: [f32; 6] = [
+pub(crate) const GAUSS_NODES: [f32; 6] = [
     0.033_765_24,
     0.169_395_31,
     0.380_690_4,
@@ -27,7 +27,7 @@ const GAUSS_NODES: [f32; 6] = [
 ];
 
 /// Weights paired with [`GAUSS_NODES`] on `[0, 1]`.
-const GAUSS_WEIGHTS: [f32; 6] = [
+pub(crate) const GAUSS_WEIGHTS: [f32; 6] = [
     0.085_662_246,
     0.180_380_79,
     0.233_956_96,
@@ -123,7 +123,7 @@ impl TimingBasis {
             });
         }
         let sample = progress.clamp(0.0, 1.0);
-        let span = ((sample * SPEED_SPANS as f32) as usize).min(SPEED_SPANS - 1);
+        let span = breakpoint_span(sample);
         let local = sample - span as f32 / SPEED_SPANS as f32;
         let row = &self.coefficients[span];
         let mut state = TimingState::default();
@@ -138,6 +138,49 @@ impl TimingBasis {
             state.second += (6.0 * cubic * local + 2.0 * quadratic) * coefficient;
         }
         Ok(state)
+    }
+
+    /// Value and first two derivatives of the four active coefficients at `sample`.
+    ///
+    /// Evaluates the clamped cubic basis directly, as the exported `basis` tensor
+    /// gathers `CubicTimingBasis.spline(points, nu=k)` columns in
+    /// `curobo/_src/trajectory/timeopt/timeopt_solver.py`. Coefficients are
+    /// returned in the order of the support window `point_first..point_first + 4`.
+    #[must_use]
+    pub fn basis_at(
+        &self,
+        sample: f32,
+    ) -> (
+        [f32; CUBIC_SUPPORT],
+        [f32; CUBIC_SUPPORT],
+        [f32; CUBIC_SUPPORT],
+    ) {
+        let sample = if sample.is_finite() {
+            sample.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let span = breakpoint_span(sample);
+        let mut value = [0.0; CUBIC_SUPPORT];
+        let mut first = [0.0; CUBIC_SUPPORT];
+        let mut second = [0.0; CUBIC_SUPPORT];
+        for slot in 0..CUBIC_SUPPORT {
+            let index = span + slot;
+            value[slot] = basis_value(index, CUBIC_DEGREE, sample);
+            first[slot] = basis_derivative(index, CUBIC_DEGREE, 1, sample);
+            second[slot] = basis_derivative(index, CUBIC_DEGREE, 2, sample);
+        }
+        (value, first, second)
+    }
+
+    /// Dense `[span][power][control]` cubic table.
+    ///
+    /// Only the four controls of a span are nonzero. Row order is the third
+    /// derivative over six, the second over two, the first derivative, then the
+    /// value, matching the exported `polynomial` tensor of the CUDA time-opt path.
+    #[must_use]
+    pub fn polynomial(&self) -> &[[[f32; CUBIC_SUPPORT]; 4]; SPEED_SPANS] {
+        &self.coefficients
     }
 
     /// Invert the integrated time table at `seconds`.
@@ -260,6 +303,16 @@ pub fn physical_derivatives(normalized: &[f32; 4], rate: &TimingRate) -> [f32; 4
         normalized[2] * speed * speed + normalized[1] * acceleration,
         jerk,
     ]
+}
+
+/// Span index of `sample`, tolerant of a breakpoint rounded just below itself.
+///
+/// `s = k / 29` can land a few ulps under `k` after a float32 division, which
+/// would place an exact breakpoint in the previous span. The offset is far below
+/// one span (every grid gap is at least `1 / (29 * 64)`), so it only recovers
+/// the intended index.
+pub(crate) fn breakpoint_span(sample: f32) -> usize {
+    (((sample * SPEED_SPANS as f32) + 1.0e-6) as usize).min(SPEED_SPANS - 1)
 }
 
 /// Value of knot `index` in the clamped cubic speed basis.

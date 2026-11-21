@@ -44,6 +44,31 @@ pub enum TrajectoryError {
         /// Reference timestep the fitter was configured with.
         requested_dt: f32,
     },
+    /// A fixed path cannot satisfy one of the time-opt limits at any scale.
+    #[error("time-opt lane {lane} cannot satisfy its {what} limit at any speed")]
+    Infeasible {
+        /// Lane that failed.
+        lane: usize,
+        /// Limit family that failed.
+        what: &'static str,
+    },
+    /// The robot cannot realize the path inside its effort limits at any speed.
+    #[error("time-opt lane {lane} joint {joint} needs torque {torque}, outside [{lower}, {upper}]")]
+    TorqueInfeasible {
+        /// Lane that failed.
+        lane: usize,
+        /// Joint that failed, in model order.
+        joint: usize,
+        /// Torque the path requires even as it slows to rest.
+        torque: f32,
+        /// Lower effort limit of the joint.
+        lower: f32,
+        /// Upper effort limit of the joint.
+        upper: f32,
+    },
+    /// The rigid-body model rejected a torque evaluation.
+    #[error(transparent)]
+    Dynamics(#[from] curobo_kinematics::DynamicsError),
     /// A container rejected the layout of a spline input.
     #[error(transparent)]
     Type(#[from] TypeError),

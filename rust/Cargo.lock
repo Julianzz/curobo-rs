@@ -1570,6 +1570,8 @@ name = "curobo-trajectory"
 version = "0.1.0"
 dependencies = [
  "approx",
+ "curobo-kinematics",
+ "curobo-model",
  "curobo-types",
  "serde",
  "thiserror 2.0.21",

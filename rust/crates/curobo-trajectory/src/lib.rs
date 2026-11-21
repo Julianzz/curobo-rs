@@ -17,8 +17,16 @@
 //! [`TimingBasis`] evaluates that profile and inverts its time table to physical
 //! progress. [`SeedFitter`] turns a dense graph path into the action knots and
 //! required timestep that seed trajectory optimization, and
-//! [`resample_by_arc_length`] exposes its arc-length reparameterization. Values
-//! are `f32` in meters, radians, and seconds throughout.
+//! [`resample_by_arc_length`] exposes its arc-length reparameterization.
+//!
+//! [`TimeOptSolver`] retimes a fixed path under velocity, acceleration, effort,
+//! and jerk limits: it samples the path on [`TimeOptTables`], builds exact linear
+//! rows from [`curobo_kinematics::Dynamics`], solves the strictly convex timing
+//! program with a primal-dual interior point, and returns states, torques, and the
+//! integrated time table. Every returned trajectory is checked against all four
+//! families and globally slowed if needed, so an infeasible path surfaces as a
+//! typed [`TrajectoryError`] instead of an unusable trajectory. Values are `f32`
+//! in meters, radians, and seconds throughout.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -29,6 +37,8 @@ mod error;
 mod layout;
 mod seed_fitter;
 mod spline;
+mod timeopt;
+mod timeopt_tables;
 mod timing;
 
 pub use basis::{CUBIC_DEGREE, CUBIC_SUPPORT, CubicBasis, cubic_basis};
@@ -47,6 +57,14 @@ pub use seed_fitter::{
     resample_by_arc_length,
 };
 pub use spline::{SpanCoordinate, SplinePath, span_coordinate};
+pub use timeopt::{
+    DEFAULT_TIMEOPT_INTERVALS, DEFAULT_TIMEOPT_ITERATIONS, TimeOptConfig, TimeOptLimits,
+    TimeOptOutput, TimeOptRequest, TimeOptSolver,
+};
+pub use timeopt_tables::{
+    CONSTRAINTS_PER_RECORD, MAX_TIMEOPT_INTERVALS, MIN_TIMEOPT_KNOTS, QUADRATURE_NODES,
+    RECORDS_PER_TILE, RecordKind, TimeOptTables,
+};
 pub use timing::{
     SPEED_CONTROLS, SPEED_SPANS, TimingBasis, TimingRate, TimingState, physical_derivatives,
 };
