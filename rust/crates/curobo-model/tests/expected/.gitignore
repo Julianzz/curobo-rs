@@ -1,0 +1,2 @@
+# Golden fixtures in this directory are inputs to the tests, not build output.
+!*.json
