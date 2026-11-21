@@ -36,6 +36,14 @@ pub enum TrajectoryError {
         /// Why the argument was rejected.
         detail: String,
     },
+    /// The accepted seed fit needs a larger uniform timestep than configured.
+    #[error("seed fit requires dt {required_dt}, but the fitter is configured for {requested_dt}")]
+    InfeasibleDt {
+        /// Smallest uniform timestep the accepted knots satisfy every limit with.
+        required_dt: f32,
+        /// Reference timestep the fitter was configured with.
+        requested_dt: f32,
+    },
     /// A container rejected the layout of a spline input.
     #[error(transparent)]
     Type(#[from] TypeError),
