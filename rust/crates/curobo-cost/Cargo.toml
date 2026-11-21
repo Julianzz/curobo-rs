@@ -10,3 +10,15 @@ license.workspace = true
 
 [dependencies]
 curobo-types.workspace = true
+curobo-kinematics.workspace = true
+curobo-collision.workspace = true
+curobo-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+curobo-core.workspace = true
+curobo-model.workspace = true
+curobo-optim.workspace = true
+yaml-rust2.workspace = true

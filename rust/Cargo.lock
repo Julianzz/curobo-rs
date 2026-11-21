@@ -1409,7 +1409,16 @@ dependencies = [
 name = "curobo-cost"
 version = "0.1.0"
 dependencies = [
+ "curobo-collision",
+ "curobo-core",
+ "curobo-kinematics",
+ "curobo-model",
+ "curobo-optim",
  "curobo-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "yaml-rust2",
 ]
 
 [[package]]
