@@ -76,4 +76,10 @@ pub enum OptimError {
         /// Number of seeds the solve attempted.
         attempted: usize,
     },
+    /// A particle optimizer has no population to sample from.
+    #[error("{what}")]
+    InvalidPopulation {
+        /// Why the population is empty.
+        what: &'static str,
+    },
 }

@@ -30,6 +30,16 @@
 //! stages in order and selects the best feasible seed. Iteration budgets follow
 //! `docs/reference/api_overview.rst` through [`SolveBudget`] and [`StageBudget`].
 //!
+//! [`Mppi`] and [`EvolutionStrategies`] are the sampling optimizers: they share
+//! one core distribution, population partition, action squash, and
+//! sample-evaluate-update loop, and differ only in the update of the mean and
+//! covariance (softmax weighting versus z-score weighting with a natural-gradient
+//! step). [`GaussianSampler`] is their deterministic noise source, keyed by
+//! `(seed, stream, index)`, so a seed reproduces the sample order exactly.
+//! [`Rollout`] is the cost function and action layout they sample against, and
+//! [`RosenbrockRollout`] is the analytic problem the particle goldens minimize,
+//! with a closed-form value and gradient.
+//!
 //! Failures are typed ([`OptimError`]): a vector of the wrong length is
 //! [`OptimError::Shape`], a NaN or infinite cost, gradient, or history value is
 //! [`OptimError::NonFinite`], a configuration value outside its documented
@@ -47,12 +57,17 @@ mod best_tracker;
 mod budget;
 mod conjugate_gradient;
 mod error;
+mod evolution_strategies;
 mod goal;
 mod gradient_descent;
 mod lbfgs;
 mod line_search;
 mod lm;
+mod mppi;
 mod multi_stage;
+mod particle;
+mod rollout;
+mod rosenbrock;
 mod seed;
 
 pub use action_bounds::ActionBounds;
@@ -65,6 +80,7 @@ pub use budget::{
 };
 pub use conjugate_gradient::{CgMethod, CgResult, ConjugateGradient, ConjugateGradientConfig};
 pub use error::OptimError;
+pub use evolution_strategies::EvolutionStrategies;
 pub use goal::{GoalBuffer, GoalInputs, GoalManager, GoalState, SolveSpec};
 pub use gradient_descent::{GradientDescent, GradientDescentConfig, GradientDescentResult};
 pub use lbfgs::{Lbfgs, LbfgsConfig, LbfgsHistory, LbfgsResult, LbfgsStep, MAX_HISTORY};
@@ -76,9 +92,19 @@ pub use lm::{
     LeastSquaresObjective, LevenbergMarquardt, LmCandidate, LmConfig, LmDecision, LmResult,
     NormalEquations,
 };
+pub use mppi::Mppi;
 pub use multi_stage::{
     ActionLayout, MultiStageOptimizer, MultiStageOutcome, OptimizeStage, SeedAttempt,
     SeededOutcome, StageOutcome, StageReport,
+};
+pub use particle::{
+    CovType, EvolutionStrategiesConfig, GaussianSampler, MppiConfig, ParticleOptResult, SampleMode,
+    SquashType,
+};
+pub use rollout::{Rollout, RolloutCosts};
+pub use rosenbrock::{
+    DEFAULT_ROSENBROCK_SEED, ROSENBROCK_ACTION_HIGH, ROSENBROCK_ACTION_LOW, ROSENBROCK_STATE_HIGH,
+    ROSENBROCK_STATE_LOW, RosenbrockConfig, RosenbrockRollout,
 };
 pub use seed::{
     DEFAULT_RANDOM_SEED, HaltonSeeds, MAX_SEED_DIM, SEED_BUFFER_SIZE, SeedBatch, SeedInput,
