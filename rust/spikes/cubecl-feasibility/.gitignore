@@ -1,0 +1,3 @@
+# Build output of this standalone spike crate; the workspace it belongs to is not a
+# member of rust/Cargo.toml, so nothing else ignores it.
+target/

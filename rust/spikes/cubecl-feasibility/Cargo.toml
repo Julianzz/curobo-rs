@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Standalone feasibility spike for the cuRobo Rust port (plan todo T2).
+# Deliberately its own workspace: it is not a member of `rust/Cargo.toml`, so a
+# failing spike cannot change the product workspace, and every CubeCL crate is
+# pinned to the exact release the port targets.
+[workspace]
+
+[package]
+name = "cubecl-feasibility"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# The CUDA arm is optional: the port's deployment path is CUDA, but this spike
+# must build on a host without a CUDA toolkit. `--features cuda` links it so the
+# absent-device path is a real runtime answer, not a compile-time stub.
+default = []
+cuda = ["dep:cubecl-cuda"]
+
+[dependencies]
+cubecl = "=0.11.4"
+cubecl-runtime = "=0.11.4"
+cubecl-cpu = "=0.11.4"
+cubecl-wgpu = "=0.11.4"
+cubecl-metal = "=0.11.4"
+cubecl-cuda = { version = "=0.11.4", optional = true }
+half = "2.5"
