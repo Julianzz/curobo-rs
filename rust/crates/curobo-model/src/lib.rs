@@ -14,13 +14,15 @@
 #![warn(missing_docs)]
 
 mod error;
+mod model;
 mod robot;
 mod task;
 mod urdf;
 mod value;
 mod xrdf;
 
-pub use error::ConfigError;
+pub use error::{ConfigError, ModelError};
+pub use model::{JointLimit, KinematicsModel, LinkNode, LockedJoint, MimicJoint, Sphere};
 pub use robot::{
     CSpaceCfg, CollisionSphere, CollisionSpheres, DynamicsCfg, ExtraLink, KinematicsCfg, RobotCfg,
     ScalarOrVec, SphereBuffer,

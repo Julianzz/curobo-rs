@@ -185,3 +185,109 @@ pub enum ConfigError {
         solver_type: String,
     },
 }
+
+/// A robot model could not be built from a configuration and its URDF.
+///
+/// Variants name the link, joint, or frame that failed so a caller can report a
+/// bad robot without parsing text. They are structural because the builders
+/// distinguish, for example, a cycle from a link that never reaches the base.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum ModelError {
+    /// The configuration or URDF could not be parsed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The configuration names no URDF.
+    #[error("robot config does not declare urdf_path")]
+    MissingUrdfPath,
+    /// The configuration names no tool frame.
+    #[error("robot config does not declare a tool frame")]
+    EmptyToolFrames,
+    /// A tool frame is not a link of the kinematic tree.
+    #[error("tool frame {frame} is not a link of the kinematic tree")]
+    UnknownToolFrame {
+        /// Requested tool frame.
+        frame: String,
+    },
+    /// A link has no parent, so no chain reaches the base link.
+    #[error("link {link} has no parent in the kinematic tree")]
+    MissingParent {
+        /// Link whose chain is broken.
+        link: String,
+    },
+    /// The configured link graph contains a cycle.
+    #[error("kinematic tree contains a cycle at link {link}")]
+    CyclicTree {
+        /// Link where the walk revisited itself.
+        link: String,
+    },
+    /// Two extra links declare the same link name.
+    #[error("extra link {link} is declared twice")]
+    DuplicateExtraLink {
+        /// Repeated link name.
+        link: String,
+    },
+    /// A joint referenced by the tree is not declared by the URDF.
+    #[error("joint {joint} is not declared by the urdf")]
+    UndefinedJoint {
+        /// Missing joint name.
+        joint: String,
+    },
+    /// A link transform is not a rigid transform.
+    #[error("link {link} has an invalid transform: {message}")]
+    InvalidTransform {
+        /// Link whose transform failed.
+        link: String,
+        /// Why the transform is rejected.
+        message: String,
+    },
+    /// A collision link has no collision spheres.
+    #[error("collision link {link} has no collision spheres")]
+    MissingCollisionSpheres {
+        /// Collision link.
+        link: String,
+    },
+    /// An actuated joint has no position limits.
+    #[error("joint {joint} has no position limits")]
+    MissingJointLimit {
+        /// Joint without limits.
+        joint: String,
+    },
+    /// An actuated joint is missing from the joint ordering.
+    #[error("joint {joint} is actuated but has no model index")]
+    MissingActiveJoint {
+        /// Joint without an index.
+        joint: String,
+    },
+    /// A configured lock names a mimic joint instead of the joint it follows.
+    #[error("lock_joints names mimic joint {joint}; lock {driving} instead")]
+    LockedMimicJoint {
+        /// Mimic joint named by the lock.
+        joint: String,
+        /// Joint that drives it.
+        driving: String,
+    },
+    /// A configured lock names a joint that is in neither the tree nor cspace.
+    #[error("lock_joints names joint {joint}, which is not in the tree or cspace")]
+    UnknownLockJoint {
+        /// Unresolved joint name.
+        joint: String,
+    },
+    /// An actuated tree joint is absent from `cspace.joint_names`.
+    #[error("joint {joint} is actuated in the tree but missing from cspace.joint_names")]
+    MissingCspaceJoint {
+        /// Missing joint name.
+        joint: String,
+    },
+    /// A cspace joint is neither actuated in the tree nor locked.
+    #[error("cspace joint {joint} is not actuated in the tree and is not locked")]
+    UnconfiguredCspaceJoint {
+        /// Unconfigured joint name.
+        joint: String,
+    },
+    /// `cspace.joint_names` lists a joint twice.
+    #[error("cspace contains joint {joint} twice")]
+    DuplicateCspaceJoint {
+        /// Repeated joint name.
+        joint: String,
+    },
+}

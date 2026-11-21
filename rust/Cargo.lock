@@ -1463,6 +1463,7 @@ dependencies = [
 name = "curobo-model"
 version = "0.1.0"
 dependencies = [
+ "curobo-core",
  "curobo-types",
  "serde",
  "serde_json",

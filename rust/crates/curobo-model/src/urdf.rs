@@ -133,6 +133,26 @@ impl CuroboJointType {
     pub fn is_actuated(self) -> bool {
         !matches!(self, Self::Fixed)
     }
+
+    /// Numeric value of the matching `curobo._src.robot.types.joint_types.JointType`
+    /// member, which is what the kinematics tensors store.
+    pub fn index(self) -> i8 {
+        match self {
+            Self::Fixed => -1,
+            Self::XPrism => 0,
+            Self::YPrism => 1,
+            Self::ZPrism => 2,
+            Self::XRot => 3,
+            Self::YRot => 4,
+            Self::ZRot => 5,
+            Self::XPrismNeg => 6,
+            Self::YPrismNeg => 7,
+            Self::ZPrismNeg => 8,
+            Self::XRotNeg => 9,
+            Self::YRotNeg => 10,
+            Self::ZRotNeg => 11,
+        }
+    }
 }
 
 impl JointType {
@@ -266,13 +286,18 @@ impl LinkInertial {
     };
 }
 
-/// A URDF link.
+/// A parsed URDF link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     /// Link name.
     pub name: String,
     /// Mass properties; [`LinkInertial::PLACEHOLDER`] when absent.
     pub inertial: LinkInertial,
+    /// Whether the URDF declares an inertial block with a positive mass. Links
+    /// without one carry placeholders instead of physical properties, and the
+    /// model builder keeps them out of retained mimic branches, as
+    /// `KinematicsLoader._retain_inertial_mimic_branches` does.
+    pub has_mass: bool,
 }
 
 /// A URDF joint.
@@ -507,7 +532,7 @@ fn parse_link(node: &XmlNode, path: &str) -> Result<Link, ConfigError> {
         })?
         .to_owned();
     let inertial = match node.children.iter().find(|child| child.name == "inertial") {
-        None => LinkInertial::PLACEHOLDER,
+        None => (LinkInertial::PLACEHOLDER, false),
         Some(inertial) => {
             let mass = inertial
                 .children
@@ -580,11 +605,17 @@ fn parse_link(node: &XmlNode, path: &str) -> Result<Link, ConfigError> {
             } else {
                 rotated
             };
-            let mass = if mass > 0.0 { mass } else { 0.01 };
-            LinkInertial { mass, com, inertia }
+            let has_mass = mass > 0.0;
+            let mass = if has_mass { mass } else { 0.01 };
+            (LinkInertial { mass, com, inertia }, has_mass)
         }
     };
-    Ok(Link { name, inertial })
+    let (inertial, has_mass) = inertial;
+    Ok(Link {
+        name,
+        inertial,
+        has_mass,
+    })
 }
 
 fn tensor_component(values: &[f32; 6], row: usize, column: usize) -> f32 {
