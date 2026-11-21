@@ -102,6 +102,21 @@ fn joint_motion(spec: &LinkSpec, value: f32) -> Result<Se3, MathError> {
     Se3::new(axis_rotation(spec.axis, value)?, Vec3::ZERO)
 }
 
+/// Parent-to-link transform of one link at its effective coordinate.
+///
+/// The local transform is the fixed transform composed with the joint motion to
+/// its right, the composition the CUDA kernel evaluates inline.
+///
+/// # Errors
+///
+/// Returns [`TypeError::Math`] for a coordinate that is not finite.
+pub(crate) fn local_transform(spec: &LinkSpec, value: f32) -> Result<Se3, TypeError> {
+    Ok(match spec.joint {
+        Some(_) => spec.transform.compose(joint_motion(spec, value)?),
+        None => spec.transform,
+    })
+}
+
 /// Cumulative link transforms in tree order for one joint configuration.
 ///
 /// `position` is the `[dof]` slice of one sample; `out` is cleared and filled
@@ -118,10 +133,7 @@ pub(crate) fn link_transforms(
     out.clear();
     for spec in specs {
         let local = match spec.joint {
-            Some(joint) => {
-                let value = spec.multiplier * position[joint] + spec.offset;
-                spec.transform.compose(joint_motion(spec, value)?)
-            }
+            Some(joint) => local_transform(spec, spec.multiplier * position[joint] + spec.offset)?,
             None => spec.transform,
         };
         let world = match spec.parent {

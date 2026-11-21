@@ -12,6 +12,7 @@ license.workspace = true
 curobo-core.workspace = true
 curobo-model.workspace = true
 curobo-types.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 safetensors.workspace = true

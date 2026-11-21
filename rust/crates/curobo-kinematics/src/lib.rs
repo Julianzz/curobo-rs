@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! CPU forward kinematics and geometric Jacobians.
+//! CPU forward kinematics, geometric Jacobians, and inverse dynamics.
 //!
 //! [`Kinematics`] evaluates one fused pass of the cuRobo kinematics kernel on
 //! the host: every link transform of the model's tree, the geometric Jacobian
@@ -13,14 +13,19 @@
 //! tree order, and a Jacobian column accumulates the contribution of every link
 //! the joint moves (a mimic link can add a scaled copy).
 //!
+//! [`Dynamics`] evaluates inverse dynamics on the same tree with the RNEA and
+//! CRBA of `curobo/_src/robot/dynamics/`: joint torques from a joint state, the
+//! joint-space mass matrix, and the reverse-mode gradients of both, with
+//! link-local mass properties that a payload can be folded into.
+//!
 //! # Conventions
 //!
-//! Positions are meters, angles are radians, and everything is `f32`. Link
-//! poses are expressed in the model's base-link frame as `wxyz` quaternions with
-//! a canonical nonnegative `w`. Jacobian rows are world-frame linear `xyz`
-//! followed by angular `xyz`, and the tensor is `[B, H, T, 6, D]` for `T` tool
-//! frames and `D` active joints. Only active joints contribute a column; locked
-//! joints and mimic joints are folded into the tree by the model.
+//! Positions are meters, angles are radians, mass is kilograms, and everything
+//! is `f32`. Link poses are expressed in the model's base-link frame as `wxyz`
+//! quaternions with a canonical nonnegative `w`. Jacobian rows are world-frame
+//! linear `xyz` followed by angular `xyz`, and the tensor is `[B, H, T, 6, D]`
+//! for `T` tool frames and `D` active joints. Only active joints contribute a
+//! column; locked joints and mimic joints are folded into the tree by the model.
 //!
 //! The result type carries the full link set ([`KinematicsState::link_poses`])
 //! as well as the tool-frame subset, because collision spheres and attachments
@@ -29,8 +34,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod dynamics;
 mod forward;
 mod kinematics;
+mod spatial;
 
 pub use curobo_types::TypeError;
+pub use dynamics::{Dynamics, DynamicsError, InverseDynamicsGradients, LinkInertia};
 pub use kinematics::{Kinematics, KinematicsState};
+pub use spatial::{Matrix6, SpatialForce, SpatialMotion};
