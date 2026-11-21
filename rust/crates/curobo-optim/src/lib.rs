@@ -40,6 +40,17 @@
 //! [`RosenbrockRollout`] is the analytic problem the particle goldens minimize,
 //! with a closed-form value and gradient.
 //!
+//! The Python `TorchOpt` and `ScipyOpt` adapters over a caller-supplied
+//! objective are [`curobo_optim::TorchOpt`] and [`curobo_optim::ScipyOpt`]:
+//! `Adam`, `AdamW`, `SGD`, `RMSprop`, `Adagrad`, `Adamax`, `Adadelta`, `Rprop`,
+//! and `LBFGS` for `torch.optim`, and every `scipy.optimize.minimize` method the
+//! port implements, with blocked names listed in
+//! [`curobo_optim::BLOCKED_SCIPY_METHODS`] and
+//! [`curobo_optim::BLOCKED_TORCH_OPTIMIZERS`].
+//!
+//! [`curobo_optim::TorchOpt`]: crate::TorchOpt
+//! [`curobo_optim::ScipyOpt`]: crate::ScipyOpt
+//!
 //! Failures are typed ([`OptimError`]): a vector of the wrong length is
 //! [`OptimError::Shape`], a NaN or infinite cost, gradient, or history value is
 //! [`OptimError::NonFinite`], a configuration value outside its documented
@@ -53,6 +64,7 @@
 #![warn(missing_docs)]
 
 mod action_bounds;
+mod adapter;
 mod best_tracker;
 mod budget;
 mod conjugate_gradient;
@@ -68,9 +80,16 @@ mod multi_stage;
 mod particle;
 mod rollout;
 mod rosenbrock;
+mod scipy_derivative_free;
+mod scipy_opt;
+mod scipy_quasi_newton;
+mod scipy_sqp;
+mod scipy_trust_region;
 mod seed;
+mod torch_optim;
 
 pub use action_bounds::ActionBounds;
+pub use adapter::{AdapterLayout, AdapterOutcome, ConstraintSet, SolverType};
 pub use best_tracker::{
     BEST_COST_EPSILON, BestThresholds, BestTracker, CLEARED_BEST_COST, INITIAL_BEST_COST,
 };
@@ -106,7 +125,15 @@ pub use rosenbrock::{
     DEFAULT_ROSENBROCK_SEED, ROSENBROCK_ACTION_HIGH, ROSENBROCK_ACTION_LOW, ROSENBROCK_STATE_HIGH,
     ROSENBROCK_STATE_LOW, RosenbrockConfig, RosenbrockRollout,
 };
+pub use scipy_opt::{
+    BLOCKED_SCIPY_METHODS, SUPPORTED_SCIPY_METHODS, ScipyMinimizeKwargs, ScipyMinimizeMethod,
+    ScipyOpt, ScipyOptConfig,
+};
 pub use seed::{
     DEFAULT_RANDOM_SEED, HaltonSeeds, MAX_SEED_DIM, SEED_BUFFER_SIZE, SeedBatch, SeedInput,
     SeedManager, SeedWindow,
+};
+pub use torch_optim::{
+    BLOCKED_TORCH_OPTIMIZERS, SUPPORTED_TORCH_OPTIMIZERS, TorchOpt, TorchOptConfig,
+    TorchOptimKwargs, TorchOptimName,
 };

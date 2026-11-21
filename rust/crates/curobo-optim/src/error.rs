@@ -82,4 +82,12 @@ pub enum OptimError {
         /// Why the population is empty.
         what: &'static str,
     },
+    /// An algorithm name outside the adapter's supported set was requested.
+    #[error("unsupported algorithm {name}; supported algorithms: {supported}")]
+    UnsupportedAlgorithm {
+        /// Requested algorithm name.
+        name: String,
+        /// Comma-separated names the adapter supports.
+        supported: &'static str,
+    },
 }
