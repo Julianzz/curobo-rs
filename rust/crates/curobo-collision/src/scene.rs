@@ -498,3 +498,314 @@ impl Scene {
         Ok(())
     }
 }
+
+/// Several independent collision worlds, one per parallel environment.
+///
+/// This is the storage half of the Python `SceneCollision.num_envs` contract:
+/// `SceneData.from_scene_cfg(..., num_envs=)` allocates each environment its
+/// own obstacle slots, and `load_from_scene_cfg`, `update_obstacle_pose`,
+/// `enable_obstacle`, and `clear` all take an `env_idx`. Every mutating and
+/// querying method here takes that environment index explicitly and returns
+/// [`SceneError::EnvIndex`] when it is out of range, so one environment's
+/// obstacle state is never reachable through another environment's index.
+///
+/// Each environment is a separate [`Scene`] with the same [`SceneCapacity`].
+/// Handles stay meaningful inside their own environment only; passing an
+/// environment's handle with another environment's index is an
+/// [`SceneError::UnknownObstacle`], exactly as it would be inside a single
+/// scene.
+pub struct MultiEnvScene {
+    capacity: SceneCapacity,
+    envs: Vec<Scene>,
+}
+
+impl MultiEnvScene {
+    /// Allocate `num_envs` independent empty scenes of `capacity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvCount`] when `num_envs` is zero; a fixed batch
+    /// row always has an allocated obstacle environment.
+    pub fn new(capacity: SceneCapacity, num_envs: usize) -> Result<Self, SceneError> {
+        if num_envs == 0 {
+            return Err(SceneError::EnvCount { num_envs });
+        }
+        Ok(Self {
+            capacity,
+            envs: (0..num_envs).map(|_| Scene::new(capacity)).collect(),
+        })
+    }
+
+    /// Number of environments, the Python `SceneCollision.num_envs`.
+    pub fn num_envs(&self) -> usize {
+        self.envs.len()
+    }
+
+    /// Capacity every environment was constructed with.
+    pub fn capacity(&self) -> SceneCapacity {
+        self.capacity
+    }
+
+    /// One environment's scene, for any call this type does not wrap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn env(&self, env: usize) -> Result<&Scene, SceneError> {
+        self.envs.get(env).ok_or(SceneError::EnvIndex {
+            env,
+            num_envs: self.envs.len(),
+        })
+    }
+
+    /// One environment's scene, mutably.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn env_mut(&mut self, env: usize) -> Result<&mut Scene, SceneError> {
+        let num_envs = self.envs.len();
+        self.envs
+            .get_mut(env)
+            .ok_or(SceneError::EnvIndex { env, num_envs })
+    }
+
+    /// Add a cuboid to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_cuboid`] errors.
+    pub fn add_cuboid(&mut self, env: usize, cuboid: Cuboid) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_cuboid(cuboid)
+    }
+
+    /// Add a capsule to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_capsule`] errors.
+    pub fn add_capsule(
+        &mut self,
+        env: usize,
+        capsule: Capsule,
+    ) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_capsule(capsule)
+    }
+
+    /// Add a cylinder to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_cylinder`] errors.
+    pub fn add_cylinder(
+        &mut self,
+        env: usize,
+        cylinder: Cylinder,
+    ) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_cylinder(cylinder)
+    }
+
+    /// Add a sphere to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_sphere`] errors.
+    pub fn add_sphere(&mut self, env: usize, sphere: Sphere) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_sphere(sphere)
+    }
+
+    /// Add a triangle mesh to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_mesh`] errors.
+    pub fn add_mesh(
+        &mut self,
+        env: usize,
+        mesh: MeshObstacle,
+    ) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_mesh(mesh)
+    }
+
+    /// Add a dense ESDF grid to one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::add_voxel_grid`] errors.
+    pub fn add_voxel_grid(
+        &mut self,
+        env: usize,
+        grid: VoxelGrid,
+    ) -> Result<ObstacleHandle, SceneError> {
+        self.env_mut(env)?.add_voxel_grid(grid)
+    }
+
+    /// Replace one environment's cuboid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::update_cuboid`] errors.
+    pub fn update_cuboid(
+        &mut self,
+        env: usize,
+        handle: ObstacleHandle,
+        cuboid: Cuboid,
+    ) -> Result<(), SceneError> {
+        self.env_mut(env)?.update_cuboid(handle, cuboid)
+    }
+
+    /// Replace one environment's mesh.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::update_mesh`] errors.
+    pub fn update_mesh(
+        &mut self,
+        env: usize,
+        handle: ObstacleHandle,
+        mesh: MeshObstacle,
+    ) -> Result<(), SceneError> {
+        self.env_mut(env)?.update_mesh(handle, mesh)
+    }
+
+    /// Replace one environment's ESDF values without changing the grid shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::update_voxel_esdf`] errors.
+    pub fn update_voxel_esdf(
+        &mut self,
+        env: usize,
+        handle: ObstacleHandle,
+        esdf: &[f32],
+    ) -> Result<(), SceneError> {
+        self.env_mut(env)?.update_voxel_esdf(handle, esdf)
+    }
+
+    /// Move one environment's obstacle, leaving its local geometry unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::update_pose`] errors.
+    pub fn update_pose(
+        &mut self,
+        env: usize,
+        handle: ObstacleHandle,
+        pose: Se3,
+    ) -> Result<(), SceneError> {
+        self.env_mut(env)?.update_pose(handle, pose)
+    }
+
+    /// Enable or disable one environment's obstacle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::set_obstacle_enabled`] errors.
+    pub fn set_obstacle_enabled(
+        &mut self,
+        env: usize,
+        handle: ObstacleHandle,
+        enabled: bool,
+    ) -> Result<(), SceneError> {
+        self.env_mut(env)?.set_obstacle_enabled(handle, enabled)
+    }
+
+    /// Whether one environment's obstacle takes part in the collision queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::is_obstacle_enabled`] errors.
+    pub fn is_obstacle_enabled(
+        &self,
+        env: usize,
+        handle: ObstacleHandle,
+    ) -> Result<bool, SceneError> {
+        self.env(env)?.is_obstacle_enabled(handle)
+    }
+
+    /// Remove one environment's obstacle and invalidate its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::remove`] errors.
+    pub fn remove(&mut self, env: usize, handle: ObstacleHandle) -> Result<(), SceneError> {
+        self.env_mut(env)?.remove(handle)
+    }
+
+    /// Remove every obstacle of one environment, keeping its capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn clear(&mut self, env: usize) -> Result<(), SceneError> {
+        self.env_mut(env)?.clear();
+        Ok(())
+    }
+
+    /// Remove every obstacle of every environment, keeping their capacities.
+    pub fn clear_all(&mut self) {
+        for scene in &mut self.envs {
+            scene.clear();
+        }
+    }
+
+    /// Number of live obstacles of one category in one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn count(&self, env: usize, kind: ObstacleType) -> Result<usize, SceneError> {
+        Ok(self.env(env)?.count(kind))
+    }
+
+    /// Signed distance from a world point to one environment's obstacle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] for an out-of-range environment and the
+    /// [`Scene::signed_distance`] errors.
+    pub fn signed_distance(
+        &self,
+        env: usize,
+        handle: ObstacleHandle,
+        point: Vec3,
+    ) -> Result<f32, SceneError> {
+        self.env(env)?.signed_distance(handle, point)
+    }
+
+    /// Signed distance from a world point to the nearest obstacle of one
+    /// environment; infinite when that environment holds no obstacle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn min_distance(&self, env: usize, point: Vec3) -> Result<f32, SceneError> {
+        Ok(self.env(env)?.min_distance(point))
+    }
+
+    /// Nearest obstacle and its signed distance in one environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range.
+    pub fn nearest(
+        &self,
+        env: usize,
+        point: Vec3,
+    ) -> Result<Option<(ObstacleHandle, f32)>, SceneError> {
+        Ok(self.env(env)?.nearest(point))
+    }
+}

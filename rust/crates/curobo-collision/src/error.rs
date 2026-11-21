@@ -22,6 +22,20 @@ pub enum SceneError {
         /// Handle supplied by the caller.
         handle: ObstacleHandle,
     },
+    /// An environment index is outside the multi-environment scene.
+    #[error("environment {env} is outside the scene's {num_envs} environments")]
+    EnvIndex {
+        /// Environment index supplied by the caller.
+        env: usize,
+        /// Number of environments the scene holds.
+        num_envs: usize,
+    },
+    /// A multi-environment scene was requested with no environments.
+    #[error("num_envs must be at least 1, found {num_envs}")]
+    EnvCount {
+        /// Requested environment count.
+        num_envs: usize,
+    },
     /// A geometry or query value was NaN or infinite.
     #[error("{field} is not finite: {value}")]
     NonFinite {

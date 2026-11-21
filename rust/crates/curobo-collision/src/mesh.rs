@@ -545,6 +545,24 @@ impl TriangleMesh {
         oriented_sign(self, point, &closest) * closest.distance
     }
 
+    /// Signed distance with the Warp sign and its gradient.
+    ///
+    /// The value follows [`TriangleMesh::oriented_signed_distance`]; the
+    /// gradient `d(signed_distance)/d(point)` points toward increasing distance
+    /// and is zero when the query point lies within `1e-8` meters of the
+    /// surface. This is the differentiable pair the MorphIt losses query, the
+    /// winding-sign counterpart of [`TriangleMesh::signed_distance_with_gradient`].
+    pub fn oriented_signed_distance_with_gradient(&self, point: Vec3) -> (f32, Vec3) {
+        let closest = self.closest_point(point);
+        let sign = oriented_sign(self, point, &closest);
+        let gradient = if closest.distance > GRADIENT_EPS {
+            (point - closest.point) * (sign / closest.distance)
+        } else {
+            Vec3::ZERO
+        };
+        (sign * closest.distance, gradient)
+    }
+
     /// Whether every undirected edge is shared by exactly two triangles.
     ///
     /// This is trimesh's `is_watertight` predicate: a mesh with an open boundary

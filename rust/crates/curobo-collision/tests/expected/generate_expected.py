@@ -1069,13 +1069,12 @@ def nearest_rank(values: np.ndarray, percent: int) -> float:
     return float(ordered[rank - 1])
 
 
-def sphere_fit_metrics(mesh: trimesh.Trimesh, centers: np.ndarray, radii: np.ndarray, cfg: dict[str, int]) -> dict[str, float]:
-    """Independent NumPy evaluation of the documented deterministic sample sets."""
+def halton_interior_samples(mesh: trimesh.Trimesh, count: int) -> np.ndarray:
+    """Interior points of the documented Halton set, in float32 sampling math."""
     lower = mesh.bounds[0].astype(np.float32)
     upper = mesh.bounds[1].astype(np.float32)
     extents = (upper - lower).astype(np.float32)
-
-    budget = cfg["interior_samples"] * 8
+    budget = count * 8
     candidates = np.array(
         [
             [
@@ -1088,17 +1087,33 @@ def sphere_fit_metrics(mesh: trimesh.Trimesh, centers: np.ndarray, radii: np.nda
         dtype=np.float32,
     )
     inside = oriented_signed_distance(mesh, candidates) < 0.0
-    interior = candidates[inside][: cfg["interior_samples"]]
+    return candidates[inside][:count]
+
+
+def fibonacci_unit_directions(count: int) -> np.ndarray:
+    """The documented deterministic unit-sphere directions, in float32."""
+    sample_z = np.float32(1.0) - np.float32(2.0) * (
+        np.arange(count, dtype=np.float32) + np.float32(0.5)
+    ) / np.float32(count)
+    ring = np.sqrt(np.maximum(np.float32(1.0) - sample_z * sample_z, np.float32(0.0)))
+    angle = GOLDEN_ANGLE * np.arange(count, dtype=np.float32)
+    return np.stack([ring * np.cos(angle), ring * np.sin(angle), sample_z], axis=1)
+
+
+def sphere_fit_metrics(mesh: trimesh.Trimesh, centers: np.ndarray, radii: np.ndarray, cfg: dict[str, int]) -> dict[str, float]:
+    """Independent NumPy evaluation of the documented deterministic sample sets."""
+    lower = mesh.bounds[0].astype(np.float32)
+    upper = mesh.bounds[1].astype(np.float32)
+    extents = (upper - lower).astype(np.float32)
+
+    interior = halton_interior_samples(mesh, cfg["interior_samples"])
     distances = np.linalg.norm(interior[:, None, :].astype(np.float64) - centers[None, :, :].astype(np.float64), axis=2)
     covered = (distances < radii[None, :].astype(np.float64)).any(axis=1)
     coverage = float(covered.mean()) if covered.size else 0.0
 
     directions = cfg["sphere_surface_samples"]
     samples = int(centers.shape[0]) * directions
-    sample_z = np.float32(1.0) - np.float32(2.0) * (np.arange(directions, dtype=np.float32) + np.float32(0.5)) / np.float32(directions)
-    ring = np.sqrt(np.maximum(np.float32(1.0) - sample_z * sample_z, np.float32(0.0)))
-    angle = GOLDEN_ANGLE * np.arange(directions, dtype=np.float32)
-    unit = np.stack([ring * np.cos(angle), ring * np.sin(angle), sample_z], axis=1)
+    unit = fibonacci_unit_directions(directions)
     surface_points = np.concatenate(
         [centers[index] + radii[index] * unit for index in range(centers.shape[0])],
         axis=0,
@@ -1199,6 +1214,514 @@ def sphere_fit_cases() -> dict[str, object]:
     }
 
 
+MORPHIT_WEIGHTS = {
+    "coverage": 1000.0,
+    "protrusion": 10.0,
+    "tangency": 1.0,
+    "overlap": 0.1,
+    "protrusion_samples": 128,
+}
+MORPHIT_METRICS = {"interior_samples": 512, "surface_samples": 256, "sphere_surface_samples": 64}
+MORPHIT_CUBE_CONFIG = {
+    "num_spheres": 8,
+    "iterations": 40,
+    "center_lr": 0.005,
+    "radius_lr": 0.001,
+    "grad_clip_norm": 1.0,
+    "loss_weights": MORPHIT_WEIGHTS,
+    "density_control_interval": 10,
+    "radius_threshold_ratio": 0.01,
+    "coverage_threshold_ratio": 0.05,
+    "max_spheres": 12,
+    "interior_samples": 128,
+    "metrics": MORPHIT_METRICS,
+}
+MORPHIT_FINGER_CONFIG = {
+    **MORPHIT_CUBE_CONFIG,
+    "num_spheres": 6,
+    "iterations": 6,
+    "density_control_interval": 0,
+}
+MULTI_ENV_CFG = {"weight": 1.0, "activation_distance": 0.05, "sum_distance": False, "overwrite_output": True}
+
+
+def oriented_signed_distance_with_gradient(mesh: trimesh.Trimesh, points: np.ndarray):
+    """Signed distance with the Warp sign and the gradient of that value."""
+    points = np.asarray(points, dtype=np.float64)
+    closest, distance, face = trimesh.proximity.closest_point(mesh, points)
+    normals = mesh.face_normals[face]
+    facing = np.einsum("ij,ij->i", points - closest, normals)
+    sign = np.where(facing >= 0.0, 1.0, -1.0)
+    safe = np.where(distance > 1e-8, distance, 1.0)
+    gradient = (points - closest) * (sign / safe)[:, None]
+    gradient[distance <= 1e-8] = 0.0
+    return distance * sign, gradient
+
+
+def morphit_extent(mesh: trimesh.Trimesh) -> float:
+    extents = (mesh.bounds[1] - mesh.bounds[0]).astype(np.float32)
+    return float(np.sqrt(extents[0] * extents[0] + extents[1] * extents[1] + extents[2] * extents[2]))
+
+
+def morphit_objective(mesh, centers, radii, interior_samples, protrusion_samples, weights):
+    """Independent NumPy evaluation of the four MorphIt losses and their gradient."""
+    centers = np.asarray(centers, dtype=np.float64)
+    radii = np.asarray(radii, dtype=np.float64)
+    count = centers.shape[0]
+    extent = morphit_extent(mesh)
+    temperature = extent * 0.01
+    scale = extent * extent
+    center_gradient = np.zeros((count, 3))
+    radius_gradient = np.zeros(count)
+
+    interior = halton_interior_samples(mesh, interior_samples).astype(np.float64)
+    samples = interior.shape[0]
+    gaps = np.zeros((samples, count))
+    soft_min = np.zeros(samples)
+    for sample in range(samples):
+        gaps[sample] = np.linalg.norm(interior[sample] - centers, axis=1) - radii
+        top = np.max(-gaps[sample] / temperature)
+        soft_min[sample] = -temperature * (top + np.log(np.sum(np.exp(-gaps[sample] / temperature - top))))
+    coverage = float(np.mean(np.maximum(soft_min, 0.0) ** 2) / scale)
+    for sample in range(samples):
+        if soft_min[sample] <= 0.0:
+            continue
+        top = np.max(-gaps[sample] / temperature)
+        log_sum = top + np.log(np.sum(np.exp(-gaps[sample] / temperature - top)))
+        d_loss = weights["coverage"] * 2.0 * soft_min[sample] / (samples * scale)
+        probability = np.exp(-gaps[sample] / temperature - log_sum)
+        offset = interior[sample] - centers
+        distance = np.linalg.norm(offset, axis=1)
+        unit = np.zeros_like(offset)
+        moving = distance > 0.0
+        unit[moving] = offset[moving] / distance[moving, None]
+        center_gradient -= unit * (d_loss * probability)[:, None]
+        radius_gradient -= d_loss * probability
+
+    directions = fibonacci_unit_directions(protrusion_samples).astype(np.float64)
+    per_sphere = np.zeros(count)
+    worst_sdf = np.zeros(count)
+    worst_gradient = np.zeros((count, 3))
+    worst_direction = np.zeros((count, 3))
+    for sphere in range(count):
+        for direction in directions:
+            point = centers[sphere] + direction * radii[sphere]
+            signed, gradient = oriented_signed_distance_with_gradient(mesh, point[None, :])
+            penalty = max(float(signed[0]), 0.0) ** 2
+            if penalty > per_sphere[sphere]:
+                per_sphere[sphere] = penalty
+                worst_sdf[sphere] = signed[0]
+                worst_gradient[sphere] = gradient[0]
+                worst_direction[sphere] = direction
+    top = np.max(per_sphere / temperature)
+    log_sum = top + np.log(np.sum(np.exp(per_sphere / temperature - top)))
+    protrusion = float(temperature * log_sum / scale)
+    for sphere in range(count):
+        if per_sphere[sphere] <= 0.0:
+            continue
+        probability = np.exp(per_sphere[sphere] / temperature - log_sum)
+        factor = weights["protrusion"] * probability / scale * 2.0 * max(worst_sdf[sphere], 0.0)
+        center_gradient[sphere] += worst_gradient[sphere] * factor
+        radius_gradient[sphere] += worst_gradient[sphere].dot(worst_direction[sphere]) * factor
+
+    tangency = 0.0
+    for sphere in range(count):
+        signed, gradient = oriented_signed_distance_with_gradient(mesh, centers[sphere][None, :])
+        gap = abs(float(signed[0])) - radii[sphere]
+        if gap <= 0.0:
+            continue
+        tangency += gap * gap
+        factor = weights["tangency"] * 2.0 * gap / (count * scale)
+        sign = 1.0 if signed[0] >= 0.0 else -1.0
+        center_gradient[sphere] += gradient[0] * (factor * sign)
+        radius_gradient[sphere] -= factor
+    tangency = tangency / (count * scale)
+
+    overlap = 0.0
+    overlap_scale = (count * count) * extent
+    for first in range(count):
+        for second in range(count):
+            if first == second:
+                continue
+            offset = centers[second] - centers[first]
+            distance = np.linalg.norm(offset)
+            intersection = radii[first] + radii[second] - distance
+            if intersection <= 0.0:
+                continue
+            overlap += intersection
+            factor = weights["overlap"] / overlap_scale
+            if distance > 0.0:
+                unit = offset * (factor / distance)
+                center_gradient[first] += unit
+                center_gradient[second] -= unit
+            radius_gradient[first] += factor
+            radius_gradient[second] += factor
+    overlap = overlap / overlap_scale
+
+    return (
+        {"coverage": coverage, "protrusion": protrusion, "tangency": tangency, "overlap": overlap},
+        center_gradient,
+        radius_gradient,
+    )
+
+
+def morphit_weighted_total(loss: dict[str, float], weights: dict[str, float]) -> float:
+    return sum(weights[key] * loss[key] for key in ("coverage", "protrusion", "tangency", "overlap"))
+
+
+def morphit_adam_step(centers, radii, center_gradient, radius_gradient, moments, step, cfg) -> None:
+    correction1 = 1.0 - 0.9**step
+    correction2_sqrt = np.sqrt(1.0 - 0.999**step)
+    norm = np.sqrt(np.sum(center_gradient * center_gradient))
+    center_scale = cfg["grad_clip_norm"] / (norm + 1e-6) if norm > cfg["grad_clip_norm"] else 1.0
+    norm = np.sqrt(np.sum(radius_gradient * radius_gradient))
+    radius_scale = cfg["grad_clip_norm"] / (norm + 1e-6) if norm > cfg["grad_clip_norm"] else 1.0
+    moment, variance = moments["center"]
+    moment[:] = 0.9 * moment + 0.1 * center_gradient * center_scale
+    variance[:] = 0.999 * variance + 0.001 * (center_gradient * center_scale) ** 2
+    centers -= cfg["center_lr"] / correction1 * moment / (np.sqrt(variance) / correction2_sqrt + 1e-8)
+    moment, variance = moments["radius"]
+    moment[:] = 0.9 * moment + 0.1 * radius_gradient * radius_scale
+    variance[:] = 0.999 * variance + 0.001 * (radius_gradient * radius_scale) ** 2
+    radii -= cfg["radius_lr"] / correction1 * moment / (np.sqrt(variance) / correction2_sqrt + 1e-8)
+
+
+def morphit_train(mesh: trimesh.Trimesh, cfg: dict[str, object]):
+    """Independent NumPy MorphIt training loop on the documented sample sets."""
+    seed = voxel_fit(mesh, cfg["num_spheres"])
+    centers = np.array([sphere[:3] for sphere in seed["spheres"]], dtype=np.float64)
+    radii = np.array([sphere[3] for sphere in seed["spheres"]], dtype=np.float64)
+    moments = {
+        "center": (np.zeros_like(centers), np.zeros_like(centers)),
+        "radius": (np.zeros_like(radii), np.zeros_like(radii)),
+    }
+    weights = cfg["loss_weights"]
+    extent = morphit_extent(mesh)
+    losses = []
+    last_density_control = 0
+    adam_step = 0
+    for iteration in range(cfg["iterations"]):
+        loss, center_gradient, radius_gradient = morphit_objective(
+            mesh, centers, radii, cfg["interior_samples"], weights["protrusion_samples"], weights
+        )
+        losses.append({key: float(value) for key, value in loss.items()})
+        adam_step += 1
+        morphit_adam_step(centers, radii, center_gradient, radius_gradient, moments, adam_step, cfg)
+        radii = np.maximum(radii, 1e-6)
+        if (
+            cfg["density_control_interval"] > 0
+            and iteration > 0
+            and iteration - last_density_control >= cfg["density_control_interval"]
+        ):
+            keep = radii >= cfg["radius_threshold_ratio"] * extent
+            if not keep.any():
+                keep[np.argmax(radii)] = True
+            removed = int((~keep).sum())
+            if removed:
+                centers = centers[keep]
+                radii = radii[keep]
+                moments = {
+                    "center": (np.zeros_like(centers), np.zeros_like(centers)),
+                    "radius": (np.zeros_like(radii), np.zeros_like(radii)),
+                }
+            max_spheres = cfg["max_spheres"] or min(cfg["num_spheres"] * 2, 50)
+            space = max_spheres - centers.shape[0]
+            added = 0
+            if space > 0:
+                interior = halton_interior_samples(mesh, cfg["interior_samples"]).astype(np.float64)
+                if interior.shape[0]:
+                    gaps = (
+                        np.linalg.norm(interior[:, None, :] - centers[None, :, :], axis=2)
+                        - radii[None, :]
+                    )
+                    min_coverage = gaps.min(axis=1)
+                    poor = min_coverage > cfg["coverage_threshold_ratio"] * extent
+                    if poor.any():
+                        scores = min_coverage[poor]
+                        points = interior[poor]
+                        chosen = []
+                        repel = radii.min() * 0.5
+                        for index in np.argsort(-scores, kind="stable"):
+                            if len(chosen) >= space:
+                                break
+                            point = points[index]
+                            if np.min(np.linalg.norm(centers - point, axis=1)) < repel:
+                                continue
+                            if chosen and np.min(np.linalg.norm(np.array(chosen) - point, axis=1)) < repel:
+                                continue
+                            chosen.append(point)
+                        if chosen:
+                            new_centers = np.array(chosen)
+                            signed, _ = oriented_signed_distance_with_gradient(mesh, new_centers)
+                            centers = np.vstack([centers, new_centers])
+                            radii = np.concatenate([radii, np.maximum(np.abs(signed), 1e-4)])
+                            added = len(chosen)
+            if removed or added:
+                moments = {
+                    "center": (np.zeros_like(centers), np.zeros_like(centers)),
+                    "radius": (np.zeros_like(radii), np.zeros_like(radii)),
+                }
+                adam_step = 0
+            last_density_control = iteration
+    keep = radii >= cfg["radius_threshold_ratio"] * extent
+    if not keep.any():
+        keep = np.zeros_like(keep)
+        keep[np.argmax(radii)] = True
+    return centers[keep], radii[keep], losses
+
+
+def morphit_gradient_self_check(mesh, centers, radii, interior_samples, protrusion_samples, weights, step=1e-6):
+    """Compare the analytic objective gradient with a central difference."""
+    _, analytic_centers, analytic_radii = morphit_objective(
+        mesh, centers, radii, interior_samples, protrusion_samples, weights
+    )
+    numeric_centers = np.zeros_like(analytic_centers)
+    for sphere in range(centers.shape[0]):
+        for axis in range(3):
+            delta = np.zeros_like(centers)
+            delta[sphere, axis] = step
+            plus = morphit_objective(mesh, centers + delta, radii, interior_samples, protrusion_samples, weights)[0]
+            minus = morphit_objective(mesh, centers - delta, radii, interior_samples, protrusion_samples, weights)[0]
+            numeric_centers[sphere, axis] = (
+                morphit_weighted_total(plus, weights) - morphit_weighted_total(minus, weights)
+            ) / (2 * step)
+    numeric_radii = np.zeros_like(analytic_radii)
+    for sphere in range(radii.shape[0]):
+        delta = np.zeros_like(radii)
+        delta[sphere] = step
+        plus = morphit_objective(mesh, centers, radii + delta, interior_samples, protrusion_samples, weights)[0]
+        minus = morphit_objective(mesh, centers, radii - delta, interior_samples, protrusion_samples, weights)[0]
+        numeric_radii[sphere] = (
+            morphit_weighted_total(plus, weights) - morphit_weighted_total(minus, weights)
+        ) / (2 * step)
+    return {
+        "center_max_relative_error": float(
+            np.max(np.abs(analytic_centers - numeric_centers) / np.maximum(1.0, np.abs(numeric_centers)))
+        ),
+        "radius_max_relative_error": float(
+            np.max(np.abs(analytic_radii - numeric_radii) / np.maximum(1.0, np.abs(numeric_radii)))
+        ),
+    }
+
+
+def estimate_sphere_count(mesh: trimesh.Trimesh, sphere_density: float) -> int:
+    """Independent NumPy evaluation of the sphere-count heuristic."""
+    extents = mesh.bounds[1] - mesh.bounds[0]
+    volume_cm3 = float(np.prod(extents * 100))
+    count = int(sphere_density * (1.0 / 15.0) * volume_cm3)
+    cap = max(int(100 * sphere_density), 3)
+    return max(min(cap, count), 3)
+
+
+def perturbed_spheres(mesh: trimesh.Trimesh, count: int):
+    seed = voxel_fit(mesh, count)
+    centers = np.array([sphere[:3] for sphere in seed["spheres"]], dtype=np.float32)
+    radii = np.array([sphere[3] for sphere in seed["spheres"]], dtype=np.float32)
+    offsets = np.array(
+        [
+            [0.003, -0.004, 0.005],
+            [-0.002, 0.004, -0.003],
+            [0.004, 0.003, -0.002],
+            [-0.003, -0.002, 0.004],
+            [0.002, -0.003, 0.003],
+            [-0.004, 0.002, 0.004],
+        ],
+        dtype=np.float32,
+    )
+    centers = centers + offsets[: centers.shape[0]]
+    radii = radii * np.float32(1.03) + np.linspace(-0.002, 0.002, radii.size, dtype=np.float32)
+    return centers, radii
+
+
+def morphit_cases() -> dict[str, object]:
+    """MorphIt objective, fit, and non-watertight cases on the committed meshes."""
+    cube_path = MESH_FIXTURES / "unit_cube.obj"
+    finger_path = MESH_FIXTURES / "franka_finger.obj"
+    cube = trimesh.load(cube_path, force="mesh", process=False)
+    finger = trimesh.load(finger_path, force="mesh", process=False)
+
+    objective_cases = []
+    self_check = {}
+    for name, mesh, count in (("unit_cube", cube, 3), ("franka_finger", finger, 4)):
+        centers, radii = perturbed_spheres(mesh, count)
+        losses, center_gradient, radius_gradient = morphit_objective(
+            mesh, centers, radii, 32, 8, MORPHIT_WEIGHTS
+        )
+        self_check[name] = morphit_gradient_self_check(mesh, centers.astype(np.float64), radii.astype(np.float64), 32, 8, MORPHIT_WEIGHTS)
+        objective_cases.append(
+            {
+                "name": name,
+                "fixture": cube_path.name if name == "unit_cube" else finger_path.name,
+                "interior_samples": 32,
+                "protrusion_samples": 8,
+                "centers": [[float(value) for value in center] for center in centers],
+                "radii": [float(value) for value in radii],
+                "losses": {key: float(value) for key, value in losses.items()},
+                "center_gradient": [[float(value) for value in row] for row in center_gradient],
+                "radius_gradient": [float(value) for value in radius_gradient],
+            }
+        )
+
+    fit_cases = []
+    for name, mesh, fixture, cfg in (
+        ("unit_cube", cube, cube_path, MORPHIT_CUBE_CONFIG),
+        ("franka_finger", finger, finger_path, MORPHIT_FINGER_CONFIG),
+    ):
+        centers, radii, losses = morphit_train(mesh, cfg)
+        metrics = sphere_fit_metrics(
+            mesh,
+            centers.astype(np.float32),
+            radii.astype(np.float32),
+            cfg["metrics"],
+        )
+        fit_cases.append(
+            {
+                "name": name,
+                "fixture": fixture.name,
+                "config": cfg,
+                "watertight": bool(mesh.is_watertight),
+                "spheres": [
+                    [float(value) for value in center] + [float(radius)]
+                    for center, radius in zip(centers, radii)
+                ],
+                "losses": losses,
+                "metrics": metrics,
+            }
+        )
+
+    return {
+        "generator": "tests/expected/generate_expected.py",
+        "oracle": (
+            "independent NumPy implementation of the four MorphIt losses, their analytic "
+            "gradient (checked here against a central difference), the Adam loop, the "
+            "deterministic sample sets, and the metric evaluations; closest points and face "
+            "normals come from trimesh, not from Rust"
+        ),
+        "gradient_self_check": self_check,
+        "estimate_sphere_count": {
+            "unit_cube": estimate_sphere_count(cube, 1.0),
+            "franka_finger": estimate_sphere_count(finger, 1.0),
+            "franka_finger_density_2": estimate_sphere_count(finger, 2.0),
+        },
+        "objective_cases": objective_cases,
+        "fit_cases": fit_cases,
+    }
+
+
+def rotation_wxyz(values: list[float]) -> np.ndarray:
+    w, x, y, z = (np.float64(value) for value in values)
+    norm = np.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def box_sdf(local: np.ndarray, dims: np.ndarray) -> float:
+    q = np.abs(local) - dims * 0.5
+    outside = np.maximum(q, 0.0)
+    return float(np.linalg.norm(outside) + min(float(np.max(q)), 0.0))
+
+
+def box_negative_gradient(local: np.ndarray, dims: np.ndarray) -> np.ndarray:
+    """Gradient of `-sdf` for a box, matching the Rust `primitive.rs` branch."""
+    q = np.abs(local) - dims * 0.5
+    outside = np.maximum(q, 0.0)
+    distance = float(np.linalg.norm(outside))
+    if distance > 1e-8:
+        return -outside / distance * np.where(local < 0.0, -1.0, 1.0)
+    axis = int(np.argmax(q))
+    gradient = np.zeros(3)
+    gradient[axis] = 1.0 if local[axis] < 0.0 else -1.0
+    return gradient
+
+
+def activate_collision(penetration: float, eta: float):
+    if penetration <= 0.0:
+        return 0.0, 0.0
+    if penetration > eta:
+        return penetration - 0.5 * eta, 1.0
+    return 0.5 * penetration * penetration / eta, penetration / eta
+
+
+def env_rows(cuboids, spheres, cfg):
+    """Per-sphere distance and gradient of one environment, mirroring the collision loop."""
+    count = spheres.shape[0]
+    distance = [0.0] * count
+    gradient = [[0.0] * 4 for _ in range(count)]
+    for sphere_index in range(spheres.shape[0]):
+        center = spheres[sphere_index, :3]
+        radius = spheres[sphere_index, 3]
+        radius_adjusted = float(radius) + cfg["activation_distance"]
+        total = np.zeros(4)
+        for dims, translation, rotation in cuboids:
+            local = rotation.T @ (np.asarray(center, dtype=np.float64) - translation)
+            penetration = -box_sdf(local, dims) + radius_adjusted
+            cost, scale = activate_collision(penetration, cfg["activation_distance"])
+            if cost <= 0.0:
+                continue
+            world = rotation @ box_negative_gradient(local, dims) * scale
+            total += np.array([cost, world[0], world[1], world[2]])
+        distance[sphere_index] = float(total[0]) * cfg["weight"]
+        gradient[sphere_index][0] = float(total[1]) * cfg["weight"]
+        gradient[sphere_index][1] = float(total[2]) * cfg["weight"]
+        gradient[sphere_index][2] = float(total[3]) * cfg["weight"]
+        gradient[sphere_index][3] = 0.0
+    return {"distance": distance, "gradient": gradient}
+
+
+def multi_env_cases() -> dict[str, object]:
+    """Two environments with independent cuboids, evaluated analytically in NumPy."""
+    spheres = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.05],
+            [0.22, 0.13, 0.02, 0.08],
+            [0.45, 0.0, 0.0, 0.10],
+            [0.10, -0.25, 0.12, 0.04],
+            [0.60, 0.30, -0.10, 0.06],
+        ],
+        dtype=np.float64,
+    )
+    env0 = np.array([0.5, 0.4, 0.3], dtype=np.float64)
+    env1 = np.array([0.3, 0.5, 0.2], dtype=np.float64)
+    env1_translation = np.array([0.2, -0.1, 0.05], dtype=np.float64)
+    env1_rotation = rotation_wxyz([0.9659258, 0.0, 0.0, 0.258819])  # 30 degrees about z
+    env0_moved_translation = np.array([0.05, 0.2, 0.0], dtype=np.float64)
+    identity = np.eye(3)
+    zero = np.zeros(3)
+
+    def rows(dims, translation, rotation):
+        return env_rows([(dims, translation, rotation)], spheres, MULTI_ENV_CFG)
+
+    return {
+        "generator": "tests/expected/generate_expected.py",
+        "oracle": (
+            "independent NumPy box SDF, activation band, and per-sphere accumulation of the "
+            "collision query; each environment is evaluated with its own cuboid only"
+        ),
+        "cfg": MULTI_ENV_CFG,
+        "spheres": [[float(value) for value in sphere] for sphere in spheres],
+        "env0": {
+            "dims": [float(value) for value in env0],
+            "pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            "rows": rows(env0, zero, identity),
+        },
+        "env1": {
+            "dims": [float(value) for value in env1],
+            "pose": [float(value) for value in env1_translation]
+            + [0.9659258, 0.0, 0.0, 0.258819],
+            "rows": rows(env1, env1_translation, env1_rotation),
+        },
+        "moved_env0_pose": [float(value) for value in env0_moved_translation]
+        + [1.0, 0.0, 0.0, 0.0],
+        "moved_env0_rows": rows(env0, env0_moved_translation, identity),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=str(Path(__file__).resolve().parent), help="directory for the JSON dumps")
@@ -1256,6 +1779,19 @@ def main() -> int:
     (out / "swept_collision.json").write_text(json.dumps(swept, separators=(",", ":")) + "\n")
     sphere_fit = sphere_fit_cases()
     (out / "sphere_fit.json").write_text(json.dumps(sphere_fit, separators=(",", ":")) + "\n")
+    multi_env = multi_env_cases()
+    (out / "multi_env.json").write_text(json.dumps(multi_env, indent=2) + "\n")
+    morphit = morphit_cases()
+    (out / "morphit.json").write_text(json.dumps(morphit, indent=2) + "\n")
+    print(
+        "wrote",
+        out / "multi_env.json",
+        out / "morphit.json",
+        f"({len(multi_env['spheres'])} multi-env spheres,",
+        f"{len(morphit['objective_cases'])} morphit objective cases,",
+        f"{len(morphit['fit_cases'][0]['spheres'])} cube fit spheres,",
+        f"{len(morphit['fit_cases'][1]['spheres'])} finger fit spheres)",
+    )
     print(
         "wrote",
         out / "scene_defaults.json",

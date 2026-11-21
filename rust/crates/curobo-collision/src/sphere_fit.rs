@@ -222,6 +222,28 @@ pub fn fit_spheres_to_mesh(
     })
 }
 
+/// Estimate the sphere count of `mesh` from its bounding-box volume.
+///
+/// Ports `curobo/_src/geom/sphere_fit/sphere_count.py`: one sphere per 15 cm³
+/// of bounding-box volume, scaled by `sphere_density` and clamped to
+/// `[3, max(int(100 * sphere_density), 3)]`. Both the raw count and the cap
+/// scale with the density, so `0.5` halves the maximum and `2.0` doubles it.
+/// This is the automatic count `fit_spheres_to_mesh` uses when the caller does
+/// not name one, and the count MorphIt fits to.
+pub fn estimate_sphere_count(mesh: &TriangleMesh, sphere_density: f32) -> usize {
+    const BASE_DENSITY: f32 = 1.0 / 15.0;
+    const MIN_SPHERES: usize = 3;
+    const MAX_SPHERES: f32 = 100.0;
+
+    let [lower, upper] = mesh.bounds();
+    let volume_cm3 = ((upper[0] - lower[0]) * 100.0)
+        * ((upper[1] - lower[1]) * 100.0)
+        * ((upper[2] - lower[2]) * 100.0);
+    let count = (sphere_density * BASE_DENSITY * volume_cm3) as usize;
+    let cap = ((MAX_SPHERES * sphere_density) as usize).max(MIN_SPHERES);
+    count.min(cap).max(MIN_SPHERES)
+}
+
 /// Per-axis cell count of the fitting grid.
 fn axis_count(extent: f32, pitch: f32) -> usize {
     let ratio = extent / pitch - AXIS_TOLERANCE;
@@ -324,29 +346,7 @@ pub fn compute_sphere_fit_metrics(
     ];
 
     // Coverage: interior Halton samples inside at least one sphere.
-    let mut interior = Vec::with_capacity(cfg.interior_samples);
-    let budget = cfg
-        .interior_samples
-        .saturating_mul(INTERIOR_CANDIDATE_BUDGET);
-    for index in 1..=budget {
-        if interior.len() == cfg.interior_samples {
-            break;
-        }
-        let u = [
-            radical_inverse(index as u32, 2),
-            radical_inverse(index as u32, 3),
-            radical_inverse(index as u32, 5),
-        ];
-        let point = Vec3::from_array([
-            lower[0] + u[0] * extents[0],
-            lower[1] + u[1] * extents[1],
-            lower[2] + u[2] * extents[2],
-        ])
-        .expect("a Halton point inside finite bounds is finite");
-        if mesh.oriented_signed_distance(point) < 0.0 {
-            interior.push(point);
-        }
-    }
+    let interior = interior_samples(mesh, cfg.interior_samples);
     let mut covered = 0usize;
     for point in &interior {
         if spheres
@@ -365,16 +365,11 @@ pub fn compute_sphere_fit_metrics(
     // Protrusion: Fibonacci directions on every sphere surface.
     let mut protruding: Vec<f32> = Vec::new();
     let mut sampled = 0usize;
-    let directions = cfg.sphere_surface_samples.max(1);
+    let directions = fibonacci_directions(cfg.sphere_surface_samples.max(1));
     for sphere in spheres {
         let center = Vec3::from_array(sphere.center).expect("a fitted center is finite");
-        for sample in 0..directions {
-            let z = 1.0 - 2.0 * (sample as f32 + 0.5) / directions as f32;
-            let ring = (1.0 - z * z).max(0.0).sqrt();
-            let angle = GOLDEN_ANGLE * sample as f32;
-            let direction = Vec3::from_array([ring * angle.cos(), ring * angle.sin(), z])
-                .expect("a unit direction is finite");
-            let point = center + direction * sphere.radius;
+        for direction in &directions {
+            let point = center + *direction * sphere.radius;
             sampled += 1;
             let signed = mesh.oriented_signed_distance(point);
             if signed > 0.0 {
@@ -480,6 +475,63 @@ fn surface_samples(mesh: &TriangleMesh, count: usize) -> Vec<Vec3> {
 /// Fractional part of a non-negative value.
 fn fractional(value: f32) -> f32 {
     value - value.floor()
+}
+
+/// Interior samples of the mesh, drawn from a 3D Halton sequence.
+///
+/// Sample `i` maps the radical inverses of `i` in bases 2, 3, and 5 into the
+/// mesh bounding box, and the first `count` points below the surface are kept.
+/// At most [`INTERIOR_CANDIDATE_BUDGET`] candidates are tried per accepted
+/// point. Every consumer of interior samples, the fit metrics and the MorphIt
+/// coverage loss, shares this set so they agree on what "inside" means.
+pub(crate) fn interior_samples(mesh: &TriangleMesh, count: usize) -> Vec<Vec3> {
+    let [lower, upper] = mesh.bounds();
+    let extents = [
+        upper[0] - lower[0],
+        upper[1] - lower[1],
+        upper[2] - lower[2],
+    ];
+    let mut interior = Vec::with_capacity(count);
+    let budget = count.saturating_mul(INTERIOR_CANDIDATE_BUDGET);
+    for index in 1..=budget {
+        if interior.len() == count {
+            break;
+        }
+        let u = [
+            radical_inverse(index as u32, 2),
+            radical_inverse(index as u32, 3),
+            radical_inverse(index as u32, 5),
+        ];
+        let point = Vec3::from_array([
+            lower[0] + u[0] * extents[0],
+            lower[1] + u[1] * extents[1],
+            lower[2] + u[2] * extents[2],
+        ])
+        .expect("a Halton point inside finite bounds is finite");
+        if mesh.oriented_signed_distance(point) < 0.0 {
+            interior.push(point);
+        }
+    }
+    interior
+}
+
+/// Unit directions of the deterministic Fibonacci sphere.
+///
+/// Direction `sample` sits at height `1 - 2 * (sample + 0.5) / count`, starting
+/// at the south pole, with its azimuth advanced by [`GOLDEN_ANGLE`].
+pub(crate) fn fibonacci_directions(count: usize) -> Vec<Vec3> {
+    let count = count.max(1);
+    let mut directions = Vec::with_capacity(count);
+    for sample in 0..count {
+        let z = 1.0 - 2.0 * (sample as f32 + 0.5) / count as f32;
+        let ring = (1.0 - z * z).max(0.0).sqrt();
+        let angle = GOLDEN_ANGLE * sample as f32;
+        directions.push(
+            Vec3::from_array([ring * angle.cos(), ring * angle.sin(), z])
+                .expect("a unit direction is finite"),
+        );
+    }
+    directions
 }
 
 /// Radical inverse of `index` in `base`, the Halton coordinate.

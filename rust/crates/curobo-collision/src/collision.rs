@@ -44,7 +44,7 @@ use curobo_types::{Tensor, Vec3};
 
 use crate::error::SceneError;
 use crate::primitive::{require_finite, require_non_negative};
-use crate::scene::Scene;
+use crate::scene::{MultiEnvScene, Scene};
 
 /// cuRobo `LINK_AABB_EPSILON`: link-AABB inflation before a broadphase
 /// rejection, in meters.
@@ -964,75 +964,125 @@ impl SceneCollision {
     pub fn forward(&mut self, scene: &Scene, spheres: &Tensor) -> Result<(), SceneError> {
         let [batch, horizon, count] = sphere_shape(spheres, "robot spheres")?;
         self.setup_buffers(batch, horizon, count)?;
+        self.reset_output();
+        let data = spheres.data();
+        for state in 0..batch * horizon {
+            self.accumulate_state(scene, data, count, state);
+        }
+        Ok(())
+    }
+
+    /// Evaluate every state against the environment its batch row names.
+    ///
+    /// `env_query_idx` is the Python `env_query_idx` tensor: one environment
+    /// index per batch row, and every horizon step of a row queries that
+    /// environment. Obstacle storage is never shared: each environment's state
+    /// is read through its own index, so an update to one environment only
+    /// changes the rows that name it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::TensorShape`] when the spheres are not
+    /// `[batch, horizon, num_spheres, 4]` or when `env_query_idx` does not hold
+    /// exactly `batch` entries, [`SceneError::NonFinite`] for a non-finite
+    /// sphere, and [`SceneError::EnvIndex`] for an environment index outside
+    /// the scene. Indices are checked before any output is written.
+    pub fn forward_multi_env(
+        &mut self,
+        scene: &MultiEnvScene,
+        spheres: &Tensor,
+        env_query_idx: &[u32],
+    ) -> Result<(), SceneError> {
+        let [batch, horizon, count] = sphere_shape(spheres, "robot spheres")?;
+        if env_query_idx.len() != batch {
+            return Err(SceneError::TensorShape {
+                what: "env_query_idx",
+                expected: "[batch]",
+                found: vec![env_query_idx.len()],
+            });
+        }
+        for &env in env_query_idx {
+            scene.env(env as usize)?;
+        }
+        self.setup_buffers(batch, horizon, count)?;
+        self.reset_output();
+        let data = spheres.data();
+        for state in 0..batch * horizon {
+            let env = env_query_idx[state / horizon] as usize;
+            let env_scene = scene.env(env)?;
+            self.accumulate_state(env_scene, data, count, state);
+        }
+        Ok(())
+    }
+
+    fn reset_output(&mut self) {
+        if !self.cfg.overwrite_output {
+            return;
+        }
+        for value in self.distance.data_mut() {
+            *value = 0.0;
+        }
+        for value in self.gradient.data_mut() {
+            *value = 0.0;
+        }
+    }
+
+    /// Accumulate one `[num_spheres, 4]` state against `scene`.
+    fn accumulate_state(&mut self, scene: &Scene, data: &[f32], count: usize, state: usize) {
         let weight = self.cfg.weight;
         let eta = self.cfg.activation_distance;
         let sum_distance = self.cfg.sum_distance;
         let overwrite = self.cfg.overwrite_output;
 
-        if overwrite {
-            for value in self.distance.data_mut() {
-                *value = 0.0;
+        let mut state_cost = 0.0f32;
+        for sphere in 0..count {
+            let offset = (state * count + sphere) * 4;
+            let radius = data[offset + 3];
+            let mut accumulator = [0.0f32; 4];
+            if radius >= 0.0 {
+                let radius_adjusted = radius + eta;
+                let center = Vec3::from_array([data[offset], data[offset + 1], data[offset + 2]])
+                    .expect("the sphere tensor is finite");
+                scene.visit_entries(&mut |_, entry| {
+                    let local = entry.inverse().transform_point(center);
+                    let (sdf, gradient) = entry.local_sdf_with_gradient(local, radius_adjusted);
+                    let penetration = -sdf + radius_adjusted;
+                    if penetration <= 0.0 {
+                        return;
+                    }
+                    let (cost, scale) = activate_collision(penetration, eta);
+                    let world = entry.pose().transform_vector(gradient * scale);
+                    accumulator[0] += cost;
+                    accumulator[1] += world.x();
+                    accumulator[2] += world.y();
+                    accumulator[3] += world.z();
+                });
             }
-            for value in self.gradient.data_mut() {
-                *value = 0.0;
-            }
-        }
-
-        let data = spheres.data();
-        let states = batch * horizon;
-        for state in 0..states {
-            let mut state_cost = 0.0f32;
-            for sphere in 0..count {
-                let offset = (state * count + sphere) * 4;
-                let radius = data[offset + 3];
-                let mut accumulator = [0.0f32; 4];
-                if radius >= 0.0 {
-                    let radius_adjusted = radius + eta;
-                    let center =
-                        Vec3::from_array([data[offset], data[offset + 1], data[offset + 2]])
-                            .expect("the sphere tensor is finite");
-                    scene.visit_entries(&mut |_, entry| {
-                        let local = entry.inverse().transform_point(center);
-                        let (sdf, gradient) = entry.local_sdf_with_gradient(local, radius_adjusted);
-                        let penetration = -sdf + radius_adjusted;
-                        if penetration <= 0.0 {
-                            return;
-                        }
-                        let (cost, scale) = activate_collision(penetration, eta);
-                        let world = entry.pose().transform_vector(gradient * scale);
-                        accumulator[0] += cost;
-                        accumulator[1] += world.x();
-                        accumulator[2] += world.y();
-                        accumulator[3] += world.z();
-                    });
-                }
-                self.contribution[sphere] = accumulator;
-                let base = (state * count + sphere) * 4;
-                if overwrite {
-                    self.gradient.data_mut()[base] = weight * accumulator[1];
-                    self.gradient.data_mut()[base + 1] = weight * accumulator[2];
-                    self.gradient.data_mut()[base + 2] = weight * accumulator[3];
-                    self.gradient.data_mut()[base + 3] = 0.0;
-                } else if accumulator[0] > 0.0 {
-                    self.gradient.data_mut()[base] += weight * accumulator[1];
-                    self.gradient.data_mut()[base + 1] += weight * accumulator[2];
-                    self.gradient.data_mut()[base + 2] += weight * accumulator[3];
-                }
-                if sum_distance {
-                    state_cost += weight * accumulator[0];
-                    continue;
-                }
-                if overwrite {
-                    self.distance.data_mut()[state * count + sphere] = weight * accumulator[0];
-                } else if accumulator[0] > 0.0 {
-                    self.distance.data_mut()[state * count + sphere] += weight * accumulator[0];
-                }
+            self.contribution[sphere] = accumulator;
+            let base = (state * count + sphere) * 4;
+            if overwrite {
+                self.gradient.data_mut()[base] = weight * accumulator[1];
+                self.gradient.data_mut()[base + 1] = weight * accumulator[2];
+                self.gradient.data_mut()[base + 2] = weight * accumulator[3];
+                self.gradient.data_mut()[base + 3] = 0.0;
+            } else if accumulator[0] > 0.0 {
+                self.gradient.data_mut()[base] += weight * accumulator[1];
+                self.gradient.data_mut()[base + 1] += weight * accumulator[2];
+                self.gradient.data_mut()[base + 2] += weight * accumulator[3];
             }
             if sum_distance {
-                self.distance.data_mut()[state] += state_cost;
+                state_cost += weight * accumulator[0];
+                continue;
+            }
+            if overwrite {
+                self.distance.data_mut()[state * count + sphere] = weight * accumulator[0];
+            } else if accumulator[0] > 0.0 {
+                self.distance.data_mut()[state * count + sphere] += weight * accumulator[0];
             }
         }
-        Ok(())
+        if sum_distance {
+            self.distance.data_mut()[state] += state_cost;
+        }
     }
 
     fn setup_buffers(

@@ -25,10 +25,16 @@
 //! collision cost by sphere speed.
 //!
 //! [`fit_spheres_to_mesh`] approximates a mesh with inscribed spheres on a
-//! deterministic voxel grid, [`compute_sphere_fit_metrics`] reports the coverage,
-//! protrusion, and gap quality of that approximation, and [`AttachmentManager`]
+//! deterministic voxel grid, [`morphit_sphere_fit`] refines those seeds with the
+//! MorphIt Adam objective, [`compute_sphere_fit_metrics`] reports the coverage,
+//! protrusion, and gap quality of either fit, and [`AttachmentManager`]
 //! installs a grasped object's spheres in a robot link and combines payload
 //! inertials, without rebuilding the planner or the model.
+//!
+//! [`MultiEnvScene`] holds one independent [`Scene`] per parallel environment,
+//! the Python `SceneCollision.num_envs` storage, and
+//! [`SceneCollision::forward_multi_env`] queries the environment each batch row
+//! names, so no environment's obstacle state is reachable without its index.
 //!
 //! Distances use cuRobo's conventions: `f32` meters, `wxyz` quaternions through
 //! [`curobo_types::Se3`], local-frame signed distances that are negative inside
@@ -43,6 +49,7 @@ mod mesh;
 mod primitive;
 mod scene;
 mod sphere_fit;
+mod sphere_fit_morphit;
 mod storage;
 mod swept;
 
@@ -56,10 +63,14 @@ pub use collision::{
 pub use error::{MeshError, SceneError};
 pub use mesh::{ClosestPoint, MeshObstacle, RayHit, TriangleMesh};
 pub use primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
-pub use scene::Scene;
+pub use scene::{MultiEnvScene, Scene};
 pub use sphere_fit::{
     MAX_GRID_POINTS, SphereFitConfig, SphereFitError, SphereFitMetricCfg, SphereFitMetrics,
-    SphereFitResult, compute_sphere_fit_metrics, fit_spheres_to_mesh,
+    SphereFitResult, compute_sphere_fit_metrics, estimate_sphere_count, fit_spheres_to_mesh,
+};
+pub use sphere_fit_morphit::{
+    MorphItConfig, MorphItError, MorphItLossWeights, MorphItLosses, MorphItObjective,
+    MorphItResult, MorphItWarning, morphit_loss_and_gradient, morphit_sphere_fit,
 };
 pub use storage::{ObstacleHandle, ObstacleType, SceneCapacity};
 pub use swept::{SWEEP_STEPS, SweptCollision, SweptCollisionCfg, apply_speed_metric};
