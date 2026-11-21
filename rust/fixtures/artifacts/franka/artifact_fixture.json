@@ -1,0 +1,1397 @@
+{
+  "files": {
+    "default_joint_position.f32": "2ae55ba6ee6a9db0f3c2d10c9b9f79005eb33ad289111cb0d79491a0cb7ff6a2",
+    "fixed_transforms.f32": "91f0d903e7d8f2cfeaaf050f2843b2fcbf9c5c024a42e94a1e233049cae434d0",
+    "ik_cspace_activation_distance.f32": "71bd145b289665ed1a6f76fa379608f7067641dda9933724b20f7bca5b1529be",
+    "ik_cspace_regularization_weight.f32": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+    "ik_cspace_target_dof_weight.f32": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+    "ik_cspace_target_weight.f32": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+    "ik_cspace_weight.f32": "90048270aae8aa3e943917e3a1ce4b6075687488abd405689c41ea38523af3e9",
+    "ik_line_search_scale.f32": "35cb78ca28b04f65b1a9ac82d3b406ff4063e93911539011ab48f2b9b1ebdcb9",
+    "ik_optimization_step_max.f32": "f47aeb35e234f4a7975a30f5b38fea65f686d209f0b088b746bca5384aab3267",
+    "ik_optimizer_collision_activation_distance.f32": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+    "ik_position_bounds.f32": "08b06705b368225c58d934d563b3466cc4e76fc3f71364d9596fe858025871b4",
+    "ik_seed_positions.f32": "4348f744b39ed597d632ab4604dc639634e2e8768d61f09078bdffaa188243c9",
+    "ik_self_collision_weight.f32": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+    "ik_start_cspace_dof_weight.f32": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+    "ik_start_cspace_weight.f32": "0835a5c87ba00a93f8d84fb3bdf20866024a13fc710fc1225e3d67073543bba0",
+    "ik_velocity_bounds.f32": "55cb6ec45f2892d05f94e8fa7b99532eaf086ad24827e8ac72d7a1b40dfaf582",
+    "ik_world_collision_weight.f32": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+    "joint_link_influence_words.i32": "d066a25267b316ebcfb27489b1051961ea1801c3943685fa9cb105cb6a27dd90",
+    "joint_links_data.i16": "0656ee43f37a429628c19469b617f943f1ce308e856685d933e9c46ef07e54d4",
+    "joint_links_offsets.i16": "6ba866520d5b41853627ff9a283137bc3a4108297f9acfa3cbd5c5f9b272e09c",
+    "joint_map.i16": "371009697f68714046e9de71e73903abb89dd5d4cef48b2ef240088d3e70204c",
+    "joint_map_type.i8": "5ea2733a2baebcc717fbc18ee2c64e0e2dc94f211202cad89cb4d6c94c405216",
+    "joint_offset_map.f32": "abc5e4d1547ee33ab3496a5fcecb4d9cd62222e5e77964f4512c8ef4d93b5abf",
+    "joint_position_lower.f32": "1231815416c7923ab1e806e32d93ab7680c2172c7a9e6446f29628d3014378e6",
+    "joint_position_upper.f32": "4d077dafe4b96573f872abf1332ca891b19bd7f33c00eb26a4b87e889f7b4574",
+    "link_map.i16": "4f65a0a9bf35875b7c44b68552aeb460d531261f3cf42cc259a092ceb3bdbc60",
+    "link_masses_com.f32": "ab22734aa7a246584179eba084f096c463039e251896da83b3fdcddb2d55aa90",
+    "link_sphere_map.i16": "716134892b9075f0e46dfb95a53549b69f1b3becef29f5a26db2ffac92b84e43",
+    "link_spheres.f32": "bbf22d603d2edc04e411c4be3d1428effa95f14b40e2426165265d626bffc7aa",
+    "mapper_aot_manifest.json": "84fb973513eef1110fe5ba796246c7f3e93cfda5a9ecb8092cfe265e53f6c8ea",
+    "motion_arc_progress.f32": "4cd21418260d424676415030768f50f64a21c723e8fcc7e8095e1e52b345043c",
+    "motion_basis_acceleration.f32": "1b2418666f685690f01eaf16d9597714aea1bdb6102b9e4b79421ddd5807d961",
+    "motion_basis_jerk.f32": "b44b3929db1dc89ba6c8296835cb1db7bd7a50eabd32da5b411091ac30dc089b",
+    "motion_basis_position.f32": "5866dac63a12e50a12fc4cec1bb655c0636ac294dd8295f07eb4634d5be759db",
+    "motion_basis_velocity.f32": "0c8ba20cbc8c11a8bfbc465505cb9f9106281256d497edadfc62f3a081a8dfba",
+    "motion_fit_matrix.f32": "5a1b008ab3d90b82a7115c2ad6147859efd9fe392f8cb7890b5b5324976d1be2",
+    "motion_goal_coefficient.f32": "75c05775b126f497d04af107839e181929d256422211ddc7d38d4720313c6c86",
+    "motion_max_acceleration.f32": "d7c2d05dc444618da01123e132c0f752aa2a8cbc004a09ebd7e9cff5424b57d7",
+    "motion_max_jerk.f32": "5986bad0414539bc3be201838da9ccfc981b8d30e0bbb174a2cf14e44e837faf",
+    "motion_max_velocity.f32": "6c0da6dfb4364910ad894d9cd06f8893d2cd039556b5cf3e36ae50b7c81143bc",
+    "motion_path_normal.f32": "84ac4d6e43b66c1a021be53956ba66c9ba153b03a297d8dfbc1a8f98af6cc999",
+    "motion_start_acceleration_coefficient.f32": "9be2f56db961126203e8324318cd1f0f79e045597e97cfd2511b6cf575c300b7",
+    "motion_start_coefficient.f32": "d8050e743cc6ae795c7379d96d36ad3425dfbc57e4f78a57a2cc791a75597f38",
+    "motion_start_jerk_coefficient.f32": "1943665d944867a42bce16fb1f9e6832e60662996929f9af8114340ac8eff577",
+    "motion_start_velocity_coefficient.f32": "ea144d8fb582bcead3eeaf67adaf9634150753b028fd0d85631f9a6fb1df38df",
+    "mpc_cost_weights.f32": "556e07fedab62ab4496a19504661b6a1e364cd55c4515454059f076e6f810647",
+    "rnea_chain_map.i16": "f7a4c4ed1d8ef5446b80d30d0fe73646a7df22328666b6a68ebb17aa6d0a44a3",
+    "rnea_effort_bounds.f32": "39fecca3bcb2b0c094f3ea83f5c149299385af18d1f51b6560c8133397f2c67b",
+    "rnea_external_force_owners.i16": "4e080adced099dcf46f9f6ceb8ac778d16f8d9ea89893a1ace05603ff4a60fd5",
+    "rnea_external_force_transforms.f32": "8c75468fc96807b06465d34fd51a774ce95de36768f8e1631538d35358611b19",
+    "rnea_fixed_transforms.f32": "00f7c2efdc97c1a4e4bd2beb21654cb36e520d066c1091f7c7f38d446b0cb33a",
+    "rnea_gravity.f32": "f6449e1aee2dfc32835aac6a60d79b747d02547813b2167ec0086b07789af1bd",
+    "rnea_joint_map.i16": "aab9ab6716b55ed7e91249bdddb2ec1cf10305f552c1ea1f42674b7c022b8fa6",
+    "rnea_joint_map_type.i8": "c9180262cfd9b2bc20fdc8f3946831d1108b7acc7db1737a69cca86411bd68ce",
+    "rnea_joint_offset_map.f32": "0fb45d42ea21234e1fc8ee76d3e165480d88a172e44c7f2b8a1b7275a6e41f70",
+    "rnea_level_links.i16": "ab6dd45f1c3a7f5f98b3f5facd25bc0fd899b0d1b9629a7fd59fba9444015981",
+    "rnea_level_starts.i16": "6b1e73a0094b7b812d3b9e22cffb4f8239319847522c4fa103753b6950020f93",
+    "rnea_link_inertias.f32": "6ee5c7b80b5d66520313a4531b4b9229ae2c04ffe1a4465f456afc01aa5fb53a",
+    "rnea_link_map.i16": "ab945f48597be83a20d10edc35f36ea19de268a8b8d01216608e5d70e944a6d2",
+    "rnea_link_masses_com.f32": "8c284a8310f2d772af7b91b76022adfaf5108b12cee58c1b65904020a02b2f2b",
+    "rnea_original_link_inertias.f32": "2c796750e4b2e69b1e6835008b4435563f28857662aadae97307674af5bd2f85",
+    "rnea_original_link_masses_com.f32": "ab22734aa7a246584179eba084f096c463039e251896da83b3fdcddb2d55aa90",
+    "robot_ik_manifest.json": "300bc91a6328164ca0b619b41257381b9c370a346221edf879171813cb2b9d1d",
+    "robot_kinematics_manifest.json": "fe6f86931a5e6373e31b8a7c68f888e36362e717dea221b0ad71946347cf3979",
+    "robot_motion_manifest.json": "3e05a886cbc30384814ecf31b64717066ff75658d50f0099c70c0d7a4c524084",
+    "robot_mpc_manifest.json": "ffd390252f2c8fbb66a210daf5e886b6e683d7583ad206ab8667d4b02f3588c2",
+    "robot_rollout_manifest.json": "b0a3cb4b928493df804b54669699e5715d766a13e919c49b4528e2a439f7b66c",
+    "robot_rrt_manifest.json": "55957149295ef2afcc3d05021af72dd92b81e064dd214a1437b2985156147ca4",
+    "robot_trajopt_manifest.json": "42f47855215b2d75db343bb4886328c2bdd9cae33d50c7382fe4f08f1c5541dc",
+    "rrt_distance_weight.f32": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+    "rrt_position_lower.f32": "f78a4889c713442187e89586d916f0a1b8d827ab675ea80943bab08019128064",
+    "rrt_position_upper.f32": "720831244a9cc04edf800d0043d4b50712140d37ae861b673dac04d89f6a64c0",
+    "rrt_samples.f32": "9e50380469c14b9be2777ed34d2f470bdf60df9733496d6183a4f69a1433a236",
+    "rrt_shortcut_edge_lookup.i32": "a764e75410a3b4557c0a9350a56e873dd606dbcefab979262c0b4c4611f2e938",
+    "rrt_shortcut_pair_destinations.i32": "fb254e1cc8adde07d40539b60fd6588e3532fc2e4b0c5e6a4922f711ca0728cc",
+    "rrt_shortcut_pair_sources.i32": "64a1d3d9c7a60c2bf67eaa7da2132cec4d0d522d9499b43ab364245101858813",
+    "self_collision_padding.f32": "98ae4435740065861fe3f722ab682ccfdefb3e2ebf09406a860c36981ab8bbf8",
+    "self_collision_pairs.i16": "2741d01eb6ac2822c1a734752e91d3dc2b54f2e77d2625a706f5eecec16b07ec",
+    "sphere_collision_mask.u32": "d8f109dc93686acdbeb93d4db67dbccc89f4b7167b6f82b6ee56877c05d8bf14",
+    "tool_frame_map.i16": "a2c4aed1cf757cd9a509734a267ffc7b1166b55f4c8f9c3e3550c56e743328fc",
+    "tool_joint_links_data.i16": "0656ee43f37a429628c19469b617f943f1ce308e856685d933e9c46ef07e54d4",
+    "tool_joint_links_offsets.i16": "6ba866520d5b41853627ff9a283137bc3a4108297f9acfa3cbd5c5f9b272e09c",
+    "trajopt_acceleration_bounds.f32": "656d9173227048846d26cb1abcdac799fe2c10f8662700b0d6981cefc1656d6c",
+    "trajopt_cspace_non_terminal_weight.f32": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+    "trajopt_cspace_target_dof_weight.f32": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+    "trajopt_cspace_target_weight.f32": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+    "trajopt_jerk_bounds.f32": "8444b5e45d3706ee95b1892e6851a02b81155b4f002cefdb48b88baf223ee23e",
+    "trajopt_line_search_scale.f32": "ec805ddde29e25eb77892318bd47ec91a063acd1231c716eab2266884f757d6c",
+    "trajopt_metrics_self_collision_weight.f32": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+    "trajopt_metrics_world_collision_weight.f32": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+    "trajopt_optimization_step_max.f32": "a6bae93dcf216c0608cdb9d4dea0656818f12eec3cf86d6cb66a25657dd4781b",
+    "trajopt_position_bounds.f32": "08b06705b368225c58d934d563b3466cc4e76fc3f71364d9596fe858025871b4",
+    "trajopt_self_collision_weight.f32": "d4df9979392ae8215562f6ff21a2cabcf131917689f285b3c2942db50b7f7bb9",
+    "trajopt_state_activation_distance.f32": "6b3ec77d13b92cc38f28381c5bf068846a2804ed4ef438ff0dba568973261b8c",
+    "trajopt_state_bound_weight.f32": "6522a67f799784869a43ca36a0a2cad3c42a97c62ca07767fa4b6da3901b5ae9",
+    "trajopt_state_regularization_weight.f32": "389654023fa58e13c00a06afa7747733fab802488cb049cdab98b86ff5833c83",
+    "trajopt_tool_pose_weight.f32": "e6b5ea92bb946061c262c3ebedb8a80cc0f1907460ecc7e9b026b39bdbcb9c3c",
+    "trajopt_validation_self_collision_weight.f32": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+    "trajopt_velocity_bounds.f32": "55cb6ec45f2892d05f94e8fa7b99532eaf086ad24827e8ac72d7a1b40dfaf582",
+    "trajopt_world_collision_weight.f32": "79570bd9722fc4a8f0f0b8db6aa3c9ed1b4e3b0f9e28e7b6a0aecc641249c31a"
+  },
+  "fixture_version": 1,
+  "generator": "rust/tools/make_fixture_artifact.py",
+  "kernels": {
+    "cubin_count": 0,
+    "policy": "fixture"
+  },
+  "kind": "fixture",
+  "manifests": {
+    "ik": {
+      "file": "robot_ik_manifest.json",
+      "schema_version": 20,
+      "sha256": "300bc91a6328164ca0b619b41257381b9c370a346221edf879171813cb2b9d1d"
+    },
+    "kinematics": {
+      "file": "robot_kinematics_manifest.json",
+      "schema_version": 1,
+      "sha256": "fe6f86931a5e6373e31b8a7c68f888e36362e717dea221b0ad71946347cf3979"
+    },
+    "mapper": {
+      "file": "mapper_aot_manifest.json",
+      "schema_version": 2,
+      "sha256": "84fb973513eef1110fe5ba796246c7f3e93cfda5a9ecb8092cfe265e53f6c8ea"
+    },
+    "motion": {
+      "file": "robot_motion_manifest.json",
+      "schema_version": 10,
+      "sha256": "3e05a886cbc30384814ecf31b64717066ff75658d50f0099c70c0d7a4c524084"
+    },
+    "mpc": {
+      "file": "robot_mpc_manifest.json",
+      "schema_version": 2,
+      "sha256": "ffd390252f2c8fbb66a210daf5e886b6e683d7583ad206ab8667d4b02f3588c2"
+    },
+    "rollout": {
+      "file": "robot_rollout_manifest.json",
+      "schema_version": 1,
+      "sha256": "b0a3cb4b928493df804b54669699e5715d766a13e919c49b4528e2a439f7b66c"
+    },
+    "rrt": {
+      "file": "robot_rrt_manifest.json",
+      "schema_version": 9,
+      "sha256": "55957149295ef2afcc3d05021af72dd92b81e064dd214a1437b2985156147ca4"
+    },
+    "trajopt": {
+      "file": "robot_trajopt_manifest.json",
+      "schema_version": 25,
+      "sha256": "42f47855215b2d75db343bb4886328c2bdd9cae33d50c7382fe4f08f1c5541dc"
+    }
+  },
+  "notes": [
+    "Schema/test fixture only: manifests mirror the C++ export schemas, but kernel entries carry no device code.",
+    "Regenerate with: python rust/tools/make_fixture_artifact.py --robot franka --out rust/fixtures/artifacts/franka"
+  ],
+  "provenance": {
+    "environment": {
+      "cuda": "not_used",
+      "numpy": "2.5.5",
+      "python": "3.14.5",
+      "pyyaml": "6.0.4",
+      "yourdfpy": "0.0.60"
+    },
+    "generator": {
+      "path": "rust/tools/make_fixture_artifact.py",
+      "sha256": "484be2a33ce24c45b96cf57e0f118ab9c91d04446e833d5a490bc50ee77524f4"
+    },
+    "kernel_policy": "All kernel entries are fixture markers: no cubin, fatbin, or ptx is written, and the artifact must never be loaded as a deployment artifact.",
+    "kind": "fixture",
+    "num_dof": 7,
+    "numeric_policy": "Tier 1: every tensor is derived on the CPU from the robot YAML, the URDF, and the task YAMLs. Tier 2 Python-oracle parity for IK/TrajOpt/planner/RRT/mapper values is blocked without a CUDA host (plan gate G3); derivative B-spline bases use a CPU evaluation of the documented spline layout.",
+    "repository_git_sha": "f492df22ca96543255300cffb533c5e5c3ef3db9",
+    "schema_reference": [
+      "cpp_runtime/robot/tools/export_robot_aot.py",
+      "cpp_runtime/robot/tools/export_mpc_weights.py",
+      "cpp_runtime/mapper/tools/export_mapper_aot.py"
+    ],
+    "sources": {
+      "mapper_config": {
+        "path": "cpp_runtime/mapper/configs/small_mapper.json",
+        "sha256": "0ec2051737c3a4c4a0612c829fc6e155eaa068cf828eeae163b0b35f824a6761"
+      },
+      "marching_cubes_tables": {
+        "path": "curobo/_src/perception/mapper/marching_cubes/kernel/wp_mc_common.py",
+        "sha256": "934af213a07107076a3ee233250cf19cac1f6e3e99f1ee555b8c0f20bafb1c26"
+      },
+      "robot_config": {
+        "path": "curobo/content/configs/robot/franka.yml",
+        "sha256": "91d48371b9cd2358b0b5594bb5e93d7abbd05af436b2c28d05c41b5667e65e55"
+      },
+      "task_configs": [
+        {
+          "path": "curobo/content/configs/task/ik/lbfgs_ik.yml",
+          "sha256": "6664654a873aa961522dcf1d5b252a71ae9e851d08ebe2d159d89884889162a7"
+        },
+        {
+          "path": "curobo/content/configs/task/trajopt/lbfgs_bspline_trajopt.yml",
+          "sha256": "a8cfa2775d6fced827e243e473a00331bdc60f0e858133667add69db9c995ad3"
+        },
+        {
+          "path": "curobo/content/configs/task/trajopt/transition_bspline_trajopt.yml",
+          "sha256": "3e5d981036c967d3e3c9522d89730b19c7c631085d3070504b76853de4673c36"
+        },
+        {
+          "path": "curobo/content/configs/task/metrics_base.yml",
+          "sha256": "138044d805efd3764bf035d11e93ce15db797b6cf0e505009071eeab0cb9f95c"
+        },
+        {
+          "path": "curobo/content/configs/task/graph_planner/resources.yml",
+          "sha256": "fa9b52c9cea4289a27cdd0c33558938ef58f4d5ead85cf18ce3addfa11b1087a"
+        },
+        {
+          "path": "curobo/content/configs/task/mpc/lbfgs_mpc.yml",
+          "sha256": "7446e83bdb32245278eb341d5b28d723b5ded3269e341cc33b744da76e91f9c1"
+        }
+      ],
+      "urdf": {
+        "path": "curobo/content/assets/robot/franka_description/franka_panda.urdf",
+        "sha256": "8f4d6768e7587ca6bbc1356007af48f26b91faa82025d21d2cadc9b22a1c4802"
+      }
+    }
+  },
+  "robot": "franka",
+  "schema_versions": {
+    "ik": 20,
+    "kinematics": 1,
+    "mapper": 2,
+    "motion": 10,
+    "mpc": 2,
+    "rollout": 1,
+    "rrt": 9,
+    "trajopt": 25
+  },
+  "tensors": [
+    {
+      "bytes": 624,
+      "dtype": "float32",
+      "file": "fixed_transforms.f32",
+      "manifest": "kinematics",
+      "name": "fixed_transforms",
+      "sha256": "91f0d903e7d8f2cfeaaf050f2843b2fcbf9c5c024a42e94a1e233049cae434d0",
+      "shape": [
+        13,
+        3,
+        4
+      ]
+    },
+    {
+      "bytes": 13,
+      "dtype": "int8",
+      "file": "joint_map_type.i8",
+      "manifest": "kinematics",
+      "name": "joint_map_type",
+      "sha256": "5ea2733a2baebcc717fbc18ee2c64e0e2dc94f211202cad89cb4d6c94c405216",
+      "shape": [
+        13
+      ]
+    },
+    {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "joint_map.i16",
+      "manifest": "kinematics",
+      "name": "joint_map",
+      "sha256": "371009697f68714046e9de71e73903abb89dd5d4cef48b2ef240088d3e70204c",
+      "shape": [
+        13
+      ]
+    },
+    {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "link_map.i16",
+      "manifest": "kinematics",
+      "name": "link_map",
+      "sha256": "4f65a0a9bf35875b7c44b68552aeb460d531261f3cf42cc259a092ceb3bdbc60",
+      "shape": [
+        13
+      ]
+    },
+    {
+      "bytes": 2,
+      "dtype": "int16",
+      "file": "tool_frame_map.i16",
+      "manifest": "kinematics",
+      "name": "tool_frame_map",
+      "sha256": "a2c4aed1cf757cd9a509734a267ffc7b1166b55f4c8f9c3e3550c56e743328fc",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 104,
+      "dtype": "float32",
+      "file": "joint_offset_map.f32",
+      "manifest": "kinematics",
+      "name": "joint_offset_map",
+      "sha256": "abc5e4d1547ee33ab3496a5fcecb4d9cd62222e5e77964f4512c8ef4d93b5abf",
+      "shape": [
+        26
+      ]
+    },
+    {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "tool_joint_links_data.i16",
+      "manifest": "kinematics",
+      "name": "tool_joint_links_data",
+      "sha256": "0656ee43f37a429628c19469b617f943f1ce308e856685d933e9c46ef07e54d4",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "int16",
+      "file": "tool_joint_links_offsets.i16",
+      "manifest": "kinematics",
+      "name": "tool_joint_links_offsets",
+      "sha256": "6ba866520d5b41853627ff9a283137bc3a4108297f9acfa3cbd5c5f9b272e09c",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 52,
+      "dtype": "int32",
+      "file": "joint_link_influence_words.i32",
+      "manifest": "kinematics",
+      "name": "joint_link_influence_words",
+      "sha256": "d066a25267b316ebcfb27489b1051961ea1801c3943685fa9cb105cb6a27dd90",
+      "shape": [
+        13,
+        1
+      ]
+    },
+    {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "joint_links_data.i16",
+      "manifest": "kinematics",
+      "name": "joint_links_data",
+      "sha256": "0656ee43f37a429628c19469b617f943f1ce308e856685d933e9c46ef07e54d4",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "int16",
+      "file": "joint_links_offsets.i16",
+      "manifest": "kinematics",
+      "name": "joint_links_offsets",
+      "sha256": "6ba866520d5b41853627ff9a283137bc3a4108297f9acfa3cbd5c5f9b272e09c",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 208,
+      "dtype": "float32",
+      "file": "link_masses_com.f32",
+      "manifest": "kinematics",
+      "name": "link_masses_com",
+      "sha256": "ab22734aa7a246584179eba084f096c463039e251896da83b3fdcddb2d55aa90",
+      "shape": [
+        13,
+        4
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "joint_position_lower.f32",
+      "manifest": "ik",
+      "name": "joint_position_lower",
+      "sha256": "1231815416c7923ab1e806e32d93ab7680c2172c7a9e6446f29628d3014378e6",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "joint_position_upper.f32",
+      "manifest": "ik",
+      "name": "joint_position_upper",
+      "sha256": "4d077dafe4b96573f872abf1332ca891b19bd7f33c00eb26a4b87e889f7b4574",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "default_joint_position.f32",
+      "manifest": "ik",
+      "name": "default_joint_position",
+      "sha256": "2ae55ba6ee6a9db0f3c2d10c9b9f79005eb33ad289111cb0d79491a0cb7ff6a2",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 56000,
+      "dtype": "float32",
+      "file": "ik_seed_positions.f32",
+      "manifest": "ik",
+      "name": "seed_positions",
+      "sha256": "4348f744b39ed597d632ab4604dc639634e2e8768d61f09078bdffaa188243c9",
+      "shape": [
+        2000,
+        7
+      ]
+    },
+    {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "manifest": "ik",
+      "name": "link_spheres",
+      "sha256": "bbf22d603d2edc04e411c4be3d1428effa95f14b40e2426165265d626bffc7aa",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "manifest": "ik",
+      "name": "sphere_collision_mask",
+      "sha256": "d8f109dc93686acdbeb93d4db67dbccc89f4b7167b6f82b6ee56877c05d8bf14",
+      "shape": [
+        1,
+        65
+      ]
+    },
+    {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "manifest": "ik",
+      "name": "link_sphere_map",
+      "sha256": "716134892b9075f0e46dfb95a53549b69f1b3becef29f5a26db2ffac92b84e43",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "ik_position_bounds.f32",
+      "manifest": "ik",
+      "name": "ik_position_bounds",
+      "sha256": "08b06705b368225c58d934d563b3466cc4e76fc3f71364d9596fe858025871b4",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "ik_velocity_bounds.f32",
+      "manifest": "ik",
+      "name": "ik_velocity_bounds",
+      "sha256": "55cb6ec45f2892d05f94e8fa7b99532eaf086ad24827e8ac72d7a1b40dfaf582",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_weight.f32",
+      "manifest": "ik",
+      "name": "ik_cspace_weight",
+      "sha256": "90048270aae8aa3e943917e3a1ce4b6075687488abd405689c41ea38523af3e9",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_activation_distance.f32",
+      "manifest": "ik",
+      "name": "ik_cspace_activation_distance",
+      "sha256": "71bd145b289665ed1a6f76fa379608f7067641dda9933724b20f7bca5b1529be",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_cspace_target_weight.f32",
+      "manifest": "ik",
+      "name": "ik_cspace_target_weight",
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_cspace_target_dof_weight.f32",
+      "manifest": "ik",
+      "name": "ik_cspace_target_dof_weight",
+      "sha256": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_regularization_weight.f32",
+      "manifest": "ik",
+      "name": "ik_cspace_regularization_weight",
+      "sha256": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_start_cspace_weight.f32",
+      "manifest": "ik",
+      "name": "ik_start_cspace_weight",
+      "sha256": "0835a5c87ba00a93f8d84fb3bdf20866024a13fc710fc1225e3d67073543bba0",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_start_cspace_dof_weight.f32",
+      "manifest": "ik",
+      "name": "ik_start_cspace_dof_weight",
+      "sha256": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_world_collision_weight.f32",
+      "manifest": "ik",
+      "name": "ik_world_collision_weight",
+      "sha256": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_self_collision_weight.f32",
+      "manifest": "ik",
+      "name": "ik_self_collision_weight",
+      "sha256": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_optimizer_collision_activation_distance.f32",
+      "manifest": "ik",
+      "name": "ik_optimizer_collision_activation_distance",
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 12,
+      "dtype": "float32",
+      "file": "ik_line_search_scale.f32",
+      "manifest": "ik",
+      "name": "ik_line_search_scale",
+      "sha256": "35cb78ca28b04f65b1a9ac82d3b406ff4063e93911539011ab48f2b9b1ebdcb9",
+      "shape": [
+        3
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_optimization_step_max.f32",
+      "manifest": "ik",
+      "name": "ik_optimization_step_max",
+      "sha256": "f47aeb35e234f4a7975a30f5b38fea65f686d209f0b088b746bca5384aab3267",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "manifest": "ik",
+      "name": "self_collision_padding",
+      "sha256": "98ae4435740065861fe3f722ab682ccfdefb3e2ebf09406a860c36981ab8bbf8",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "manifest": "ik",
+      "name": "self_collision_pairs",
+      "sha256": "2741d01eb6ac2822c1a734752e91d3dc2b54f2e77d2625a706f5eecec16b07ec",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    {
+      "bytes": 336,
+      "dtype": "float32",
+      "file": "rnea_fixed_transforms.f32",
+      "manifest": "rollout",
+      "name": "fixed_transforms",
+      "sha256": "00f7c2efdc97c1a4e4bd2beb21654cb36e520d066c1091f7c7f38d446b0cb33a",
+      "shape": [
+        7,
+        3,
+        4
+      ]
+    },
+    {
+      "bytes": 112,
+      "dtype": "float32",
+      "file": "rnea_link_masses_com.f32",
+      "manifest": "rollout",
+      "name": "link_masses_com",
+      "sha256": "8c284a8310f2d772af7b91b76022adfaf5108b12cee58c1b65904020a02b2f2b",
+      "shape": [
+        7,
+        4
+      ]
+    },
+    {
+      "bytes": 224,
+      "dtype": "float32",
+      "file": "rnea_link_inertias.f32",
+      "manifest": "rollout",
+      "name": "link_inertias",
+      "sha256": "6ee5c7b80b5d66520313a4531b4b9229ae2c04ffe1a4465f456afc01aa5fb53a",
+      "shape": [
+        7,
+        8
+      ]
+    },
+    {
+      "bytes": 208,
+      "dtype": "float32",
+      "file": "rnea_original_link_masses_com.f32",
+      "manifest": "rollout",
+      "name": "original_link_masses_com",
+      "sha256": "ab22734aa7a246584179eba084f096c463039e251896da83b3fdcddb2d55aa90",
+      "shape": [
+        13,
+        4
+      ]
+    },
+    {
+      "bytes": 416,
+      "dtype": "float32",
+      "file": "rnea_original_link_inertias.f32",
+      "manifest": "rollout",
+      "name": "original_link_inertias",
+      "sha256": "2c796750e4b2e69b1e6835008b4435563f28857662aadae97307674af5bd2f85",
+      "shape": [
+        13,
+        8
+      ]
+    },
+    {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "rnea_external_force_owners.i16",
+      "manifest": "rollout",
+      "name": "external_force_owners",
+      "sha256": "4e080adced099dcf46f9f6ceb8ac778d16f8d9ea89893a1ace05603ff4a60fd5",
+      "shape": [
+        13
+      ]
+    },
+    {
+      "bytes": 624,
+      "dtype": "float32",
+      "file": "rnea_external_force_transforms.f32",
+      "manifest": "rollout",
+      "name": "external_force_transforms",
+      "sha256": "8c75468fc96807b06465d34fd51a774ce95de36768f8e1631538d35358611b19",
+      "shape": [
+        13,
+        12
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "rnea_effort_bounds.f32",
+      "manifest": "rollout",
+      "name": "effort_bounds",
+      "sha256": "39fecca3bcb2b0c094f3ea83f5c149299385af18d1f51b6560c8133397f2c67b",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 7,
+      "dtype": "int8",
+      "file": "rnea_joint_map_type.i8",
+      "manifest": "rollout",
+      "name": "joint_map_type",
+      "sha256": "c9180262cfd9b2bc20fdc8f3946831d1108b7acc7db1737a69cca86411bd68ce",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_joint_map.i16",
+      "manifest": "rollout",
+      "name": "joint_map",
+      "sha256": "aab9ab6716b55ed7e91249bdddb2ec1cf10305f552c1ea1f42674b7c022b8fa6",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_link_map.i16",
+      "manifest": "rollout",
+      "name": "link_map",
+      "sha256": "ab945f48597be83a20d10edc35f36ea19de268a8b8d01216608e5d70e944a6d2",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_chain_map.i16",
+      "manifest": "rollout",
+      "name": "chain_map",
+      "sha256": "f7a4c4ed1d8ef5446b80d30d0fe73646a7df22328666b6a68ebb17aa6d0a44a3",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "rnea_joint_offset_map.f32",
+      "manifest": "rollout",
+      "name": "joint_offset_map",
+      "sha256": "0fb45d42ea21234e1fc8ee76d3e165480d88a172e44c7f2b8a1b7275a6e41f70",
+      "shape": [
+        14
+      ]
+    },
+    {
+      "bytes": 24,
+      "dtype": "float32",
+      "file": "rnea_gravity.f32",
+      "manifest": "rollout",
+      "name": "gravity",
+      "sha256": "f6449e1aee2dfc32835aac6a60d79b747d02547813b2167ec0086b07789af1bd",
+      "shape": [
+        6
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "int16",
+      "file": "rnea_level_starts.i16",
+      "manifest": "rollout",
+      "name": "level_starts",
+      "sha256": "6b1e73a0094b7b812d3b9e22cffb4f8239319847522c4fa103753b6950020f93",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "int16",
+      "file": "rnea_level_links.i16",
+      "manifest": "rollout",
+      "name": "level_links",
+      "sha256": "ab6dd45f1c3a7f5f98b3f5facd25bc0fd899b0d1b9629a7fd59fba9444015981",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_position_bounds.f32",
+      "manifest": "trajopt",
+      "name": "position_bounds",
+      "sha256": "08b06705b368225c58d934d563b3466cc4e76fc3f71364d9596fe858025871b4",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_velocity_bounds.f32",
+      "manifest": "trajopt",
+      "name": "velocity_bounds",
+      "sha256": "55cb6ec45f2892d05f94e8fa7b99532eaf086ad24827e8ac72d7a1b40dfaf582",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_acceleration_bounds.f32",
+      "manifest": "trajopt",
+      "name": "acceleration_bounds",
+      "sha256": "656d9173227048846d26cb1abcdac799fe2c10f8662700b0d6981cefc1656d6c",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_jerk_bounds.f32",
+      "manifest": "trajopt",
+      "name": "jerk_bounds",
+      "sha256": "8444b5e45d3706ee95b1892e6851a02b81155b4f002cefdb48b88baf223ee23e",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_bound_weight.f32",
+      "manifest": "trajopt",
+      "name": "state_bound_weight",
+      "sha256": "6522a67f799784869a43ca36a0a2cad3c42a97c62ca07767fa4b6da3901b5ae9",
+      "shape": [
+        5
+      ]
+    },
+    {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_activation_distance.f32",
+      "manifest": "trajopt",
+      "name": "state_activation_distance",
+      "sha256": "6b3ec77d13b92cc38f28381c5bf068846a2804ed4ef438ff0dba568973261b8c",
+      "shape": [
+        5
+      ]
+    },
+    {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_regularization_weight.f32",
+      "manifest": "trajopt",
+      "name": "state_regularization_weight",
+      "sha256": "389654023fa58e13c00a06afa7747733fab802488cb049cdab98b86ff5833c83",
+      "shape": [
+        5
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_cspace_target_weight.f32",
+      "manifest": "trajopt",
+      "name": "cspace_target_weight",
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_cspace_non_terminal_weight.f32",
+      "manifest": "trajopt",
+      "name": "cspace_non_terminal_weight",
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "trajopt_cspace_target_dof_weight.f32",
+      "manifest": "trajopt",
+      "name": "cspace_target_dof_weight",
+      "sha256": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "trajopt_tool_pose_weight.f32",
+      "manifest": "trajopt",
+      "name": "tool_pose_weight",
+      "sha256": "e6b5ea92bb946061c262c3ebedb8a80cc0f1907460ecc7e9b026b39bdbcb9c3c",
+      "shape": [
+        2
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_world_collision_weight.f32",
+      "manifest": "trajopt",
+      "name": "world_collision_weight",
+      "sha256": "79570bd9722fc4a8f0f0b8db6aa3c9ed1b4e3b0f9e28e7b6a0aecc641249c31a",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_self_collision_weight.f32",
+      "manifest": "trajopt",
+      "name": "self_collision_weight",
+      "sha256": "d4df9979392ae8215562f6ff21a2cabcf131917689f285b3c2942db50b7f7bb9",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_metrics_world_collision_weight.f32",
+      "manifest": "trajopt",
+      "name": "metrics_world_collision_weight",
+      "sha256": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_metrics_self_collision_weight.f32",
+      "manifest": "trajopt",
+      "name": "metrics_self_collision_weight",
+      "sha256": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_validation_self_collision_weight.f32",
+      "manifest": "trajopt",
+      "name": "validation_self_collision_weight",
+      "sha256": "8894c65262f29d789d8a8edd57197d3909daba8a60e794fcfc1acc0672cf722b",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 12,
+      "dtype": "float32",
+      "file": "trajopt_line_search_scale.f32",
+      "manifest": "trajopt",
+      "name": "line_search_scale",
+      "sha256": "ec805ddde29e25eb77892318bd47ec91a063acd1231c716eab2266884f757d6c",
+      "shape": [
+        3
+      ]
+    },
+    {
+      "bytes": 448,
+      "dtype": "float32",
+      "file": "trajopt_optimization_step_max.f32",
+      "manifest": "trajopt",
+      "name": "optimization_step_max",
+      "sha256": "a6bae93dcf216c0608cdb9d4dea0656818f12eec3cf86d6cb66a25657dd4781b",
+      "shape": [
+        112
+      ]
+    },
+    {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "manifest": "trajopt",
+      "name": "link_spheres",
+      "sha256": "bbf22d603d2edc04e411c4be3d1428effa95f14b40e2426165265d626bffc7aa",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "manifest": "trajopt",
+      "name": "sphere_collision_mask",
+      "sha256": "d8f109dc93686acdbeb93d4db67dbccc89f4b7167b6f82b6ee56877c05d8bf14",
+      "shape": [
+        1,
+        65
+      ]
+    },
+    {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "manifest": "trajopt",
+      "name": "link_sphere_map",
+      "sha256": "716134892b9075f0e46dfb95a53549b69f1b3becef29f5a26db2ffac92b84e43",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "manifest": "trajopt",
+      "name": "self_collision_padding",
+      "sha256": "98ae4435740065861fe3f722ab682ccfdefb3e2ebf09406a860c36981ab8bbf8",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "manifest": "trajopt",
+      "name": "self_collision_pairs",
+      "sha256": "2741d01eb6ac2822c1a734752e91d3dc2b54f2e77d2625a706f5eecec16b07ec",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_position_lower.f32",
+      "manifest": "rrt",
+      "name": "position_lower",
+      "sha256": "f78a4889c713442187e89586d916f0a1b8d827ab675ea80943bab08019128064",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_position_upper.f32",
+      "manifest": "rrt",
+      "name": "position_upper",
+      "sha256": "720831244a9cc04edf800d0043d4b50712140d37ae861b673dac04d89f6a64c0",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_distance_weight.f32",
+      "manifest": "rrt",
+      "name": "distance_weight",
+      "sha256": "6f3a1a9d59ae648b4f66e10802905ef54f901e2409b9e01e653a05fd7c4ff786",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 56000,
+      "dtype": "float32",
+      "file": "rrt_samples.f32",
+      "manifest": "rrt",
+      "name": "samples",
+      "sha256": "9e50380469c14b9be2777ed34d2f470bdf60df9733496d6183a4f69a1433a236",
+      "shape": [
+        2000,
+        7
+      ]
+    },
+    {
+      "bytes": 420,
+      "dtype": "int32",
+      "file": "rrt_shortcut_pair_sources.i32",
+      "manifest": "rrt",
+      "name": "shortcut_pair_sources",
+      "sha256": "64a1d3d9c7a60c2bf67eaa7da2132cec4d0d522d9499b43ab364245101858813",
+      "shape": [
+        105
+      ]
+    },
+    {
+      "bytes": 420,
+      "dtype": "int32",
+      "file": "rrt_shortcut_pair_destinations.i32",
+      "manifest": "rrt",
+      "name": "shortcut_pair_destinations",
+      "sha256": "fb254e1cc8adde07d40539b60fd6588e3532fc2e4b0c5e6a4922f711ca0728cc",
+      "shape": [
+        105
+      ]
+    },
+    {
+      "bytes": 1024,
+      "dtype": "int32",
+      "file": "rrt_shortcut_edge_lookup.i32",
+      "manifest": "rrt",
+      "name": "shortcut_edge_lookup",
+      "sha256": "a764e75410a3b4557c0a9350a56e873dd606dbcefab979262c0b4c4611f2e938",
+      "shape": [
+        256
+      ]
+    },
+    {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "manifest": "rrt",
+      "name": "link_spheres",
+      "sha256": "bbf22d603d2edc04e411c4be3d1428effa95f14b40e2426165265d626bffc7aa",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "manifest": "rrt",
+      "name": "sphere_collision_mask",
+      "sha256": "d8f109dc93686acdbeb93d4db67dbccc89f4b7167b6f82b6ee56877c05d8bf14",
+      "shape": [
+        1,
+        65
+      ]
+    },
+    {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "manifest": "rrt",
+      "name": "link_sphere_map",
+      "sha256": "716134892b9075f0e46dfb95a53549b69f1b3becef29f5a26db2ffac92b84e43",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "manifest": "rrt",
+      "name": "self_collision_padding",
+      "sha256": "98ae4435740065861fe3f722ab682ccfdefb3e2ebf09406a860c36981ab8bbf8",
+      "shape": [
+        65
+      ]
+    },
+    {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "manifest": "rrt",
+      "name": "self_collision_pairs",
+      "sha256": "2741d01eb6ac2822c1a734752e91d3dc2b54f2e77d2625a706f5eecec16b07ec",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    {
+      "bytes": 324,
+      "dtype": "float32",
+      "file": "motion_arc_progress.f32",
+      "manifest": "motion",
+      "name": "arc_progress",
+      "sha256": "4cd21418260d424676415030768f50f64a21c723e8fcc7e8095e1e52b345043c",
+      "shape": [
+        81
+      ]
+    },
+    {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_fit_matrix.f32",
+      "manifest": "motion",
+      "name": "fit_matrix",
+      "sha256": "5a1b008ab3d90b82a7115c2ad6147859efd9fe392f8cb7890b5b5324976d1be2",
+      "shape": [
+        15,
+        81
+      ]
+    },
+    {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_coefficient.f32",
+      "manifest": "motion",
+      "name": "start_coefficient",
+      "sha256": "d8050e743cc6ae795c7379d96d36ad3425dfbc57e4f78a57a2cc791a75597f38",
+      "shape": [
+        15
+      ]
+    },
+    {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_velocity_coefficient.f32",
+      "manifest": "motion",
+      "name": "start_velocity_coefficient",
+      "sha256": "ea144d8fb582bcead3eeaf67adaf9634150753b028fd0d85631f9a6fb1df38df",
+      "shape": [
+        15
+      ]
+    },
+    {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_acceleration_coefficient.f32",
+      "manifest": "motion",
+      "name": "start_acceleration_coefficient",
+      "sha256": "9be2f56db961126203e8324318cd1f0f79e045597e97cfd2511b6cf575c300b7",
+      "shape": [
+        15
+      ]
+    },
+    {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_jerk_coefficient.f32",
+      "manifest": "motion",
+      "name": "start_jerk_coefficient",
+      "sha256": "1943665d944867a42bce16fb1f9e6832e60662996929f9af8114340ac8eff577",
+      "shape": [
+        15
+      ]
+    },
+    {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_goal_coefficient.f32",
+      "manifest": "motion",
+      "name": "goal_coefficient",
+      "sha256": "75c05775b126f497d04af107839e181929d256422211ddc7d38d4720313c6c86",
+      "shape": [
+        15
+      ]
+    },
+    {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_position.f32",
+      "manifest": "motion",
+      "name": "basis_position",
+      "sha256": "5866dac63a12e50a12fc4cec1bb655c0636ac294dd8295f07eb4634d5be759db",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_velocity.f32",
+      "manifest": "motion",
+      "name": "basis_velocity",
+      "sha256": "0c8ba20cbc8c11a8bfbc465505cb9f9106281256d497edadfc62f3a081a8dfba",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_acceleration.f32",
+      "manifest": "motion",
+      "name": "basis_acceleration",
+      "sha256": "1b2418666f685690f01eaf16d9597714aea1bdb6102b9e4b79421ddd5807d961",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_jerk.f32",
+      "manifest": "motion",
+      "name": "basis_jerk",
+      "sha256": "b44b3929db1dc89ba6c8296835cb1db7bd7a50eabd32da5b411091ac30dc089b",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    {
+      "bytes": 900,
+      "dtype": "float32",
+      "file": "motion_path_normal.f32",
+      "manifest": "motion",
+      "name": "path_normal",
+      "sha256": "84ac4d6e43b66c1a021be53956ba66c9ba153b03a297d8dfbc1a8f98af6cc999",
+      "shape": [
+        15,
+        15
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_velocity.f32",
+      "manifest": "motion",
+      "name": "max_velocity",
+      "sha256": "6c0da6dfb4364910ad894d9cd06f8893d2cd039556b5cf3e36ae50b7c81143bc",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_acceleration.f32",
+      "manifest": "motion",
+      "name": "max_acceleration",
+      "sha256": "d7c2d05dc444618da01123e132c0f752aa2a8cbc004a09ebd7e9cff5424b57d7",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_jerk.f32",
+      "manifest": "motion",
+      "name": "max_jerk",
+      "sha256": "5986bad0414539bc3be201838da9ccfc981b8d30e0bbb174a2cf14e44e837faf",
+      "shape": [
+        7
+      ]
+    },
+    {
+      "bytes": 76,
+      "dtype": "float32",
+      "file": "mpc_cost_weights.f32",
+      "manifest": "mpc",
+      "name": "mpc_cost_weights",
+      "sha256": "556e07fedab62ab4496a19504661b6a1e364cd55c4515454059f076e6f810647",
+      "shape": [
+        19
+      ]
+    }
+  ]
+}

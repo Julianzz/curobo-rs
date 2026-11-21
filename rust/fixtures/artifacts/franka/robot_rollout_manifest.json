@@ -1,0 +1,230 @@
+{
+  "arch": "fixture",
+  "forward_profiles": {
+    "count": 1,
+    "profile_0": {
+      "kernel": {
+        "block_dim": 32,
+        "fixture": true,
+        "kind": "fixture",
+        "shared_memory": 0,
+        "source": "fixture_no_cubin",
+        "symbol": "curobo::dynamics::rnea_forward_kernel<7, 7, 1, false, true, true, false>"
+      },
+      "max_states": 196608,
+      "threads_per_batch": 1
+    }
+  },
+  "level_link_indices": 2,
+  "num_dof": 7,
+  "num_levels": 1,
+  "num_links": 7,
+  "num_original_links": 13,
+  "profiles": {
+    "ik": {
+      "cache_floats_per_link": 20,
+      "kernels": {
+        "backward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_backward_kernel<7, 7, 1, false, true, true, false>"
+        },
+        "forward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_forward_kernel<7, 7, 1, false, true, true, false>"
+        }
+      },
+      "threads_per_batch": 1
+    },
+    "rrt": {
+      "cache_floats_per_link": 20,
+      "kernels": {
+        "backward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_backward_kernel<7, 7, 1, false, true, true, false>"
+        },
+        "forward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_forward_kernel<7, 7, 1, false, true, true, false>"
+        }
+      },
+      "threads_per_batch": 1
+    },
+    "trajopt": {
+      "cache_floats_per_link": 20,
+      "kernels": {
+        "backward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_backward_kernel<7, 7, 1, false, true, true, false>"
+        },
+        "forward": {
+          "block_dim": 32,
+          "fixture": true,
+          "kind": "fixture",
+          "shared_memory": 0,
+          "source": "fixture_no_cubin",
+          "symbol": "curobo::dynamics::rnea_forward_kernel<7, 7, 1, false, true, true, false>"
+        }
+      },
+      "threads_per_batch": 1
+    }
+  },
+  "schema_version": 1,
+  "tensors": {
+    "chain_map": {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_chain_map.i16",
+      "shape": [
+        7
+      ]
+    },
+    "effort_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "rnea_effort_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "external_force_owners": {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "rnea_external_force_owners.i16",
+      "shape": [
+        13
+      ]
+    },
+    "external_force_transforms": {
+      "bytes": 624,
+      "dtype": "float32",
+      "file": "rnea_external_force_transforms.f32",
+      "shape": [
+        13,
+        12
+      ]
+    },
+    "fixed_transforms": {
+      "bytes": 336,
+      "dtype": "float32",
+      "file": "rnea_fixed_transforms.f32",
+      "shape": [
+        7,
+        3,
+        4
+      ]
+    },
+    "gravity": {
+      "bytes": 24,
+      "dtype": "float32",
+      "file": "rnea_gravity.f32",
+      "shape": [
+        6
+      ]
+    },
+    "joint_map": {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_joint_map.i16",
+      "shape": [
+        7
+      ]
+    },
+    "joint_map_type": {
+      "bytes": 7,
+      "dtype": "int8",
+      "file": "rnea_joint_map_type.i8",
+      "shape": [
+        7
+      ]
+    },
+    "joint_offset_map": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "rnea_joint_offset_map.f32",
+      "shape": [
+        14
+      ]
+    },
+    "level_links": {
+      "bytes": 4,
+      "dtype": "int16",
+      "file": "rnea_level_links.i16",
+      "shape": [
+        2
+      ]
+    },
+    "level_starts": {
+      "bytes": 4,
+      "dtype": "int16",
+      "file": "rnea_level_starts.i16",
+      "shape": [
+        2
+      ]
+    },
+    "link_inertias": {
+      "bytes": 224,
+      "dtype": "float32",
+      "file": "rnea_link_inertias.f32",
+      "shape": [
+        7,
+        8
+      ]
+    },
+    "link_map": {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "rnea_link_map.i16",
+      "shape": [
+        7
+      ]
+    },
+    "link_masses_com": {
+      "bytes": 112,
+      "dtype": "float32",
+      "file": "rnea_link_masses_com.f32",
+      "shape": [
+        7,
+        4
+      ]
+    },
+    "original_link_inertias": {
+      "bytes": 416,
+      "dtype": "float32",
+      "file": "rnea_original_link_inertias.f32",
+      "shape": [
+        13,
+        8
+      ]
+    },
+    "original_link_masses_com": {
+      "bytes": 208,
+      "dtype": "float32",
+      "file": "rnea_original_link_masses_com.f32",
+      "shape": [
+        13,
+        4
+      ]
+    }
+  }
+}

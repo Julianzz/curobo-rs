@@ -1,0 +1,545 @@
+{
+  "arch": "fixture",
+  "base_dt": 0.15,
+  "history": 26,
+  "interpolation_buffer_size": 1024,
+  "interpolation_dt": 0.025,
+  "kernels": {
+    "accumulate": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::accumulate_kernel"
+    },
+    "bspline_backward": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo_robot_runtime::trajectory_gradient_kernel<3, false>"
+    },
+    "bspline_backward_effort": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo_robot_runtime::trajectory_gradient_kernel<3, true>"
+    },
+    "bspline_forward": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajectory::bspline::interpolate_bspline_kernel<float, 3, (curobo::trajectory::bspline::BasisBackend)2>"
+    },
+    "bspline_single_dt": {
+      "block_dim": 256,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajectory::bspline::interpolate_bspline_single_dt_kernel<float, 3, (curobo::trajectory::bspline::BasisBackend)2>"
+    },
+    "calculate_interpolation_horizon": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::calculate_interpolation_horizon_kernel"
+    },
+    "collision_capsule": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_swept_collision_kernel<64>"
+    },
+    "collision_cuboid": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_swept_collision_kernel<64>"
+    },
+    "collision_cylinder": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 32,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_swept_collision_kernel<32>"
+    },
+    "collision_mesh": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 16,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_swept_collision_kernel<16>"
+    },
+    "cspace": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::cost::forward_cspace_state_kernel"
+    },
+    "expand_trajectory_dt": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::expand_trajectory_dt_kernel"
+    },
+    "finalize": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::finalize_kernel"
+    },
+    "initialize_actions": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::initialize_actions_kernel"
+    },
+    "kinematics": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::kinematics::kinematics_forward_spheres_kernel<13, 32, true, false, 7, 65, 1, 1>"
+    },
+    "kinematics_backward": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::kinematics::kinematics_backward_spheres_kernel<13, 7, 32, true>"
+    },
+    "lbfgs": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::kernel_lbfgs_step_circular"
+    },
+    "line_search": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::line_search::kernel_line_search<float, 3, 2, true, false>"
+    },
+    "line_search_backtracking": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::line_search::kernel_line_search<float, 3, 2, true, true>"
+    },
+    "metrics_collision_capsule": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "metrics_collision_cuboid": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "metrics_collision_cylinder": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 32,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<32>"
+    },
+    "metrics_collision_mesh": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 16,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<16>"
+    },
+    "pose": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::cost::goalset_pose_distance_kernel"
+    },
+    "prepare_pose_criteria": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::prepare_pose_criteria_kernel"
+    },
+    "reduce_required_dt": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::reduce_required_dt_kernel"
+    },
+    "reduce_rollout_cost": {
+      "block_dim": 256,
+      "cost_terms": [
+        "cspace",
+        "world_collision",
+        "self_collision",
+        "pose"
+      ],
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo_robot_runtime::reduce_costs<256>"
+    },
+    "reduce_rollout_cost_no_pose": {
+      "block_dim": 256,
+      "cost_terms": [
+        "cspace",
+        "world_collision",
+        "self_collision"
+      ],
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo_robot_runtime::reduce_costs<256>"
+    },
+    "self_collision": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "num_pairs": 818,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::self_collision::self_collision_exact_distance_kernel<0, false, true, 65, 818, 256>"
+    },
+    "time_scaled_dt": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajectory::bspline::bspline_time_scaled_dt_kernel<float, 3, (curobo::trajectory::bspline::BasisBackend)2>"
+    },
+    "validate_interpolated": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::trajopt::validate_interpolated_kernel"
+    },
+    "validation_collision_capsule": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "validation_collision_cuboid": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "validation_collision_cylinder": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 32,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<32>"
+    },
+    "validation_collision_mesh": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 16,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<16>"
+    }
+  },
+  "max_seeds": 8,
+  "maximum_dt": 0.2,
+  "minimum_dt": 0.002,
+  "minimum_interpolation_buffer_size": 661,
+  "num_dof": 7,
+  "num_knots": 16,
+  "num_line_search": 3,
+  "num_links": 13,
+  "num_self_collision_pairs": 818,
+  "num_spheres": 65,
+  "num_tool_frames": 1,
+  "optimizer": {
+    "armijo_threshold": 1e-05,
+    "convergence_iteration": 10,
+    "cost_delta_threshold": 0.0,
+    "cost_relative_threshold": 0.001,
+    "curvature_threshold": 0.9,
+    "epsilon": 0.01,
+    "initial_step_scale": 0.001
+  },
+  "scene_capacities": {
+    "capsule": 64,
+    "cuboid": 64,
+    "cylinder": 32,
+    "mesh": 16,
+    "voxel": 0
+  },
+  "schema_version": 25,
+  "spline_degree": 3,
+  "spline_layout": {
+    "degree": 3,
+    "interpolation_steps": 4,
+    "native_horizon": 81,
+    "num_knots": 16,
+    "padding": 4,
+    "reference_intervals": 72
+  },
+  "tensors": {
+    "acceleration_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_acceleration_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "cspace_non_terminal_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_cspace_non_terminal_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "cspace_target_dof_weight": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "trajopt_cspace_target_dof_weight.f32",
+      "shape": [
+        7
+      ]
+    },
+    "cspace_target_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_cspace_target_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "jerk_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_jerk_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "line_search_scale": {
+      "bytes": 12,
+      "dtype": "float32",
+      "file": "trajopt_line_search_scale.f32",
+      "shape": [
+        3
+      ]
+    },
+    "link_sphere_map": {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "shape": [
+        65
+      ]
+    },
+    "link_spheres": {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    "metrics_self_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_metrics_self_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "metrics_world_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_metrics_world_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "optimization_step_max": {
+      "bytes": 448,
+      "dtype": "float32",
+      "file": "trajopt_optimization_step_max.f32",
+      "shape": [
+        112
+      ]
+    },
+    "position_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_position_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "self_collision_padding": {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "shape": [
+        65
+      ]
+    },
+    "self_collision_pairs": {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    "self_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_self_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "sphere_collision_mask": {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "shape": [
+        1,
+        65
+      ]
+    },
+    "state_activation_distance": {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_activation_distance.f32",
+      "shape": [
+        5
+      ]
+    },
+    "state_bound_weight": {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_bound_weight.f32",
+      "shape": [
+        5
+      ]
+    },
+    "state_regularization_weight": {
+      "bytes": 20,
+      "dtype": "float32",
+      "file": "trajopt_state_regularization_weight.f32",
+      "shape": [
+        5
+      ]
+    },
+    "tool_pose_weight": {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "trajopt_tool_pose_weight.f32",
+      "shape": [
+        2
+      ]
+    },
+    "validation_self_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_validation_self_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "velocity_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "trajopt_velocity_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "world_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "trajopt_world_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    }
+  },
+  "trajectory_steps": 81
+}

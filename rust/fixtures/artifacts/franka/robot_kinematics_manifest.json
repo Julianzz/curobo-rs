@@ -1,0 +1,159 @@
+{
+  "arch": "fixture",
+  "base_link": "panda_link0",
+  "curobo_source_dir": "/Users/liuzhenzhong/robot/benchmark/curobo-wt/curobo-rust-port-wave0",
+  "joint_names": [
+    "panda_joint1",
+    "panda_joint2",
+    "panda_joint3",
+    "panda_joint4",
+    "panda_joint5",
+    "panda_joint6",
+    "panda_joint7"
+  ],
+  "joint_position_limit_expansion_radians": 0.0,
+  "kernel": {
+    "block_dim": 128,
+    "fixture": true,
+    "kind": "fixture",
+    "shared_memory": 0,
+    "source": "fixture_no_cubin",
+    "symbol": "curobo::kinematics::kinematics_forward_spheres_jacobian_kernel<13, 32, false, false, 7, 0, 1, 1>"
+  },
+  "link_names": [
+    "panda_link0",
+    "panda_link1",
+    "panda_link2",
+    "panda_link3",
+    "panda_link4",
+    "panda_link5",
+    "panda_link6",
+    "panda_link7",
+    "panda_link8",
+    "panda_hand",
+    "panda_leftfinger",
+    "panda_rightfinger",
+    "attached_object"
+  ],
+  "num_dof": 7,
+  "num_links": 13,
+  "num_tool_frames": 1,
+  "schema_version": 1,
+  "source": {
+    "kind": "robot_config",
+    "robot_config": "curobo/content/configs/robot/franka.yml",
+    "urdf": "curobo/content/assets/robot/franka_description/franka_panda.urdf"
+  },
+  "target_device": {
+    "arch": "fixture",
+    "cuda_available": false,
+    "kind": "fixture",
+    "name": "cpu",
+    "sm_count": 0
+  },
+  "tensors": {
+    "fixed_transforms": {
+      "bytes": 624,
+      "dtype": "float32",
+      "file": "fixed_transforms.f32",
+      "shape": [
+        13,
+        3,
+        4
+      ]
+    },
+    "joint_link_influence_words": {
+      "bytes": 52,
+      "dtype": "int32",
+      "file": "joint_link_influence_words.i32",
+      "shape": [
+        13,
+        1
+      ]
+    },
+    "joint_links_data": {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "joint_links_data.i16",
+      "shape": [
+        7
+      ]
+    },
+    "joint_links_offsets": {
+      "bytes": 16,
+      "dtype": "int16",
+      "file": "joint_links_offsets.i16",
+      "shape": [
+        8
+      ]
+    },
+    "joint_map": {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "joint_map.i16",
+      "shape": [
+        13
+      ]
+    },
+    "joint_map_type": {
+      "bytes": 13,
+      "dtype": "int8",
+      "file": "joint_map_type.i8",
+      "shape": [
+        13
+      ]
+    },
+    "joint_offset_map": {
+      "bytes": 104,
+      "dtype": "float32",
+      "file": "joint_offset_map.f32",
+      "shape": [
+        26
+      ]
+    },
+    "link_map": {
+      "bytes": 26,
+      "dtype": "int16",
+      "file": "link_map.i16",
+      "shape": [
+        13
+      ]
+    },
+    "link_masses_com": {
+      "bytes": 208,
+      "dtype": "float32",
+      "file": "link_masses_com.f32",
+      "shape": [
+        13,
+        4
+      ]
+    },
+    "tool_frame_map": {
+      "bytes": 2,
+      "dtype": "int16",
+      "file": "tool_frame_map.i16",
+      "shape": [
+        1
+      ]
+    },
+    "tool_joint_links_data": {
+      "bytes": 14,
+      "dtype": "int16",
+      "file": "tool_joint_links_data.i16",
+      "shape": [
+        7
+      ]
+    },
+    "tool_joint_links_offsets": {
+      "bytes": 16,
+      "dtype": "int16",
+      "file": "tool_joint_links_offsets.i16",
+      "shape": [
+        8
+      ]
+    }
+  },
+  "tool_frames": [
+    "panda_hand"
+  ]
+}

@@ -1,0 +1,386 @@
+{
+  "arch": "fixture",
+  "history": 8,
+  "kernels": {
+    "collision_capsule": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "collision_cuboid": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "collision_cylinder": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 32,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<32>"
+    },
+    "collision_mesh": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 16,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<16>"
+    },
+    "combine_lbfgs_rollout": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::combine_lbfgs_rollout_kernel"
+    },
+    "cspace": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::cost::forward_cspace_position_kernel"
+    },
+    "error": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::error_kernel"
+    },
+    "finalize": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::finalize_kernel"
+    },
+    "initialize": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::initialize_kernel"
+    },
+    "kinematics": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::kinematics::kinematics_forward_spheres_jacobian_kernel<13, 32, true, false, 7, 65, 1, 1>"
+    },
+    "kinematics_backward": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::kinematics::kinematics_backward_spheres_kernel<13, 7, 32, true>"
+    },
+    "lbfgs": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::kernel_lbfgs_step_vector_free"
+    },
+    "levenberg_marquardt": {
+      "block_dim": 32,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::levenberg_marquardt_step_kernel"
+    },
+    "line_search": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::line_search::kernel_line_search<float, 3, 2, true, false>"
+    },
+    "line_search_backtracking": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::optimization::line_search::kernel_line_search<float, 3, 2, true, true>"
+    },
+    "rank": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::rank_kernel"
+    },
+    "self_collision": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "num_pairs": 818,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::self_collision::self_collision_exact_distance_kernel<0, false, true, 65, 818, 256>"
+    },
+    "update": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::update_kernel"
+    },
+    "update_error": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::ik::update_error_kernel"
+    }
+  },
+  "max_goalset": 64,
+  "max_seeds": 64,
+  "num_dof": 7,
+  "num_line_search": 3,
+  "num_links": 13,
+  "num_residuals": 13,
+  "num_seed_samples": 2000,
+  "num_self_collision_pairs": 818,
+  "num_spheres": 65,
+  "num_tool_frames": 1,
+  "optimizer": {
+    "armijo_threshold": 1e-05,
+    "convergence_iteration": 10,
+    "cost_delta_threshold": 0.0,
+    "cost_relative_threshold": 0.01,
+    "curvature_threshold": 0.9,
+    "epsilon": 0.01,
+    "initial_step_scale": 0.00025,
+    "num_iterations": 80,
+    "orientation_weight": 500.0,
+    "position_weight": 10000.0
+  },
+  "scene_capacities": {
+    "capsule": 64,
+    "cuboid": 64,
+    "cylinder": 32,
+    "mesh": 16,
+    "voxel": 0
+  },
+  "schema_version": 20,
+  "tensors": {
+    "default_joint_position": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "default_joint_position.f32",
+      "shape": [
+        7
+      ]
+    },
+    "ik_cspace_activation_distance": {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_activation_distance.f32",
+      "shape": [
+        2
+      ]
+    },
+    "ik_cspace_regularization_weight": {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_regularization_weight.f32",
+      "shape": [
+        2
+      ]
+    },
+    "ik_cspace_target_dof_weight": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_cspace_target_dof_weight.f32",
+      "shape": [
+        7
+      ]
+    },
+    "ik_cspace_target_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_cspace_target_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "ik_cspace_weight": {
+      "bytes": 8,
+      "dtype": "float32",
+      "file": "ik_cspace_weight.f32",
+      "shape": [
+        2
+      ]
+    },
+    "ik_line_search_scale": {
+      "bytes": 12,
+      "dtype": "float32",
+      "file": "ik_line_search_scale.f32",
+      "shape": [
+        3
+      ]
+    },
+    "ik_optimization_step_max": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_optimization_step_max.f32",
+      "shape": [
+        7
+      ]
+    },
+    "ik_optimizer_collision_activation_distance": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_optimizer_collision_activation_distance.f32",
+      "shape": [
+        1
+      ]
+    },
+    "ik_position_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "ik_position_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "ik_self_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_self_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "ik_start_cspace_dof_weight": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "ik_start_cspace_dof_weight.f32",
+      "shape": [
+        7
+      ]
+    },
+    "ik_start_cspace_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_start_cspace_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "ik_velocity_bounds": {
+      "bytes": 56,
+      "dtype": "float32",
+      "file": "ik_velocity_bounds.f32",
+      "shape": [
+        2,
+        7
+      ]
+    },
+    "ik_world_collision_weight": {
+      "bytes": 4,
+      "dtype": "float32",
+      "file": "ik_world_collision_weight.f32",
+      "shape": [
+        1
+      ]
+    },
+    "joint_position_lower": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "joint_position_lower.f32",
+      "shape": [
+        7
+      ]
+    },
+    "joint_position_upper": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "joint_position_upper.f32",
+      "shape": [
+        7
+      ]
+    },
+    "link_sphere_map": {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "shape": [
+        65
+      ]
+    },
+    "link_spheres": {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    "seed_positions": {
+      "bytes": 56000,
+      "dtype": "float32",
+      "file": "ik_seed_positions.f32",
+      "shape": [
+        2000,
+        7
+      ]
+    },
+    "self_collision_padding": {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "shape": [
+        65
+      ]
+    },
+    "self_collision_pairs": {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    "sphere_collision_mask": {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "shape": [
+        1,
+        65
+      ]
+    }
+  }
+}

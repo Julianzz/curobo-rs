@@ -1,0 +1,317 @@
+{
+  "arch": "fixture",
+  "cspace_resolution": 0.02,
+  "direct_steer_steps": 291,
+  "fixed_steer_steps": 64,
+  "kernels": {
+    "classify_states": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::classify_states_cuda_kernel_forward"
+    },
+    "collision_capsule": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "collision_cuboid": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 64,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<64>"
+    },
+    "collision_cylinder": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 32,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<32>"
+    },
+    "collision_mesh": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "max_obstacles": 16,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::collision::tiled_collision_kernel<16>"
+    },
+    "evaluate_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::evaluate_edges_cuda_kernel_forward"
+    },
+    "frontier_samples": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::frontier_samples_cuda_kernel_forward"
+    },
+    "interpolate_direct_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::interpolate_direct_edges_cuda_kernel_forward"
+    },
+    "kinematics": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::kinematics::kinematics_forward_spheres_kernel<13, 32, true, false, 7, 65, 1, 1>"
+    },
+    "nearest_target": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::nearest_target_cuda_kernel_forward"
+    },
+    "packed_append": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::packed_append_cuda_kernel_forward"
+    },
+    "prepare_direct_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::prepare_direct_edges_cuda_kernel_forward"
+    },
+    "prepare_samples": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::prepare_samples_cuda_kernel_forward"
+    },
+    "reconstruct_path": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::reconstruct_path_cuda_kernel_forward"
+    },
+    "reduce_direct_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::reduce_direct_edges_cuda_kernel_forward"
+    },
+    "select_connection": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::select_connection_cuda_kernel_forward"
+    },
+    "self_collision": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "num_pairs": 818,
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::geometry::self_collision::self_collision_exact_distance_kernel<0, false, true, 65, 818, 256>"
+    },
+    "shortcut_fill_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::shortcut_fill_edges_cuda_kernel_forward"
+    },
+    "shortcut_reduce_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::shortcut_reduce_edges_cuda_kernel_forward"
+    },
+    "shortcut_select_path": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::shortcut_select_path_cuda_kernel_forward"
+    },
+    "shortcut_setup": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::shortcut_setup_cuda_kernel_forward"
+    },
+    "steer_edges": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::rrt::steer_edges_cuda_kernel_forward"
+    }
+  },
+  "max_batched_lanes": 128,
+  "max_extension_distance": 1.24,
+  "max_iterations": 32,
+  "max_nodes_per_tree": 1024,
+  "max_path_nodes": 68,
+  "num_dof": 7,
+  "num_links": 13,
+  "num_self_collision_pairs": 818,
+  "num_spheres": 65,
+  "num_tool_frames": 1,
+  "sample_buffer_size": 2000,
+  "sampler_seed": 0,
+  "samples_per_iteration": 24,
+  "scene_capacities": {
+    "capsule": 64,
+    "cuboid": 64,
+    "cylinder": 32,
+    "mesh": 16,
+    "voxel": 0
+  },
+  "schema_version": 9,
+  "shortcut_edge_capacity": 105,
+  "shortcut_path_capacity": 16,
+  "shortcut_state_capacity": 2000,
+  "similarity_threshold": 0.005,
+  "tensors": {
+    "distance_weight": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_distance_weight.f32",
+      "shape": [
+        7
+      ]
+    },
+    "link_sphere_map": {
+      "bytes": 130,
+      "dtype": "int16",
+      "file": "link_sphere_map.i16",
+      "shape": [
+        65
+      ]
+    },
+    "link_spheres": {
+      "bytes": 1040,
+      "dtype": "float32",
+      "file": "link_spheres.f32",
+      "shape": [
+        1,
+        65,
+        4
+      ]
+    },
+    "position_lower": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_position_lower.f32",
+      "shape": [
+        7
+      ]
+    },
+    "position_upper": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "rrt_position_upper.f32",
+      "shape": [
+        7
+      ]
+    },
+    "samples": {
+      "bytes": 56000,
+      "dtype": "float32",
+      "file": "rrt_samples.f32",
+      "shape": [
+        2000,
+        7
+      ]
+    },
+    "self_collision_padding": {
+      "bytes": 260,
+      "dtype": "float32",
+      "file": "self_collision_padding.f32",
+      "shape": [
+        65
+      ]
+    },
+    "self_collision_pairs": {
+      "bytes": 3272,
+      "dtype": "int16",
+      "file": "self_collision_pairs.i16",
+      "shape": [
+        818,
+        2
+      ]
+    },
+    "shortcut_edge_lookup": {
+      "bytes": 1024,
+      "dtype": "int32",
+      "file": "rrt_shortcut_edge_lookup.i32",
+      "shape": [
+        256
+      ]
+    },
+    "shortcut_pair_destinations": {
+      "bytes": 420,
+      "dtype": "int32",
+      "file": "rrt_shortcut_pair_destinations.i32",
+      "shape": [
+        105
+      ]
+    },
+    "shortcut_pair_sources": {
+      "bytes": 420,
+      "dtype": "int32",
+      "file": "rrt_shortcut_pair_sources.i32",
+      "shape": [
+        105
+      ]
+    },
+    "sphere_collision_mask": {
+      "bytes": 260,
+      "dtype": "uint32",
+      "file": "sphere_collision_mask.u32",
+      "shape": [
+        1,
+        65
+      ]
+    }
+  }
+}

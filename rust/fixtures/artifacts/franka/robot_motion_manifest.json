@@ -1,0 +1,180 @@
+{
+  "arch": "fixture",
+  "dt_epsilon": 0.001,
+  "fit": "bspline_time_optimal_irls",
+  "grasp_contact_link_names": [
+    "panda_hand",
+    "panda_leftfinger",
+    "panda_rightfinger",
+    "attached_object"
+  ],
+  "interpolation_steps": 4,
+  "irls_epsilon": 1e-06,
+  "irls_iterations": 2,
+  "kernels": {
+    "prepare_seed_paths": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::motion::prepare_seed_paths_cuda_kernel_forward"
+    },
+    "resample_path": {
+      "block_dim": 128,
+      "fixture": true,
+      "kind": "fixture",
+      "shared_memory": 0,
+      "source": "fixture_no_cubin",
+      "symbol": "curobo::motion::resample_path_cuda_kernel_forward"
+    }
+  },
+  "max_rrt_path_nodes": 68,
+  "max_trajopt_seeds": 8,
+  "num_dof": 7,
+  "num_knots": 16,
+  "path_diagonal_scale": 1.9175889756944435,
+  "path_normal_trace": 28.763834635416654,
+  "regularization": 1e-06,
+  "schema_version": 10,
+  "spline_layout": {
+    "degree": 3,
+    "interpolation_steps": 4,
+    "native_horizon": 81,
+    "num_knots": 16,
+    "padding": 4,
+    "reference_intervals": 72
+  },
+  "tensors": {
+    "arc_progress": {
+      "bytes": 324,
+      "dtype": "float32",
+      "file": "motion_arc_progress.f32",
+      "shape": [
+        81
+      ]
+    },
+    "basis_acceleration": {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_acceleration.f32",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    "basis_jerk": {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_jerk.f32",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    "basis_position": {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_position.f32",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    "basis_velocity": {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_basis_velocity.f32",
+      "shape": [
+        81,
+        15
+      ]
+    },
+    "fit_matrix": {
+      "bytes": 4860,
+      "dtype": "float32",
+      "file": "motion_fit_matrix.f32",
+      "shape": [
+        15,
+        81
+      ]
+    },
+    "goal_coefficient": {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_goal_coefficient.f32",
+      "shape": [
+        15
+      ]
+    },
+    "max_acceleration": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_acceleration.f32",
+      "shape": [
+        7
+      ]
+    },
+    "max_jerk": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_jerk.f32",
+      "shape": [
+        7
+      ]
+    },
+    "max_velocity": {
+      "bytes": 28,
+      "dtype": "float32",
+      "file": "motion_max_velocity.f32",
+      "shape": [
+        7
+      ]
+    },
+    "path_normal": {
+      "bytes": 900,
+      "dtype": "float32",
+      "file": "motion_path_normal.f32",
+      "shape": [
+        15,
+        15
+      ]
+    },
+    "start_acceleration_coefficient": {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_acceleration_coefficient.f32",
+      "shape": [
+        15
+      ]
+    },
+    "start_coefficient": {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_coefficient.f32",
+      "shape": [
+        15
+      ]
+    },
+    "start_jerk_coefficient": {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_jerk_coefficient.f32",
+      "shape": [
+        15
+      ]
+    },
+    "start_velocity_coefficient": {
+      "bytes": 60,
+      "dtype": "float32",
+      "file": "motion_start_velocity_coefficient.f32",
+      "shape": [
+        15
+      ]
+    }
+  },
+  "timing_regularization": 10.0,
+  "trajectory_dt": 1.0,
+  "trajectory_steps": 81,
+  "trust_region_regularization": 0.05
+}
