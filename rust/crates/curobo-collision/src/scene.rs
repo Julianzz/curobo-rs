@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Fixed-capacity scene storage and world-frame distance queries.
+//!
+//! A [`Scene`] allocates every category once in [`Scene::new`]; adding,
+//! updating, removing, and querying reuse that storage and never allocate.
+//! Query points are world-frame `f32` meters and each obstacle's cached inverse
+//! pose transforms them into its local frame, mirroring the Python
+//! `CuboidData`/`CapsuleData`/`CylinderData`/`VoxelData` `inv_pose` caches.
+
+use curobo_types::{Se3, Vec3};
+
+use crate::error::SceneError;
+use crate::primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
+use crate::storage::{ObstacleHandle, ObstacleType, SceneCapacity, Storage};
+
+/// Collision world with per-category fixed capacity.
+pub struct Scene {
+    capacity: SceneCapacity,
+    cuboids: Storage<Cuboid>,
+    capsules: Storage<Capsule>,
+    cylinders: Storage<Cylinder>,
+    spheres: Storage<Sphere>,
+    voxels: Storage<VoxelGrid>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new(SceneCapacity::default())
+    }
+}
+
+impl Scene {
+    /// Allocate empty storage for every category in `capacity`.
+    pub fn new(capacity: SceneCapacity) -> Self {
+        Self {
+            capacity,
+            cuboids: Storage::new(ObstacleType::Cuboid, capacity.cuboid),
+            capsules: Storage::new(ObstacleType::Capsule, capacity.capsule),
+            cylinders: Storage::new(ObstacleType::Cylinder, capacity.cylinder),
+            spheres: Storage::new(ObstacleType::Sphere, capacity.sphere),
+            voxels: Storage::new(ObstacleType::VoxelGrid, capacity.voxel_grid),
+        }
+    }
+
+    /// Capacity this scene was constructed with.
+    pub fn capacity(&self) -> SceneCapacity {
+        self.capacity
+    }
+
+    /// Number of live obstacles in one category.
+    pub fn count(&self, kind: ObstacleType) -> usize {
+        match kind {
+            ObstacleType::Cuboid => self.cuboids.count(),
+            ObstacleType::Capsule => self.capsules.count(),
+            ObstacleType::Cylinder => self.cylinders.count(),
+            ObstacleType::Sphere => self.spheres.count(),
+            ObstacleType::VoxelGrid => self.voxels.count(),
+        }
+    }
+
+    /// Add a cuboid, returning its scene-local handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the cuboid slots are exhausted and
+    /// the [`Cuboid::validate`] errors for invalid geometry.
+    pub fn add_cuboid(&mut self, cuboid: Cuboid) -> Result<ObstacleHandle, SceneError> {
+        cuboid.validate()?;
+        self.cuboids.insert(cuboid)
+    }
+
+    /// Add a capsule, returning its scene-local handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the capsule slots are exhausted and
+    /// the [`Capsule::validate`] errors for invalid geometry.
+    pub fn add_capsule(&mut self, capsule: Capsule) -> Result<ObstacleHandle, SceneError> {
+        capsule.validate()?;
+        self.capsules.insert(capsule)
+    }
+
+    /// Add a cylinder, returning its scene-local handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the cylinder slots are exhausted and
+    /// the [`Cylinder::validate`] errors for invalid geometry.
+    pub fn add_cylinder(&mut self, cylinder: Cylinder) -> Result<ObstacleHandle, SceneError> {
+        cylinder.validate()?;
+        self.cylinders.insert(cylinder)
+    }
+
+    /// Add a sphere, returning its scene-local handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the sphere slots are exhausted and
+    /// the [`Sphere::validate`] errors for invalid geometry.
+    pub fn add_sphere(&mut self, sphere: Sphere) -> Result<ObstacleHandle, SceneError> {
+        sphere.validate()?;
+        self.spheres.insert(sphere)
+    }
+
+    /// Add a dense ESDF grid, returning its scene-local handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the grid slots are exhausted or the
+    /// grid has more voxels than [`SceneCapacity::voxels_per_grid`].
+    pub fn add_voxel_grid(&mut self, grid: VoxelGrid) -> Result<ObstacleHandle, SceneError> {
+        grid.validate()?;
+        self.check_voxel_capacity(&grid)?;
+        self.voxels.insert(grid)
+    }
+
+    /// Replace a live cuboid, including its pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and the
+    /// [`Cuboid::validate`] errors for invalid geometry.
+    pub fn update_cuboid(
+        &mut self,
+        handle: ObstacleHandle,
+        cuboid: Cuboid,
+    ) -> Result<(), SceneError> {
+        cuboid.validate()?;
+        self.cuboids.replace(handle, cuboid)
+    }
+
+    /// Replace a live capsule, including its pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and the
+    /// [`Capsule::validate`] errors for invalid geometry.
+    pub fn update_capsule(
+        &mut self,
+        handle: ObstacleHandle,
+        capsule: Capsule,
+    ) -> Result<(), SceneError> {
+        capsule.validate()?;
+        self.capsules.replace(handle, capsule)
+    }
+
+    /// Replace a live cylinder, including its pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and the
+    /// [`Cylinder::validate`] errors for invalid geometry.
+    pub fn update_cylinder(
+        &mut self,
+        handle: ObstacleHandle,
+        cylinder: Cylinder,
+    ) -> Result<(), SceneError> {
+        cylinder.validate()?;
+        self.cylinders.replace(handle, cylinder)
+    }
+
+    /// Replace a live sphere, including its pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and the
+    /// [`Sphere::validate`] errors for invalid geometry.
+    pub fn update_sphere(
+        &mut self,
+        handle: ObstacleHandle,
+        sphere: Sphere,
+    ) -> Result<(), SceneError> {
+        sphere.validate()?;
+        self.spheres.replace(handle, sphere)
+    }
+
+    /// Replace a live ESDF grid, including its pose and voxel shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
+    /// [`SceneError::Capacity`] when the new grid exceeds
+    /// [`SceneCapacity::voxels_per_grid`], and the [`VoxelGrid::validate`] errors.
+    pub fn update_voxel_grid(
+        &mut self,
+        handle: ObstacleHandle,
+        grid: VoxelGrid,
+    ) -> Result<(), SceneError> {
+        grid.validate()?;
+        self.check_voxel_capacity(&grid)?;
+        self.voxels.replace(handle, grid)
+    }
+
+    /// Replace one live grid's ESDF values without changing its shape or pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
+    /// [`SceneError::VoxelShape`] when `esdf` does not match the grid shape.
+    pub fn update_voxel_esdf(
+        &mut self,
+        handle: ObstacleHandle,
+        esdf: &[f32],
+    ) -> Result<(), SceneError> {
+        self.voxels.get_mut(handle)?.data.set_esdf(esdf.to_vec())
+    }
+
+    /// Move a live obstacle, leaving its local geometry unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn update_pose(&mut self, handle: ObstacleHandle, pose: Se3) -> Result<(), SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => self.cuboids.get_mut(handle)?.set_pose(pose),
+            ObstacleType::Capsule => self.capsules.get_mut(handle)?.set_pose(pose),
+            ObstacleType::Cylinder => self.cylinders.get_mut(handle)?.set_pose(pose),
+            ObstacleType::Sphere => self.spheres.get_mut(handle)?.set_pose(pose),
+            ObstacleType::VoxelGrid => self.voxels.get_mut(handle)?.set_pose(pose),
+        }
+        Ok(())
+    }
+
+    /// Remove a live obstacle and invalidate its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn remove(&mut self, handle: ObstacleHandle) -> Result<(), SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => self.cuboids.remove(handle),
+            ObstacleType::Capsule => self.capsules.remove(handle),
+            ObstacleType::Cylinder => self.cylinders.remove(handle),
+            ObstacleType::Sphere => self.spheres.remove(handle),
+            ObstacleType::VoxelGrid => self.voxels.remove(handle),
+        }
+    }
+
+    /// Remove every obstacle while keeping the allocated capacity.
+    pub fn clear(&mut self) {
+        self.cuboids.clear();
+        self.capsules.clear();
+        self.cylinders.clear();
+        self.spheres.clear();
+        self.voxels.clear();
+    }
+
+    /// Signed distance from a world point to one obstacle.
+    ///
+    /// The value is negative inside the obstacle, matching the Python
+    /// `compute_local_sdf` contract. Querying a handle the scene does not hold
+    /// is an error rather than a distance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn signed_distance(&self, handle: ObstacleHandle, point: Vec3) -> Result<f32, SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => Ok(self.cuboids.get(handle)?.local_sdf(point)),
+            ObstacleType::Capsule => Ok(self.capsules.get(handle)?.local_sdf(point)),
+            ObstacleType::Cylinder => Ok(self.cylinders.get(handle)?.local_sdf(point)),
+            ObstacleType::Sphere => Ok(self.spheres.get(handle)?.local_sdf(point)),
+            ObstacleType::VoxelGrid => Ok(self.voxels.get(handle)?.local_sdf(point)),
+        }
+    }
+
+    /// Clearance from a query sphere to one obstacle.
+    ///
+    /// This is the signed distance minus `radius`, the Python
+    /// `sdf - query_radius` convention.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
+    /// [`SceneError::OutOfRange`] for a negative or non-finite radius.
+    pub fn clearance(
+        &self,
+        handle: ObstacleHandle,
+        point: Vec3,
+        radius: f32,
+    ) -> Result<f32, SceneError> {
+        crate::primitive::require_non_negative("query radius", radius)?;
+        Ok(self.signed_distance(handle, point)? - radius)
+    }
+
+    /// Signed distance from a world point to the nearest obstacle.
+    ///
+    /// Returns [`f32::INFINITY`] when the scene holds no obstacles.
+    pub fn min_distance(&self, point: Vec3) -> f32 {
+        self.nearest(point)
+            .map_or(f32::INFINITY, |(_, distance)| distance)
+    }
+
+    /// Nearest obstacle and its signed distance from a world point.
+    pub fn nearest(&self, point: Vec3) -> Option<(ObstacleHandle, f32)> {
+        let candidates = [
+            self.cuboids.nearest(point),
+            self.capsules.nearest(point),
+            self.cylinders.nearest(point),
+            self.spheres.nearest(point),
+            self.voxels.nearest(point),
+        ];
+        let mut nearest: Option<(ObstacleHandle, f32)> = None;
+        for candidate in candidates.into_iter().flatten() {
+            if nearest.is_none_or(|(_, best)| candidate.1 < best) {
+                nearest = Some(candidate);
+            }
+        }
+        nearest
+    }
+
+    fn check_voxel_capacity(&self, grid: &VoxelGrid) -> Result<(), SceneError> {
+        if grid.esdf.len() > self.capacity.voxels_per_grid {
+            return Err(SceneError::Capacity {
+                kind: ObstacleType::VoxelGrid,
+                capacity: self.capacity.voxels_per_grid,
+            });
+        }
+        Ok(())
+    }
+}

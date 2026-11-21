@@ -1,0 +1,30 @@
+{
+  "collision_cache": {
+    "cuboid": 8,
+    "mesh": 2
+  },
+  "max_esdf_distance": 100.0,
+  "scene_capacity": {
+    "capsule": 0,
+    "cuboid": 8,
+    "cylinder": 0,
+    "sphere": 0,
+    "voxel_grid": 0,
+    "voxels_per_grid": 0
+  },
+  "scene_capacity_rule": "cuboid comes from the AGENTS.md collision cache the plan table cites; every other category keeps the Python create_cache default (None -> 0 storage); mesh capacity belongs to the T14 mesh BVH; voxels_per_grid has no Python default and is requested explicitly.",
+  "scene_data_create_cache_defaults": {
+    "capsule_cache": null,
+    "cuboid_cache": null,
+    "cylinder_cache": null,
+    "mesh_cache": null,
+    "voxel_cache": null
+  },
+  "sources": {
+    "AGENTS.md": "8914717bff741a3df9a1f1c3b161e0db7e9630776c64ef597d4511b1dfe44cf2",
+    "cpp_runtime/robot/include/curobo_robot_runtime/scene.h": "123cb79bfb747734d6e4010a5c42659180fcc3672dd8b64c27e62890c73750ce",
+    "curobo/_src/geom/data/data_scene.py": "c4f46e0e90c4b400b7f91fe240bb7d78484d76276ab88ebb95d7f79123c7bf62",
+    "curobo/_src/geom/types.py": "0ad1aa033e8e0e37ef204839180ed29be3616c63b46fc515634003dd4c94f775"
+  },
+  "voxel_grid_voxel_size": 0.02
+}
