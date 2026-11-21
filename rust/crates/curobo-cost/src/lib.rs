@@ -14,6 +14,11 @@
 //! the activation distances of every term; the only effective weight that
 //! differs from its configuration is `self_collision`, divided by the
 //! transition model's `interpolation_steps`.
+//!
+//! [`CostManager`] registers any [`CostComponent`], evaluates every enabled term
+//! against one [`CostInputs`]/[`CostGoals`] pair, and aggregates the results into
+//! [`RolloutMetrics`] without mixing batch rows. [`RobotCostManagerCfg`] is the
+//! configuration a solver uses to build that manager.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -22,9 +27,12 @@ mod base;
 mod bound_cost;
 mod bounds;
 mod collision;
+mod component;
 mod cspace;
 mod error;
 mod joint_limits;
+mod manager;
+mod manager_cfg;
 mod pose_metric;
 mod registration;
 mod support_polygon;
@@ -38,12 +46,22 @@ pub use bounds::Bounds;
 pub use collision::{
     SceneCollisionCost, SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg,
 };
+pub use component::{
+    CSpaceComponent, CSpaceDistComponent, CSpaceTerm, CostComponent, CostGoals, CostInputs,
+    SceneCollisionComponent, SelfCollisionComponent, ToolPoseComponent,
+    ToolRelativeTransformComponent, ToolVelocityLimitComponent,
+};
 pub use cspace::{
     CSpaceCostCfg, CSpaceCostType, CSpaceDistCost, CSpaceDistCostCfg, PositionCSpaceCost,
     PositionCSpaceInputs, StateCSpaceCost, StateCSpaceInputs,
 };
 pub use error::CostError;
 pub use joint_limits::JointLimits;
+pub use manager::{
+    ConvergenceCollection, CostAggregate, CostCollection, CostManager, CostsAndConstraints,
+    Feasibility, RolloutMetrics,
+};
+pub use manager_cfg::RobotCostManagerCfg;
 pub use pose_metric::Matrix3;
 pub use registration::{CostRegistration, CostRegistrationEntry, CostType};
 pub use support_polygon::{

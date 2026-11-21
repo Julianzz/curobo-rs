@@ -148,12 +148,12 @@ impl CostRegistration {
 
     /// Register a goal-distance cost under its manager key.
     pub fn add_cspace_dist(&mut self, cost: &CSpaceDistCost, target: bool) -> &mut Self {
-        let cost_type = if target {
-            CostType::TargetCSpaceDistance
+        let (cost_type, name) = if target {
+            (CostType::TargetCSpaceDistance, "target_cspace_dist")
         } else {
-            CostType::StartCSpaceDistance
+            (CostType::StartCSpaceDistance, "start_cspace_dist")
         };
-        self.add_term(cost_type, cost)
+        self.push(cost_type, name, cost.weight(), &[], None)
     }
 
     /// Register an absolute tool-pose cost.

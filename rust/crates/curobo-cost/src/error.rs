@@ -74,6 +74,24 @@ pub enum CostError {
         /// Tensor name.
         what: &'static str,
     },
+    /// A cost or convergence entry produced a NaN or an infinity.
+    #[error("`{name}` produced a non-finite value")]
+    NonFiniteEntry {
+        /// Manager key or field name that produced the value.
+        name: String,
+    },
+    /// A cost with this manager key is already registered.
+    #[error("cost `{name}` is already registered")]
+    DuplicateCost {
+        /// Manager key the caller tried to register twice.
+        name: String,
+    },
+    /// No cost is registered under this manager key.
+    #[error("cost `{name}` is not registered")]
+    UnknownCost {
+        /// Manager key the caller requested.
+        name: String,
+    },
     /// A scalar argument is outside its documented domain.
     #[error("{what}: {detail}")]
     Invalid {

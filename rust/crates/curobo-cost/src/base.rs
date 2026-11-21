@@ -115,6 +115,26 @@ pub struct CostGradient {
     pub center_of_mass: Option<Tensor>,
 }
 
+impl CostGradient {
+    /// Whether every present tensor contains only finite values.
+    pub fn is_finite(&self) -> bool {
+        let tensors = [
+            &self.position,
+            &self.velocity,
+            &self.acceleration,
+            &self.jerk,
+            &self.torque,
+            &self.tool_position,
+            &self.tool_quaternion,
+            &self.spheres,
+            &self.center_of_mass,
+        ];
+        tensors
+            .into_iter()
+            .all(|tensor| tensor.as_ref().is_none_or(Tensor::is_finite))
+    }
+}
+
 /// Value and first-order derivatives of one cost evaluation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostOutput {

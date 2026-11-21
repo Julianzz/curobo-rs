@@ -51,6 +51,10 @@ pub struct ToolPoseCriteria {
     pub terminal_tolerance: [f32; 2],
     /// Path `[position, rotation]` deadband in meters and radians.
     pub path_tolerance: [f32; 2],
+    /// Require the terminal sample to satisfy `terminal_tolerance`.
+    pub enforce_terminal_tolerance: bool,
+    /// Require every intermediate sample to satisfy `path_tolerance`.
+    pub enforce_path_tolerance: bool,
     /// Frame of the residual and its projectors.
     pub error_frame: PoseErrorFrame,
 }
@@ -70,6 +74,8 @@ impl Default for ToolPoseCriteria {
             path_rotation_axis_scale: [1.0; 3],
             terminal_tolerance: [0.0; 2],
             path_tolerance: [0.0; 2],
+            enforce_terminal_tolerance: false,
+            enforce_path_tolerance: false,
             error_frame: PoseErrorFrame::World,
         }
     }
@@ -123,6 +129,13 @@ impl ToolPoseCriteria {
     pub fn with_tolerance(mut self, terminal: [f32; 2], path: [f32; 2]) -> Self {
         self.terminal_tolerance = terminal;
         self.path_tolerance = path;
+        self
+    }
+
+    /// Choose which deadbands the path-validity field enforces.
+    pub fn with_tolerance_enforcement(mut self, terminal: bool, path: bool) -> Self {
+        self.enforce_terminal_tolerance = terminal;
+        self.enforce_path_tolerance = path;
         self
     }
 
@@ -198,6 +211,14 @@ impl ToolPoseCriteria {
             self.terminal_tolerance
         } else {
             self.path_tolerance
+        }
+    }
+
+    fn enforces(&self, terminal: bool) -> bool {
+        if terminal {
+            self.enforce_terminal_tolerance
+        } else {
+            self.enforce_path_tolerance
         }
     }
 }
@@ -347,6 +368,27 @@ impl ToolPoseCost {
         &self.cfg
     }
 
+    fn resolve_valid_steps(
+        &self,
+        batch: usize,
+        horizon: usize,
+        valid_steps: Option<&[usize]>,
+    ) -> Result<Vec<usize>, CostError> {
+        match valid_steps {
+            None => Ok(vec![horizon; batch]),
+            Some(steps) => {
+                if steps.len() != batch {
+                    return Err(CostError::Shape {
+                        what: "tool_pose valid_steps",
+                        expected: vec![batch],
+                        found: vec![steps.len()],
+                    });
+                }
+                Ok(steps.to_vec())
+            }
+        }
+    }
+
     /// Evaluate the cost against a goal set.
     ///
     /// `valid_steps[b]` is the number of meaningful horizon steps of batch row
@@ -410,19 +452,7 @@ impl ToolPoseCost {
                 detail: format!("index {index} is outside {goal_batch} goal rows"),
             });
         }
-        let steps = match valid_steps {
-            None => vec![horizon; batch],
-            Some(steps) => {
-                if steps.len() != batch {
-                    return Err(CostError::Shape {
-                        what: "tool_pose valid_steps",
-                        expected: vec![batch],
-                        found: vec![steps.len()],
-                    });
-                }
-                steps.to_vec()
-            }
-        };
+        let steps = self.resolve_valid_steps(batch, horizon, valid_steps)?;
 
         let position_weight = self.cfg.base.weight[0];
         let rotation_weight = self.cfg.base.weight[1];
@@ -588,6 +618,107 @@ impl ToolPoseCost {
             rotation_distance: from_vec(&[batch, horizon, links], rotation_distance)?,
             goalset_index,
         })
+    }
+
+    /// Feasibility of the terminal and path tolerances, `[batch, horizon]` as `0`/`1`.
+    ///
+    /// Mirrors `ToolPoseCost.get_path_feasibility`: a state is infeasible when a
+    /// link whose tolerance is enforced has a residual outside that tolerance. States
+    /// past a batch row's valid steps stay feasible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CostError::Shape`] when the output or `valid_steps` do not match the
+    /// configured links and batch.
+    pub fn path_feasibility(
+        &self,
+        output: &ToolPoseOutput,
+        valid_steps: Option<&[usize]>,
+    ) -> Result<Tensor, CostError> {
+        let shape = output.position_distance.shape();
+        if shape.len() != 3 || shape[2] != self.cfg.tool_frames.len() {
+            return Err(CostError::Shape {
+                what: "tool_pose path feasibility",
+                expected: vec![shape[0], shape[1], self.cfg.tool_frames.len()],
+                found: shape.to_vec(),
+            });
+        }
+        let (batch, horizon, links) = (shape[0], shape[1], shape[2]);
+        let steps = self.resolve_valid_steps(batch, horizon, valid_steps)?;
+        let position = output.position_distance.data();
+        let rotation = output.rotation_distance.data();
+        let mut feasible = vec![1.0f32; batch * horizon];
+        for (b, valid) in steps.iter().enumerate() {
+            for h in 0..(*valid).min(horizon) {
+                let terminal = h + 1 >= *valid;
+                let violated = (0..links).any(|link| {
+                    let criteria = &self.cfg.criteria[link];
+                    if !criteria.enforces(terminal) {
+                        return false;
+                    }
+                    let tolerance = criteria.tolerance(terminal);
+                    let index = (b * horizon + h) * links + link;
+                    let position = position[index];
+                    let rotation = rotation[index];
+                    !position.is_finite()
+                        || !rotation.is_finite()
+                        || position > tolerance[0]
+                        || rotation > tolerance[1]
+                });
+                if violated {
+                    feasible[b * horizon + h] = 0.0;
+                }
+            }
+        }
+        Ok(Tensor::new(&[batch, horizon], feasible)?)
+    }
+
+    /// Per-link residual sum of the enforced tolerances, `[batch, horizon, links]`.
+    ///
+    /// Mirrors `ToolPoseCost._out_path_error`: a link without an enforced tolerance,
+    /// or a state past a batch row's valid steps, contributes zero; a non-finite
+    /// residual contributes an infinity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ToolPoseCost::path_feasibility`] shape and step failures.
+    pub fn path_error(
+        &self,
+        output: &ToolPoseOutput,
+        valid_steps: Option<&[usize]>,
+    ) -> Result<Tensor, CostError> {
+        let shape = output.position_distance.shape();
+        if shape.len() != 3 || shape[2] != self.cfg.tool_frames.len() {
+            return Err(CostError::Shape {
+                what: "tool_pose path error",
+                expected: vec![shape[0], shape[1], self.cfg.tool_frames.len()],
+                found: shape.to_vec(),
+            });
+        }
+        let (batch, horizon, links) = (shape[0], shape[1], shape[2]);
+        let steps = self.resolve_valid_steps(batch, horizon, valid_steps)?;
+        let position = output.position_distance.data();
+        let rotation = output.rotation_distance.data();
+        let mut error = vec![0.0f32; batch * horizon * links];
+        for (b, valid) in steps.iter().enumerate() {
+            for h in 0..(*valid).min(horizon) {
+                let terminal = h + 1 >= *valid;
+                for link in 0..links {
+                    if !self.cfg.criteria[link].enforces(terminal) {
+                        continue;
+                    }
+                    let index = (b * horizon + h) * links + link;
+                    let position = position[index];
+                    let rotation = rotation[index];
+                    error[index] = if position.is_finite() && rotation.is_finite() {
+                        position + rotation
+                    } else {
+                        f32::INFINITY
+                    };
+                }
+            }
+        }
+        Ok(Tensor::new(&[batch, horizon, links], error)?)
     }
 
     /// Evaluate the cost from a forward-kinematics state.
