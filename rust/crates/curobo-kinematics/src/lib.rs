@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! CPU forward kinematics, geometric Jacobians, and inverse dynamics.
+//! CPU forward kinematics, geometric Jacobians, inverse dynamics, and the
+//! degree-of-freedom reduction and joint-state operations around them.
 //!
 //! [`Kinematics`] evaluates one fused pass of the cuRobo kinematics kernel on
 //! the host: every link transform of the model's tree, the geometric Jacobian
@@ -30,6 +31,12 @@
 //! The result type carries the full link set ([`KinematicsState::link_poses`])
 //! as well as the tool-frame subset, because collision spheres and attachments
 //! reference links that are not tool frames.
+//!
+//! [`reduce_dof`] keeps only the joints that move a set of tool frames and
+//! reports the joints it locks, and [`JointReduction::reconstruct`] maps a state
+//! in reduced coordinates back to the full joint order. The state operations the
+//! solvers call live beside it: appending locked joints, filter blending with
+//! [`FilterCoeff`], and the trajectory gather/trim/index helpers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,9 +44,17 @@
 mod dynamics;
 mod forward;
 mod kinematics;
+mod reducer;
 mod spatial;
+mod state_ops;
 
 pub use curobo_types::TypeError;
 pub use dynamics::{Dynamics, DynamicsError, InverseDynamicsGradients, LinkInertia};
 pub use kinematics::{Kinematics, KinematicsState};
+pub use reducer::{JointReduction, ReducerError, reduce_dof};
 pub use spatial::{Matrix6, SpatialForce, SpatialMotion};
+pub use state_ops::{
+    FilterCoeff, StateOpsError, append_joints_to_state, blend_joint_states,
+    copy_joint_state_at_index, gather_joint_state_by_seed, get_joint_state_at_horizon_index,
+    index_joint_state_dof, trim_joint_state_trajectory,
+};
