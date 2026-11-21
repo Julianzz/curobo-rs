@@ -11,4 +11,5 @@ license.workspace = true
 [dependencies]
 curobo-types.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 approx.workspace = true
