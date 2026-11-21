@@ -3,4 +3,38 @@
 
 //! Robot model loading, joint ordering, and kinematics parameters.
 //!
-//! Scaffold only: no public API is defined yet.
+//! [`RobotCfg`] reads the seven robot YAML/XRDF configurations under
+//! `curobo/content/configs/robot`, [`TaskCfg`] reads the fourteen task
+//! configurations under `curobo/content/configs/task`, and [`UrdfModel`]
+//! parses the URDF link-joint tree they refer to. Parsing is pure: no Python
+//! expressions are evaluated and no field is defaulted unless the cuRobo
+//! loader itself defaults it.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod error;
+mod robot;
+mod task;
+mod urdf;
+mod value;
+mod xrdf;
+
+pub use error::ConfigError;
+pub use robot::{
+    CSpaceCfg, CollisionSphere, CollisionSpheres, DynamicsCfg, ExtraLink, KinematicsCfg, RobotCfg,
+    ScalarOrVec, SphereBuffer,
+};
+pub use task::{
+    CSpaceConstraintCfg, CSpaceCostCfg, ConstraintCfg, ConvergenceCfg, CostCfg, CspaceDistanceCfg,
+    DtTrajParams, FilterCoeff, GraphPlannerCfg, GraphPlannerResourcesCfg, LbfgsCfg, MppiCfg,
+    OptimizerCfg, OptimizerSettings, ParticleSamplerCfg, RolloutCfg, SampleRatioCfg,
+    SceneCollisionCheckerCfg, SceneCollisionConstraintCfg, SelfCollisionConstraintCfg, SolverType,
+    StateFilterCfg, TaskCfg, ToolPoseConvergenceCfg, ToolPoseCostCfg, ToolPoseCriteriaCfg,
+    TransitionModelCfg,
+};
+pub use urdf::{
+    CuroboJointType, Joint, JointLimits, JointType, Link, LinkInertial, Mimic, Origin, UrdfModel,
+};
+pub use value::ConfigValue;
+pub use xrdf::XrdfCfg;

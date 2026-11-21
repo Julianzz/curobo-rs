@@ -11,4 +11,8 @@ license.workspace = true
 [dependencies]
 curobo-types.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 yaml-rust2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
