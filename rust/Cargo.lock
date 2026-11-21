@@ -1455,8 +1455,10 @@ name = "curobo-kinematics"
 version = "0.1.0"
 dependencies = [
  "curobo-core",
+ "curobo-model",
  "curobo-types",
- "nalgebra",
+ "safetensors",
+ "serde_json",
 ]
 
 [[package]]

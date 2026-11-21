@@ -1,0 +1,2 @@
+# Golden expectations in this directory are test inputs, not build output.
+!*.json

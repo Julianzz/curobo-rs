@@ -10,5 +10,9 @@ license.workspace = true
 
 [dependencies]
 curobo-core.workspace = true
+curobo-model.workspace = true
 curobo-types.workspace = true
-nalgebra.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true
+serde_json.workspace = true
