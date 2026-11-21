@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fixture manifests are committed test data: they are JSON, but they are not
+# build output, so keep them despite the repository-wide *.json rule.
+!*.json

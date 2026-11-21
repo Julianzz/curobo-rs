@@ -1,0 +1,1723 @@
+{
+  "schema_version": 1,
+  "kind": "analytical-golden",
+  "generator": {
+    "path": "rust/tools/export_golden.py",
+    "version": "1.0.0",
+    "sha256": "376c4790d85af39e3fae83ee394a2de764101ba451a9f666648a684550fe1ddc"
+  },
+  "curobo_source": {
+    "git_sha": "f492df22ca96543255300cffb533c5e5c3ef3db9",
+    "tracked_dirty": false,
+    "package_version": "0.9.0.post1.dev31"
+  },
+  "sources": [
+    {
+      "path": "curobo/content/configs/robot/franka.yml",
+      "sha256": "91d48371b9cd2358b0b5594bb5e93d7abbd05af436b2c28d05c41b5667e65e55",
+      "bytes": 7874
+    },
+    {
+      "path": "curobo/content/assets/robot/franka_description/franka_panda.urdf",
+      "sha256": "8f4d6768e7587ca6bbc1356007af48f26b91faa82025d21d2cadc9b22a1c4802",
+      "bytes": 10430
+    }
+  ],
+  "python_environment": {
+    "python": "3.12.13",
+    "executable": "/Users/liuzhenzhong/robot/benchmark/curobo/.venv/bin/python",
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "yourdfpy": "0.0.60",
+    "safetensors": "0.8.0"
+  },
+  "environment": {
+    "cuda_available": false,
+    "torch_importable": false,
+    "curobo_importable": false,
+    "blocked_gate": "G3"
+  },
+  "robot": "franka",
+  "seed": 20261121,
+  "default_dtype": "F32",
+  "backend_multipliers": {
+    "cpu": 1.0,
+    "cuda": 1.0,
+    "portable": 2.0
+  },
+  "comparison_rule": "abs(actual - expected) <= multiplier * (atol + rtol * abs(expected)); any NaN/Inf in actual is a mismatch",
+  "fixture_digest": "73fd2b12f711e509e72dcf9d90186e391fb702eeeedda3c1f81906f2c8517ad1",
+  "suites": [
+    {
+      "name": "bspline_basis",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "bspline_basis"
+      ],
+      "covers": [
+        "clamped cubic basis and derivatives 0..3 (CubicTimingBasis layout)",
+        "partition of unity and derivative annihilation",
+        "curve position/derivative from control points"
+      ]
+    },
+    {
+      "name": "fk_jacobian_franka",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "fk_jacobian_franka"
+      ],
+      "covers": [
+        "URDF chain FK of Franka at five configurations",
+        "geometric Jacobian of panda_hand in panda_link0",
+        "central-difference Jacobian self-check"
+      ]
+    },
+    {
+      "name": "lbfgs_rosenbrock",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "lbfgs_rosenbrock"
+      ],
+      "covers": [
+        "deterministic L-BFGS two-loop recursion with Armijo backtracking",
+        "quadratic convergence trace",
+        "2-D and 4-D Rosenbrock traces and optima"
+      ]
+    },
+    {
+      "name": "primitive_sdf",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "primitive_sdf"
+      ],
+      "covers": [
+        "point to sphere/cuboid/capsule/cylinder signed distance",
+        "sphere-sphere clearance and closest points",
+        "query-sphere clearance (sdf - query radius)",
+        "central-difference gradients"
+      ]
+    },
+    {
+      "name": "se3_quaternion",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "se3_quaternion"
+      ],
+      "covers": [
+        "quaternion normalization (wxyz, positive w)",
+        "Hamilton product",
+        "quaternion <-> matrix, axis-angle <-> quaternion",
+        "phi_3 and axis-angle distance",
+        "SE3 compose/inverse"
+      ]
+    },
+    {
+      "name": "synthetic_mapper",
+      "kind": "analytical",
+      "status": "ready",
+      "fixtures": [
+        "synthetic_depth",
+        "synthetic_esdf",
+        "synthetic_icp",
+        "synthetic_tsdf"
+      ],
+      "covers": [
+        "pinhole depth of an analytic plane+sphere scene",
+        "analytic TSDF grid with visibility weights",
+        "analytic ESDF grid with gradients",
+        "seeded point-to-point and point-to-plane ICP"
+      ]
+    },
+    {
+      "name": "ik",
+      "kind": "python_oracle",
+      "status": "blocked",
+      "fixtures": [],
+      "reason": "Tier-2 Python-oracle parity requires a CUDA host with the Python cuRobo runtime (CUDA float32 tensors, CUDA graph paths) and a matching hardware runner, re-exported through the dedicated parity todo. No oracle fixture is written until then: the suite is blocked, never approximated.",
+      "requires": [
+        "cuda_host",
+        "curobo_python_runtime"
+      ],
+      "python_api": "curobo.inverse_kinematics.InverseKinematics.solve_pose",
+      "would_export": [
+        "IK success poses and joint states",
+        "IK failure poses and error metrics"
+      ]
+    },
+    {
+      "name": "mapper",
+      "kind": "python_oracle",
+      "status": "blocked",
+      "fixtures": [],
+      "reason": "Tier-2 Python-oracle parity requires a CUDA host with the Python cuRobo runtime (CUDA float32 tensors, CUDA graph paths) and a matching hardware runner, re-exported through the dedicated parity todo. No oracle fixture is written until then: the suite is blocked, never approximated.",
+      "requires": [
+        "cuda_host",
+        "curobo_python_runtime"
+      ],
+      "python_api": "curobo.perception mapping APIs",
+      "would_export": [
+        "depth integration traces",
+        "TSDF/ESDF volumes and extracted meshes"
+      ]
+    },
+    {
+      "name": "motion_planning",
+      "kind": "python_oracle",
+      "status": "blocked",
+      "fixtures": [],
+      "reason": "Tier-2 Python-oracle parity requires a CUDA host with the Python cuRobo runtime (CUDA float32 tensors, CUDA graph paths) and a matching hardware runner, re-exported through the dedicated parity todo. No oracle fixture is written until then: the suite is blocked, never approximated.",
+      "requires": [
+        "cuda_host",
+        "curobo_python_runtime"
+      ],
+      "python_api": "curobo.motion_planner.MotionPlanner.plan_cspace / plan_pose",
+      "would_export": [
+        "pose and cspace motion-plan outcomes",
+        "trajectory timing"
+      ]
+    },
+    {
+      "name": "rrt",
+      "kind": "python_oracle",
+      "status": "blocked",
+      "fixtures": [],
+      "reason": "Tier-2 Python-oracle parity requires a CUDA host with the Python cuRobo runtime (CUDA float32 tensors, CUDA graph paths) and a matching hardware runner, re-exported through the dedicated parity todo. No oracle fixture is written until then: the suite is blocked, never approximated.",
+      "requires": [
+        "cuda_host",
+        "curobo_python_runtime"
+      ],
+      "python_api": "curobo.motion_planner.MotionPlanner (graph planner)",
+      "would_export": [
+        "graph-planner nodes, edges, and seeded paths"
+      ]
+    },
+    {
+      "name": "trajopt",
+      "kind": "python_oracle",
+      "status": "blocked",
+      "fixtures": [],
+      "reason": "Tier-2 Python-oracle parity requires a CUDA host with the Python cuRobo runtime (CUDA float32 tensors, CUDA graph paths) and a matching hardware runner, re-exported through the dedicated parity todo. No oracle fixture is written until then: the suite is blocked, never approximated.",
+      "requires": [
+        "cuda_host",
+        "curobo_python_runtime"
+      ],
+      "python_api": "curobo.motion_planner.MotionPlanner.plan_pose",
+      "would_export": [
+        "TrajOpt trajectories, costs, and timing"
+      ]
+    }
+  ],
+  "blocked_suites": [
+    "ik",
+    "mapper",
+    "motion_planning",
+    "rrt",
+    "trajopt"
+  ],
+  "fixtures": [
+    {
+      "name": "bspline_basis",
+      "suite": "bspline_basis",
+      "path": "analytical/bspline_basis.safetensors",
+      "robot_specific": false,
+      "description": "Clamped cubic B-spline basis with the CubicTimingBasis knot layout, derivatives 0..3 at 65 parameters, plus a curve and its derivative from 16 control points.",
+      "method": "scipy.interpolate.BSpline with an identity coefficient matrix (float64), matching curobo CubicTimingBasis; derivatives checked against a 1e-6 central difference",
+      "sha256": "356fe575d09a4289e3f2a378f07cc2552f881e50960522e780e32b4d67044f79",
+      "bytes": 31908,
+      "tensors": [
+        {
+          "name": "basis",
+          "dtype": "F32",
+          "shape": [
+            4,
+            65,
+            16
+          ],
+          "bytes": 16640
+        },
+        {
+          "name": "basis_derivative_1",
+          "dtype": "F32",
+          "shape": [
+            65,
+            16
+          ],
+          "bytes": 4160
+        },
+        {
+          "name": "basis_derivative_2",
+          "dtype": "F32",
+          "shape": [
+            65,
+            16
+          ],
+          "bytes": 4160
+        },
+        {
+          "name": "basis_derivative_3",
+          "dtype": "F32",
+          "shape": [
+            65,
+            16
+          ],
+          "bytes": 4160
+        },
+        {
+          "name": "control_points",
+          "dtype": "F32",
+          "shape": [
+            16,
+            3
+          ],
+          "bytes": 192
+        },
+        {
+          "name": "curve",
+          "dtype": "F32",
+          "shape": [
+            65,
+            3
+          ],
+          "bytes": 780
+        },
+        {
+          "name": "curve_derivative",
+          "dtype": "F32",
+          "shape": [
+            65,
+            3
+          ],
+          "bytes": 780
+        },
+        {
+          "name": "knots",
+          "dtype": "F32",
+          "shape": [
+            20
+          ],
+          "bytes": 80
+        },
+        {
+          "name": "sample_parameters",
+          "dtype": "F32",
+          "shape": [
+            65
+          ],
+          "bytes": 260
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "partition_of_unity",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "name": "derivative_sum_zero",
+          "max_abs_error": 4.547473508864641e-13
+        },
+        {
+          "name": "curve_derivative_matches_finite_difference",
+          "max_abs_error": 2.020694722659755e-09
+        }
+      ],
+      "meta": {
+        "degree": 3,
+        "coefficient_count": 16,
+        "knots": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.076923079789,
+          0.153846159577,
+          0.230769231915,
+          0.307692319155,
+          0.384615391493,
+          0.461538463831,
+          0.538461565971,
+          0.615384638309,
+          0.692307710648,
+          0.769230782986,
+          0.846153855324,
+          0.923076927662,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "sample_count": 65,
+        "basis_shape": "[4, sample_count, coefficient_count]",
+        "basis_order": "derivative order 0..3",
+        "domain": [
+          0.0,
+          1.0
+        ],
+        "knots_precision": "float32 values stored in the knots tensor; the basis was evaluated with exactly these values so consumers reproduce it",
+        "layout_reference": "curobo/_src/trajectory/timeopt/timeopt_basis.py:CubicTimingBasis"
+      }
+    },
+    {
+      "name": "fk_jacobian_franka",
+      "suite": "fk_jacobian_franka",
+      "path": "franka/fk_jacobian.safetensors",
+      "robot_specific": true,
+      "description": "URDF-derived FK of franka at five configurations, expressed in panda_link0, plus the geometric Jacobian (rows linear xyz then angular xyz) of panda_hand in panda_link0. The Jacobian is cross-checked against central differences of the same URDF FK.",
+      "method": "yourdfpy URDF forward kinematics (float64); analytic joint-axis geometric Jacobian validated against a 1e-6 central difference of the URDF FK; no cuRobo runtime and no CUDA",
+      "sha256": "e686053431f097b260ed7db163d82a2aa939aeed64a3c828c67009ef7b402e79",
+      "bytes": 4020,
+      "tensors": [
+        {
+          "name": "default_joint_positions",
+          "dtype": "F32",
+          "shape": [
+            9
+          ],
+          "bytes": 36
+        },
+        {
+          "name": "jacobian",
+          "dtype": "F32",
+          "shape": [
+            5,
+            6,
+            7
+          ],
+          "bytes": 840
+        },
+        {
+          "name": "jacobian_fd",
+          "dtype": "F32",
+          "shape": [
+            5,
+            6,
+            7
+          ],
+          "bytes": 840
+        },
+        {
+          "name": "joint_lower",
+          "dtype": "F32",
+          "shape": [
+            7
+          ],
+          "bytes": 28
+        },
+        {
+          "name": "joint_upper",
+          "dtype": "F32",
+          "shape": [
+            7
+          ],
+          "bytes": 28
+        },
+        {
+          "name": "link_poses",
+          "dtype": "F32",
+          "shape": [
+            5,
+            10,
+            7
+          ],
+          "bytes": 1400
+        },
+        {
+          "name": "q",
+          "dtype": "F32",
+          "shape": [
+            5,
+            7
+          ],
+          "bytes": 140
+        },
+        {
+          "name": "tool_pose",
+          "dtype": "F32",
+          "shape": [
+            5,
+            7
+          ],
+          "bytes": 140
+        }
+      ],
+      "tolerance": {
+        "atol": 1e-05,
+        "rtol": 1e-05
+      },
+      "checks": [
+        {
+          "name": "base_link_identity",
+          "max_abs_error": 0.0
+        },
+        {
+          "name": "tool_pose_is_hand_link",
+          "max_abs_error": 0.0
+        },
+        {
+          "name": "analytic_jacobian_matches_finite_difference",
+          "max_abs_error": 1.4456480457170073e-10
+        }
+      ],
+      "meta": {
+        "robot": "franka",
+        "base_link": "panda_link0",
+        "tool_frame": "panda_hand",
+        "joint_names": [
+          "panda_joint1",
+          "panda_joint2",
+          "panda_joint3",
+          "panda_joint4",
+          "panda_joint5",
+          "panda_joint6",
+          "panda_joint7"
+        ],
+        "joint_types": [
+          "revolute",
+          "revolute",
+          "revolute",
+          "revolute",
+          "revolute",
+          "revolute",
+          "revolute"
+        ],
+        "locked_joints": {
+          "panda_finger_joint1": 0.04,
+          "panda_finger_joint2": 0.04
+        },
+        "link_names": [
+          "panda_link0",
+          "panda_link1",
+          "panda_link2",
+          "panda_link3",
+          "panda_link4",
+          "panda_link5",
+          "panda_link6",
+          "panda_link7",
+          "panda_link8",
+          "panda_hand"
+        ],
+        "link_pose_layout": "x y z qw qx qy qz",
+        "jacobian_row_order": [
+          "linear_x",
+          "linear_y",
+          "linear_z",
+          "angular_x",
+          "angular_y",
+          "angular_z"
+        ],
+        "jacobian_fd_step": 1e-06,
+        "configs": [
+          "default",
+          "zero",
+          "random_a",
+          "random_b",
+          "reach"
+        ],
+        "config_seed": 20261121
+      }
+    },
+    {
+      "name": "lbfgs_rosenbrock",
+      "suite": "lbfgs_rosenbrock",
+      "path": "analytical/lbfgs_rosenbrock.safetensors",
+      "robot_specific": false,
+      "description": "Deterministic L-BFGS traces: a quadratic with an exact minimizer, 2-D Rosenbrock from (-1.2, 1.0), and 4-D Rosenbrock from (-1.2, 1, 1, 1). The scipy L-BFGS-B optima are an independent convergence check, not the fixture definition.",
+      "method": "in-repo two-loop L-BFGS reference in float64 with Armijo backtracking; optimum cross-checked with scipy.optimize.minimize",
+      "sha256": "d760c6dc1fc919d60d7a3f9ad3dac961acded29c604f576bec89e307dda87f9b",
+      "bytes": 6880,
+      "tensors": [
+        {
+          "name": "quadratic_exact_x",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "quadratic_f_trace",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "quadratic_final_x",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "quadratic_g_trace",
+          "dtype": "F32",
+          "shape": [
+            4,
+            2
+          ],
+          "bytes": 32
+        },
+        {
+          "name": "quadratic_iterations",
+          "dtype": "I64",
+          "shape": [
+            1
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "quadratic_matrix",
+          "dtype": "F32",
+          "shape": [
+            2,
+            2
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "quadratic_vector",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "quadratic_x0",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "quadratic_x_trace",
+          "dtype": "F32",
+          "shape": [
+            4,
+            2
+          ],
+          "bytes": 32
+        },
+        {
+          "name": "rosenbrock_2d_alpha_trace",
+          "dtype": "F32",
+          "shape": [
+            40
+          ],
+          "bytes": 160
+        },
+        {
+          "name": "rosenbrock_2d_f_trace",
+          "dtype": "F32",
+          "shape": [
+            41
+          ],
+          "bytes": 164
+        },
+        {
+          "name": "rosenbrock_2d_final_x",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "rosenbrock_2d_g_trace",
+          "dtype": "F32",
+          "shape": [
+            41,
+            2
+          ],
+          "bytes": 328
+        },
+        {
+          "name": "rosenbrock_2d_iterations",
+          "dtype": "I64",
+          "shape": [
+            1
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "rosenbrock_2d_scipy_x",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "rosenbrock_2d_x0",
+          "dtype": "F32",
+          "shape": [
+            2
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "rosenbrock_2d_x_trace",
+          "dtype": "F32",
+          "shape": [
+            41,
+            2
+          ],
+          "bytes": 328
+        },
+        {
+          "name": "rosenbrock_4d_alpha_trace",
+          "dtype": "F32",
+          "shape": [
+            93
+          ],
+          "bytes": 372
+        },
+        {
+          "name": "rosenbrock_4d_f_trace",
+          "dtype": "F32",
+          "shape": [
+            94
+          ],
+          "bytes": 376
+        },
+        {
+          "name": "rosenbrock_4d_final_x",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "rosenbrock_4d_g_trace",
+          "dtype": "F32",
+          "shape": [
+            94,
+            4
+          ],
+          "bytes": 1504
+        },
+        {
+          "name": "rosenbrock_4d_iterations",
+          "dtype": "I64",
+          "shape": [
+            1
+          ],
+          "bytes": 8
+        },
+        {
+          "name": "rosenbrock_4d_scipy_x",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "rosenbrock_4d_x0",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "rosenbrock_4d_x_trace",
+          "dtype": "F32",
+          "shape": [
+            94,
+            4
+          ],
+          "bytes": 1504
+        }
+      ],
+      "tolerance": {
+        "atol": 0.0001,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "quadratic_matches_exact_solution",
+          "max_abs_error": 0.0
+        },
+        {
+          "name": "rosenbrock_2d_matches_scipy",
+          "max_abs_error": 3.114190016972884e-10
+        },
+        {
+          "name": "rosenbrock_4d_matches_scipy",
+          "max_abs_error": 4.967029565428049e-10
+        },
+        {
+          "name": "rosenbrock_2d_final_gradient",
+          "max_abs_error": 3.878273258619399e-09
+        }
+      ],
+      "meta": {
+        "settings": {
+          "algorithm": "L-BFGS two-loop recursion",
+          "memory": 5,
+          "max_iterations": 150,
+          "gradient_tolerance_inf_norm": 1e-08,
+          "line_search": {
+            "type": "armijo_backtracking",
+            "c1": 0.0001,
+            "initial_step": 1.0,
+            "shrink_factor": 0.5,
+            "max_trials": 40
+          },
+          "initial_hessian": "identity (gamma = 1, no curvature scaling)"
+        },
+        "trace_layout": "row 0 is the initial point; alpha/direction rows are updates",
+        "trace_tolerance_note": "Trace equality assumes the same line-search policy; the final optima agree with scipy at <=1e-5 (2-D) and <=1e-3 (4-D).",
+        "rosenbrock_definition": "sum(100*(x[i+1]-x[i]^2)^2 + (1-x[i])^2)"
+      }
+    },
+    {
+      "name": "primitive_sdf",
+      "suite": "primitive_sdf",
+      "path": "analytical/primitive_sdf.safetensors",
+      "robot_specific": false,
+      "description": "Analytic signed distances and central-difference gradients for point-vs-sphere/cuboid/capsule/cylinder, sphere-sphere clearance with closest points, and query-sphere clearance (sdf - radius). Obstacle frames follow cuRobo pose [x y z qw qx qy qz].",
+      "method": "closed-form local-frame SDFs matching the cuRobo capsule, cylinder, and cuboid formulas; gradients by 1e-6 central differences in float64",
+      "sha256": "75270e5c3e55d9f73a13c1f45f1611831d36e9600b19a8cc1bb74fbac0386959",
+      "bytes": 5724,
+      "tensors": [
+        {
+          "name": "capsule_base",
+          "dtype": "F32",
+          "shape": [
+            4,
+            3
+          ],
+          "bytes": 48
+        },
+        {
+          "name": "capsule_gradient",
+          "dtype": "F32",
+          "shape": [
+            24,
+            3
+          ],
+          "bytes": 288
+        },
+        {
+          "name": "capsule_points",
+          "dtype": "F32",
+          "shape": [
+            24,
+            3
+          ],
+          "bytes": 288
+        },
+        {
+          "name": "capsule_poses",
+          "dtype": "F32",
+          "shape": [
+            4,
+            7
+          ],
+          "bytes": 112
+        },
+        {
+          "name": "capsule_query_clearance",
+          "dtype": "F32",
+          "shape": [
+            24
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "capsule_radii",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "capsule_sdf",
+          "dtype": "F32",
+          "shape": [
+            24
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "capsule_tip",
+          "dtype": "F32",
+          "shape": [
+            4,
+            3
+          ],
+          "bytes": 48
+        },
+        {
+          "name": "cuboid_dims",
+          "dtype": "F32",
+          "shape": [
+            4,
+            3
+          ],
+          "bytes": 48
+        },
+        {
+          "name": "cuboid_gradient",
+          "dtype": "F32",
+          "shape": [
+            32,
+            3
+          ],
+          "bytes": 384
+        },
+        {
+          "name": "cuboid_points",
+          "dtype": "F32",
+          "shape": [
+            32,
+            3
+          ],
+          "bytes": 384
+        },
+        {
+          "name": "cuboid_poses",
+          "dtype": "F32",
+          "shape": [
+            4,
+            7
+          ],
+          "bytes": 112
+        },
+        {
+          "name": "cuboid_sdf",
+          "dtype": "F32",
+          "shape": [
+            32
+          ],
+          "bytes": 128
+        },
+        {
+          "name": "cylinder_gradient",
+          "dtype": "F32",
+          "shape": [
+            24,
+            3
+          ],
+          "bytes": 288
+        },
+        {
+          "name": "cylinder_heights",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "cylinder_points",
+          "dtype": "F32",
+          "shape": [
+            24,
+            3
+          ],
+          "bytes": 288
+        },
+        {
+          "name": "cylinder_poses",
+          "dtype": "F32",
+          "shape": [
+            4,
+            7
+          ],
+          "bytes": 112
+        },
+        {
+          "name": "cylinder_radii",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "cylinder_sdf",
+          "dtype": "F32",
+          "shape": [
+            24
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "query_radius",
+          "dtype": "F32",
+          "shape": [
+            24
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "sphere_centers",
+          "dtype": "F32",
+          "shape": [
+            4,
+            3
+          ],
+          "bytes": 48
+        },
+        {
+          "name": "sphere_gradient",
+          "dtype": "F32",
+          "shape": [
+            6,
+            3
+          ],
+          "bytes": 72
+        },
+        {
+          "name": "sphere_points",
+          "dtype": "F32",
+          "shape": [
+            6,
+            3
+          ],
+          "bytes": 72
+        },
+        {
+          "name": "sphere_radii",
+          "dtype": "F32",
+          "shape": [
+            4
+          ],
+          "bytes": 16
+        },
+        {
+          "name": "sphere_sdf",
+          "dtype": "F32",
+          "shape": [
+            6
+          ],
+          "bytes": 24
+        },
+        {
+          "name": "sphere_sphere_centers",
+          "dtype": "F32",
+          "shape": [
+            5,
+            2,
+            3
+          ],
+          "bytes": 120
+        },
+        {
+          "name": "sphere_sphere_closest_a",
+          "dtype": "F32",
+          "shape": [
+            5,
+            3
+          ],
+          "bytes": 60
+        },
+        {
+          "name": "sphere_sphere_closest_b",
+          "dtype": "F32",
+          "shape": [
+            5,
+            3
+          ],
+          "bytes": 60
+        },
+        {
+          "name": "sphere_sphere_radii",
+          "dtype": "F32",
+          "shape": [
+            5,
+            2
+          ],
+          "bytes": 40
+        },
+        {
+          "name": "sphere_sphere_separation",
+          "dtype": "F32",
+          "shape": [
+            5
+          ],
+          "bytes": 20
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "gradient_norm_is_unit",
+          "max_abs_error": 3.405378172782747e-07
+        },
+        {
+          "name": "sphere_sphere_closest_points_on_surface",
+          "max_abs_error": 2.7755575615628914e-17
+        },
+        {
+          "name": "zero_length_capsule_is_sphere",
+          "max_abs_error": 0.0
+        },
+        {
+          "name": "local_frame_roundtrip",
+          "max_abs_error": 1.1102230246251565e-16
+        }
+      ],
+      "meta": {
+        "sdf_sign": "negative inside, positive outside",
+        "pose_layout": "x y z qw qx qy qz",
+        "cuboid_dims": "full extents [x y z]",
+        "cylinder_frame": "finite cylinder centered at the local origin, axis = local +Z, height full",
+        "capsule_frame": "segment base..tip in the local frame",
+        "point_indexing": "query i uses primitive i % primitive_count",
+        "gradient_method": "central difference, step 1e-6, float64",
+        "sphere_sphere_separation": "|c1-c2| - r1 - r2"
+      }
+    },
+    {
+      "name": "se3_quaternion",
+      "suite": "se3_quaternion",
+      "path": "analytical/se3_quaternion.safetensors",
+      "robot_specific": false,
+      "description": "SE3 and quaternion reference values in cuRobo conventions: wxyz quaternions with positive-w normalization, Hamilton product, quaternion/matrix and axis-angle conversions, phi_3 metric, pose compose/inverse.",
+      "method": "closed-form numpy float64 reference; no cuRobo runtime and no CUDA",
+      "sha256": "54c52f6535ca69bd419bf8f1cf28c969a3ade20493621f5d0a8c98cf3476a76d",
+      "bytes": 4240,
+      "tensors": [
+        {
+          "name": "axis_angle_distance",
+          "dtype": "F32",
+          "shape": [
+            8
+          ],
+          "bytes": 32
+        },
+        {
+          "name": "matrix",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4,
+            4
+          ],
+          "bytes": 512
+        },
+        {
+          "name": "matrix_rot",
+          "dtype": "F32",
+          "shape": [
+            8,
+            3,
+            3
+          ],
+          "bytes": 288
+        },
+        {
+          "name": "normalized",
+          "dtype": "F32",
+          "shape": [
+            4,
+            4
+          ],
+          "bytes": 64
+        },
+        {
+          "name": "phi3_distance",
+          "dtype": "F32",
+          "shape": [
+            8
+          ],
+          "bytes": 32
+        },
+        {
+          "name": "pose_a",
+          "dtype": "F32",
+          "shape": [
+            8,
+            7
+          ],
+          "bytes": 224
+        },
+        {
+          "name": "pose_b",
+          "dtype": "F32",
+          "shape": [
+            8,
+            7
+          ],
+          "bytes": 224
+        },
+        {
+          "name": "pose_compose",
+          "dtype": "F32",
+          "shape": [
+            8,
+            7
+          ],
+          "bytes": 224
+        },
+        {
+          "name": "pose_inverse_a",
+          "dtype": "F32",
+          "shape": [
+            8,
+            7
+          ],
+          "bytes": 224
+        },
+        {
+          "name": "position_a",
+          "dtype": "F32",
+          "shape": [
+            8,
+            3
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "position_b",
+          "dtype": "F32",
+          "shape": [
+            8,
+            3
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "product",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4
+          ],
+          "bytes": 128
+        },
+        {
+          "name": "quat_a",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4
+          ],
+          "bytes": 128
+        },
+        {
+          "name": "quat_b",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4
+          ],
+          "bytes": 128
+        },
+        {
+          "name": "quat_from_matrix",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4
+          ],
+          "bytes": 128
+        },
+        {
+          "name": "quat_nonunit",
+          "dtype": "F32",
+          "shape": [
+            4,
+            4
+          ],
+          "bytes": 64
+        },
+        {
+          "name": "quat_rotvec",
+          "dtype": "F32",
+          "shape": [
+            8,
+            3
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "rotvec",
+          "dtype": "F32",
+          "shape": [
+            8,
+            3
+          ],
+          "bytes": 96
+        },
+        {
+          "name": "rotvec_quat",
+          "dtype": "F32",
+          "shape": [
+            8,
+            4
+          ],
+          "bytes": 128
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "rotation_orthonormal",
+          "max_abs_error": 4.440892098500626e-16
+        },
+        {
+          "name": "rotation_determinant",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "name": "quaternion_matrix_roundtrip",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "name": "rotvec_roundtrip",
+          "max_abs_error": 4.440892098500626e-16
+        },
+        {
+          "name": "pose_inverse",
+          "max_abs_error": 2.220446049250313e-16
+        },
+        {
+          "name": "pose_matrix_roundtrip",
+          "max_abs_error": 4.440892098500626e-16
+        },
+        {
+          "name": "phi3_matches_axis_angle",
+          "max_abs_error": 5.551115123125783e-16
+        }
+      ],
+      "meta": {
+        "quaternion_layout": "wxyz",
+        "quaternion_sign_convention": "w >= 0 after normalization",
+        "product_normalized": false,
+        "phi3_definition": "acos(|dot(q1,q2)|) / (pi/2), i.e. relative axis-angle / pi",
+        "storage": "float32"
+      }
+    },
+    {
+      "name": "synthetic_depth",
+      "suite": "synthetic_mapper",
+      "path": "analytical/synthetic_depth.safetensors",
+      "robot_specific": false,
+      "description": "Pinhole z-depth of an analytic scene (ground plane z=0 plus a sphere) from a camera at [0, -0.55, 0.55], plus the valid mask, back-projected world points, intrinsics, and camera pose.",
+      "method": "closed-form ray casting against a plane and a sphere in float64; back-projection is checked to lie on the analytic surface",
+      "sha256": "043b6d825a2b6f2ea13844df8a8091d1f0eaa3e75cf90d627deafe4b4ef51460",
+      "bytes": 52648,
+      "tensors": [
+        {
+          "name": "camera_pose",
+          "dtype": "F32",
+          "shape": [
+            7
+          ],
+          "bytes": 28
+        },
+        {
+          "name": "depth",
+          "dtype": "F32",
+          "shape": [
+            48,
+            64
+          ],
+          "bytes": 12288
+        },
+        {
+          "name": "intrinsics",
+          "dtype": "F32",
+          "shape": [
+            3,
+            3
+          ],
+          "bytes": 36
+        },
+        {
+          "name": "valid_mask",
+          "dtype": "U8",
+          "shape": [
+            3072
+          ],
+          "bytes": 3072
+        },
+        {
+          "name": "world_points",
+          "dtype": "F32",
+          "shape": [
+            3072,
+            3
+          ],
+          "bytes": 36864
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "depth_reprojects_onto_surface",
+          "max_abs_error": 1.7763568394002505e-15
+        }
+      ],
+      "meta": {
+        "width": 64,
+        "height": 48,
+        "depth_semantics": "metres along the camera +Z axis",
+        "depth_min": 0.05,
+        "depth_max": 1.5,
+        "intrinsics_layout": "3x3 pinhole K",
+        "camera_pose_layout": "x y z qw qx qy qz (camera to world)",
+        "scene": {
+          "plane_z": 0.0,
+          "sphere_center": [
+            0.12,
+            0.05,
+            0.19
+          ],
+          "sphere_radius": 0.09
+        }
+      }
+    },
+    {
+      "name": "synthetic_esdf",
+      "suite": "synthetic_mapper",
+      "path": "analytical/synthetic_esdf.safetensors",
+      "robot_specific": false,
+      "description": "Exact scene signed distance sampled on a 16x16x12 voxel grid with voxel size 0.04 m, plus the analytic unit normal at each voxel.",
+      "method": "exact plane/sphere SDF and nearest-primitive unit normal in float64; normals cross-checked against central differences",
+      "sha256": "6c465361b587d10b47b75a6a7122dd6aa83c5c5dbf54c989fd40a2eb4fb25adf",
+      "bytes": 49456,
+      "tensors": [
+        {
+          "name": "esdf",
+          "dtype": "F32",
+          "shape": [
+            3072
+          ],
+          "bytes": 12288
+        },
+        {
+          "name": "gradient",
+          "dtype": "F32",
+          "shape": [
+            3072,
+            3
+          ],
+          "bytes": 36864
+        },
+        {
+          "name": "voxel_origin",
+          "dtype": "F32",
+          "shape": [
+            3
+          ],
+          "bytes": 12
+        },
+        {
+          "name": "voxel_size",
+          "dtype": "F32",
+          "shape": [
+            1
+          ],
+          "bytes": 4
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "gradient_matches_central_difference",
+          "max_abs_error": 2.834279477781365e-10
+        }
+      ],
+      "meta": {
+        "grid_shape": [
+          16,
+          16,
+          12
+        ],
+        "index_order": "x slowest, z fastest (row-major [nx, ny, nz])",
+        "sdf_sign": "negative inside, positive outside",
+        "gradient_semantics": "unit vector pointing away from the surface"
+      }
+    },
+    {
+      "name": "synthetic_icp",
+      "suite": "synthetic_mapper",
+      "path": "analytical/synthetic_icp.safetensors",
+      "robot_specific": false,
+      "description": "Seeded rigid ICP on 54 box-surface points with known correspondences, a known transform, and 1.5 mm synthetic noise: one closed-form point-to-point solve and a 10-iteration point-to-plane Gauss-Newton trace.",
+      "method": "SVD point-to-point alignment in float64; point-to-plane linearization solved with numpy.linalg.solve per iteration; recovery of the known transform is asserted",
+      "sha256": "255131d26d01fe669b3fe3b4e219d55e3b50b00ea6ce842028bf277ed983d995",
+      "bytes": 4584,
+      "tensors": [
+        {
+          "name": "match_indices",
+          "dtype": "I64",
+          "shape": [
+            54
+          ],
+          "bytes": 432
+        },
+        {
+          "name": "p2p_rmse",
+          "dtype": "F32",
+          "shape": [
+            1
+          ],
+          "bytes": 4
+        },
+        {
+          "name": "p2p_rotation",
+          "dtype": "F32",
+          "shape": [
+            3,
+            3
+          ],
+          "bytes": 36
+        },
+        {
+          "name": "p2p_translation",
+          "dtype": "F32",
+          "shape": [
+            3
+          ],
+          "bytes": 12
+        },
+        {
+          "name": "p2pl_rmse_trace",
+          "dtype": "F32",
+          "shape": [
+            11
+          ],
+          "bytes": 44
+        },
+        {
+          "name": "p2pl_rotation",
+          "dtype": "F32",
+          "shape": [
+            3,
+            3
+          ],
+          "bytes": 36
+        },
+        {
+          "name": "p2pl_rotvec_trace",
+          "dtype": "F32",
+          "shape": [
+            11,
+            3
+          ],
+          "bytes": 132
+        },
+        {
+          "name": "p2pl_translation",
+          "dtype": "F32",
+          "shape": [
+            3
+          ],
+          "bytes": 12
+        },
+        {
+          "name": "p2pl_translation_trace",
+          "dtype": "F32",
+          "shape": [
+            11,
+            3
+          ],
+          "bytes": 132
+        },
+        {
+          "name": "source_normals",
+          "dtype": "F32",
+          "shape": [
+            54,
+            3
+          ],
+          "bytes": 648
+        },
+        {
+          "name": "source_points",
+          "dtype": "F32",
+          "shape": [
+            54,
+            3
+          ],
+          "bytes": 648
+        },
+        {
+          "name": "target_normals",
+          "dtype": "F32",
+          "shape": [
+            54,
+            3
+          ],
+          "bytes": 648
+        },
+        {
+          "name": "target_points",
+          "dtype": "F32",
+          "shape": [
+            54,
+            3
+          ],
+          "bytes": 648
+        },
+        {
+          "name": "truth_rotation",
+          "dtype": "F32",
+          "shape": [
+            3,
+            3
+          ],
+          "bytes": 36
+        },
+        {
+          "name": "truth_translation",
+          "dtype": "F32",
+          "shape": [
+            3
+          ],
+          "bytes": 12
+        }
+      ],
+      "tolerance": {
+        "atol": 0.0001,
+        "rtol": 0.001
+      },
+      "checks": [
+        {
+          "name": "p2p_matches_truth_rotation",
+          "max_abs_error": 0.001938929310155546
+        },
+        {
+          "name": "p2p_matches_truth_translation",
+          "max_abs_error": 8.183764091370359e-05
+        },
+        {
+          "name": "p2pl_matches_truth_rotation",
+          "max_abs_error": 0.005067417399469698
+        },
+        {
+          "name": "p2pl_matches_truth_translation",
+          "max_abs_error": 0.00013574262736551143
+        },
+        {
+          "name": "p2p_rmse",
+          "value": 0.0017995422521859515
+        },
+        {
+          "name": "p2pl_final_rmse",
+          "value": 0.0018642498164784054
+        }
+      ],
+      "meta": {
+        "correspondence": "known index (seeded)",
+        "noise_amplitude_m": 0.0015,
+        "point_count": 54,
+        "p2p_iterations": 1,
+        "p2pl_iterations": 10,
+        "transform_layout": "3x3 rotation, 3 translation",
+        "rotvec_trace_layout": "absolute rotation vector per iteration; row 0 is zero"
+      }
+    },
+    {
+      "name": "synthetic_tsdf",
+      "suite": "synthetic_mapper",
+      "path": "analytical/synthetic_tsdf.safetensors",
+      "robot_specific": false,
+      "description": "Analytic scene SDF sampled on a 32x32x16 voxel grid, its truncated TSDF (truncation 0.05 m), and a single-frame camera visibility weight mask. This is a sampled analytic volume, not a captured integration trace.",
+      "method": "exact plane/sphere SDF at voxel centres in float64; TSDF = clip(sdf / truncation, -1, 1); weight = 1 for in-frustum voxels",
+      "sha256": "2f5f388e9c3ddab9d6a2d834842930ddb220124aebd18f486dc4b9205ab56850",
+      "bytes": 196984,
+      "tensors": [
+        {
+          "name": "sdf",
+          "dtype": "F32",
+          "shape": [
+            16384
+          ],
+          "bytes": 65536
+        },
+        {
+          "name": "tsdf",
+          "dtype": "F32",
+          "shape": [
+            16384
+          ],
+          "bytes": 65536
+        },
+        {
+          "name": "voxel_origin",
+          "dtype": "F32",
+          "shape": [
+            3
+          ],
+          "bytes": 12
+        },
+        {
+          "name": "voxel_size",
+          "dtype": "F32",
+          "shape": [
+            1
+          ],
+          "bytes": 4
+        },
+        {
+          "name": "weight",
+          "dtype": "F32",
+          "shape": [
+            16384
+          ],
+          "bytes": 65536
+        }
+      ],
+      "tolerance": {
+        "atol": 2e-06,
+        "rtol": 1e-06
+      },
+      "checks": [
+        {
+          "name": "tsdf_truncation",
+          "max_abs_error": 0.0
+        },
+        {
+          "name": "visibility_weight_count",
+          "value": 14874.0
+        }
+      ],
+      "meta": {
+        "grid_shape": [
+          32,
+          32,
+          16
+        ],
+        "index_order": "x slowest, z fastest (row-major [nx, ny, nz])",
+        "voxel_centres": "origin + (index + 0.5) * voxel_size",
+        "truncation_distance": 0.05,
+        "weight_semantics": "1 = voxel projects into the depth image and lies in the depth range; no occlusion test",
+        "sdf_sign": "negative inside, positive outside"
+      }
+    }
+  ]
+}
