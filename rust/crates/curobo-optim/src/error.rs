@@ -46,4 +46,34 @@ pub enum OptimError {
         /// What the line search failed to satisfy.
         what: &'static str,
     },
+    /// An iteration or seed budget is outside its documented range.
+    #[error("{field} must be {requirement}: {value}")]
+    Budget {
+        /// Name of the offending budget field.
+        field: &'static str,
+        /// Requirement the value failed, such as `positive` or `at most 2000`.
+        requirement: &'static str,
+        /// Offending value.
+        value: usize,
+    },
+    /// A provided seed batch does not have the problem batch dimension.
+    #[error("seed batch {found} does not match the expected batch {expected}")]
+    SeedBatch {
+        /// Batch size of the problem.
+        expected: usize,
+        /// Batch size of the provided seeds.
+        found: usize,
+    },
+    /// A goal buffer operation is invalid in the current state.
+    #[error("{what}")]
+    GoalState {
+        /// What the goal buffer could not do.
+        what: &'static str,
+    },
+    /// Every seed of a solve failed, so there is no solution to return.
+    #[error("all {attempted} seeds failed; no feasible solution was found")]
+    NoSolution {
+        /// Number of seeds the solve attempted.
+        attempted: usize,
+    },
 }
