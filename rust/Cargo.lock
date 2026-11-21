@@ -1386,6 +1386,8 @@ dependencies = [
 name = "curobo-collision"
 version = "0.1.0"
 dependencies = [
+ "curobo-kinematics",
+ "curobo-model",
  "curobo-types",
  "nalgebra",
  "safetensors",

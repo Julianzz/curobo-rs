@@ -56,6 +56,47 @@ pub enum SceneError {
         /// Name of the overflowing field.
         field: &'static str,
     },
+    /// A collision buffer could not be built for the query shape.
+    #[error("invalid query shape: {0}")]
+    Shape(#[from] curobo_types::ShapeError),
+    /// A tensor argument has the wrong rank or trailing dimension.
+    #[error("{what} expects {expected}, found {found:?}")]
+    TensorShape {
+        /// Name of the argument.
+        what: &'static str,
+        /// Shape the query needs, as a readable description.
+        expected: &'static str,
+        /// Shape the caller supplied.
+        found: Vec<usize>,
+    },
+    /// A link name is not part of the robot model's collision links.
+    #[error("link {link:?} is not part of the robot model")]
+    UnknownLink {
+        /// Link name supplied by the caller.
+        link: String,
+    },
+    /// A sphere index is outside the self-collision table.
+    #[error("sphere {sphere} is outside the model's {num_spheres} collision spheres")]
+    UnknownSphere {
+        /// Sphere index supplied by the caller.
+        sphere: usize,
+        /// Sphere count of the table.
+        num_spheres: usize,
+    },
+    /// Two in-range sphere indices do not form a pair of the table.
+    #[error("spheres {first} and {second} do not form a self-collision pair")]
+    UnknownPair {
+        /// First sphere index.
+        first: usize,
+        /// Second sphere index.
+        second: usize,
+    },
+    /// A query named a link's own sphere pairs, which never collide by design.
+    #[error("spheres of link {link:?} never take part in a self-collision pair")]
+    SameLinkPair {
+        /// Link whose own pairs were requested.
+        link: String,
+    },
 }
 
 /// Failure while loading a triangle mesh.

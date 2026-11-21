@@ -50,9 +50,10 @@
 use std::fs;
 use std::path::Path;
 
-use curobo_types::Vec3;
+use curobo_types::{Se3, Vec3};
 
 use crate::error::MeshError;
+use crate::primitive::{Primitive, SDF_EPS};
 
 /// Maximum number of triangles stored in one BVH leaf, matching Warp's
 /// `WARP_BVH_LEAF_SIZE`.
@@ -699,6 +700,134 @@ impl TriangleMesh {
             depth += 1;
         }
         count
+    }
+}
+
+/// A triangle mesh placed by a pose, ready to serve as a scene obstacle.
+///
+/// The vertices stay in the mesh frame and `pose` places that frame in the
+/// world, mirroring `MeshData`'s cached `inv_pose`. A distance query is clamped
+/// at half the mesh bounding-box diagonal, the `data_mesh.compute_local_sdf`
+/// contract, or at the query sphere's adjusted radius when that is larger.
+///
+/// The reported gradient is `d(-sdf)/d(point)`, uniform with the closed-form
+/// primitives. `data_mesh.compute_local_sdf_with_grad` returns the outward
+/// normal outside the surface, the opposite direction from every other obstacle
+/// type; this port keeps the single contract that makes the emitted collision
+/// gradient the true derivative of the cost with respect to the query center.
+#[derive(Clone, Debug)]
+pub struct MeshObstacle {
+    /// Obstacle name, matching the Python `Obstacle.name`.
+    pub name: String,
+    /// World pose of the mesh frame.
+    pub pose: Se3,
+    /// Mesh geometry and its BVH.
+    pub mesh: TriangleMesh,
+}
+
+impl MeshObstacle {
+    /// Place `mesh` at `pose`.
+    pub fn new(name: impl Into<String>, pose: Se3, mesh: TriangleMesh) -> Self {
+        Self {
+            name: name.into(),
+            pose,
+            mesh,
+        }
+    }
+
+    /// Half the mesh bounding-box diagonal, in meters.
+    pub fn max_query_distance(&self) -> f32 {
+        let [minimum, maximum] = self.mesh.bounds();
+        let mut squared = 0.0f32;
+        for axis in 0..3 {
+            let extent = maximum[axis] - minimum[axis];
+            squared += extent * extent;
+        }
+        squared.sqrt() * 0.5
+    }
+
+    /// Signed distance and the gradient of its negation, clamped at the larger
+    /// of the bounding-box diagonal and `query_distance`.
+    fn local_sdf_with_query(&self, local: Vec3, query_distance: f32) -> (f32, Vec3) {
+        let max_distance = self.max_query_distance().max(query_distance);
+        let closest = self.mesh.closest_point(local);
+        if closest.distance > max_distance {
+            return (max_distance, Vec3::ZERO);
+        }
+        let inside = self.mesh.contains(local);
+        let sign = if inside { -1.0f32 } else { 1.0 };
+        let signed = sign * closest.distance;
+        // delta points from the surface to the query, so -sign * delta is the
+        // gradient of -signed_distance, the direction into the obstacle.
+        let gradient = if closest.distance > SDF_EPS {
+            (local - closest.point) * (-sign / closest.distance)
+        } else {
+            Vec3::ZERO
+        };
+        (signed, gradient)
+    }
+}
+
+impl Primitive for MeshObstacle {
+    fn pose(&self) -> Se3 {
+        self.pose
+    }
+
+    fn set_pose(&mut self, pose: Se3) {
+        self.pose = pose;
+    }
+
+    fn local_sdf(&self, local: Vec3) -> f32 {
+        self.local_sdf_with_query(local, 0.0).0
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, query_distance: f32) -> (f32, Vec3) {
+        self.local_sdf_with_query(local, query_distance)
+    }
+
+    fn swept_bounds(&self, _radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        let [minimum, maximum] = self.mesh.bounds();
+        let center = [
+            (maximum[0] + minimum[0]) * 0.5,
+            (maximum[1] + minimum[1]) * 0.5,
+            (maximum[2] + minimum[2]) * 0.5,
+        ];
+        let half = [
+            (maximum[0] - minimum[0]) * 0.5,
+            (maximum[1] - minimum[1]) * 0.5,
+            (maximum[2] - minimum[2]) * 0.5,
+        ];
+        if center.iter().any(|value| !value.is_finite())
+            || half.iter().any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return None;
+        }
+        // World center recovery can cancel large coordinates; enlarge the box
+        // rather than under-bound the sweep, as `data_mesh` does.
+        let center = Vec3::from_array(center).expect("a finite mesh center");
+        let world_center = self.pose.transform_point(center);
+        let translation = self.pose.translation();
+        let mut scale = 0.0f32;
+        for value in [
+            world_center.x(),
+            world_center.y(),
+            world_center.z(),
+            translation.x(),
+            translation.y(),
+            translation.z(),
+        ] {
+            scale = scale.max(value.abs());
+        }
+        let allowance = 1.0e-6 * scale;
+        Some((
+            center,
+            Vec3::from_array([
+                half[0] + allowance,
+                half[1] + allowance,
+                half[2] + allowance,
+            ])
+            .expect("a finite inflated mesh half extent"),
+        ))
     }
 }
 

@@ -12,8 +12,11 @@
 use curobo_types::{Se3, Vec3};
 
 use crate::error::SceneError;
-use crate::primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
-use crate::storage::{ObstacleHandle, ObstacleType, SceneCapacity, Storage};
+use crate::mesh::MeshObstacle;
+use crate::primitive::{
+    Capsule, Cuboid, Cylinder, Sphere, VoxelGrid, is_swept_sphere_outside_box, require_non_negative,
+};
+use crate::storage::{EntryQuery, ObstacleHandle, ObstacleType, SceneCapacity, Storage};
 
 /// Collision world with per-category fixed capacity.
 pub struct Scene {
@@ -23,6 +26,7 @@ pub struct Scene {
     cylinders: Storage<Cylinder>,
     spheres: Storage<Sphere>,
     voxels: Storage<VoxelGrid>,
+    meshes: Storage<MeshObstacle>,
 }
 
 impl Default for Scene {
@@ -41,6 +45,7 @@ impl Scene {
             cylinders: Storage::new(ObstacleType::Cylinder, capacity.cylinder),
             spheres: Storage::new(ObstacleType::Sphere, capacity.sphere),
             voxels: Storage::new(ObstacleType::VoxelGrid, capacity.voxel_grid),
+            meshes: Storage::new(ObstacleType::Mesh, capacity.mesh),
         }
     }
 
@@ -57,6 +62,7 @@ impl Scene {
             ObstacleType::Cylinder => self.cylinders.count(),
             ObstacleType::Sphere => self.spheres.count(),
             ObstacleType::VoxelGrid => self.voxels.count(),
+            ObstacleType::Mesh => self.meshes.count(),
         }
     }
 
@@ -102,6 +108,18 @@ impl Scene {
     pub fn add_sphere(&mut self, sphere: Sphere) -> Result<ObstacleHandle, SceneError> {
         sphere.validate()?;
         self.spheres.insert(sphere)
+    }
+
+    /// Add a triangle mesh, returning its scene-local handle.
+    ///
+    /// The mesh owns its vertices, triangle list, and BVH; the handle's pose
+    /// places the mesh frame in the world, matching the Python `Mesh` obstacle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Capacity`] when the mesh slots are exhausted.
+    pub fn add_mesh(&mut self, mesh: MeshObstacle) -> Result<ObstacleHandle, SceneError> {
+        self.meshes.insert(mesh)
     }
 
     /// Add a dense ESDF grid, returning its scene-local handle.
@@ -176,6 +194,19 @@ impl Scene {
         self.spheres.replace(handle, sphere)
     }
 
+    /// Replace a live mesh, including its pose and geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn update_mesh(
+        &mut self,
+        handle: ObstacleHandle,
+        mesh: MeshObstacle,
+    ) -> Result<(), SceneError> {
+        self.meshes.replace(handle, mesh)
+    }
+
     /// Replace a live ESDF grid, including its pose and voxel shape.
     ///
     /// # Errors
@@ -219,6 +250,7 @@ impl Scene {
             ObstacleType::Cylinder => self.cylinders.get_mut(handle)?.set_pose(pose),
             ObstacleType::Sphere => self.spheres.get_mut(handle)?.set_pose(pose),
             ObstacleType::VoxelGrid => self.voxels.get_mut(handle)?.set_pose(pose),
+            ObstacleType::Mesh => self.meshes.get_mut(handle)?.set_pose(pose),
         }
         Ok(())
     }
@@ -235,6 +267,7 @@ impl Scene {
             ObstacleType::Cylinder => self.cylinders.remove(handle),
             ObstacleType::Sphere => self.spheres.remove(handle),
             ObstacleType::VoxelGrid => self.voxels.remove(handle),
+            ObstacleType::Mesh => self.meshes.remove(handle),
         }
     }
 
@@ -245,6 +278,7 @@ impl Scene {
         self.cylinders.clear();
         self.spheres.clear();
         self.voxels.clear();
+        self.meshes.clear();
     }
 
     /// Signed distance from a world point to one obstacle.
@@ -263,6 +297,7 @@ impl Scene {
             ObstacleType::Cylinder => Ok(self.cylinders.get(handle)?.local_sdf(point)),
             ObstacleType::Sphere => Ok(self.spheres.get(handle)?.local_sdf(point)),
             ObstacleType::VoxelGrid => Ok(self.voxels.get(handle)?.local_sdf(point)),
+            ObstacleType::Mesh => Ok(self.meshes.get(handle)?.local_sdf(point)),
         }
     }
 
@@ -301,6 +336,7 @@ impl Scene {
             self.cylinders.nearest(point),
             self.spheres.nearest(point),
             self.voxels.nearest(point),
+            self.meshes.nearest(point),
         ];
         let mut nearest: Option<(ObstacleHandle, f32)> = None;
         for candidate in candidates.into_iter().flatten() {
@@ -309,6 +345,84 @@ impl Scene {
             }
         }
         nearest
+    }
+
+    /// The obstacle behind a live handle, as the collision queries see it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub(crate) fn entry_query(
+        &self,
+        handle: ObstacleHandle,
+    ) -> Result<&dyn EntryQuery, SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => Ok(self.cuboids.get(handle)?),
+            ObstacleType::Capsule => Ok(self.capsules.get(handle)?),
+            ObstacleType::Cylinder => Ok(self.cylinders.get(handle)?),
+            ObstacleType::Sphere => Ok(self.spheres.get(handle)?),
+            ObstacleType::VoxelGrid => Ok(self.voxels.get(handle)?),
+            ObstacleType::Mesh => Ok(self.meshes.get(handle)?),
+        }
+    }
+
+    /// Visit every live obstacle, in category then slot order.
+    pub(crate) fn visit_entries(&self, visitor: &mut dyn FnMut(ObstacleHandle, &dyn EntryQuery)) {
+        for (handle, entry) in self.cuboids.iter() {
+            visitor(handle, entry);
+        }
+        for (handle, entry) in self.capsules.iter() {
+            visitor(handle, entry);
+        }
+        for (handle, entry) in self.cylinders.iter() {
+            visitor(handle, entry);
+        }
+        for (handle, entry) in self.spheres.iter() {
+            visitor(handle, entry);
+        }
+        for (handle, entry) in self.voxels.iter() {
+            visitor(handle, entry);
+        }
+        for (handle, entry) in self.meshes.iter() {
+            visitor(handle, entry);
+        }
+    }
+
+    /// Whether both half-sweeps of a sphere are provably clear of one obstacle.
+    ///
+    /// `previous` and `following` are the neighboring trajectory samples and
+    /// `radius_adjusted` is the sphere radius plus the collision activation
+    /// distance. `true` means the two half-sweeps cannot touch the obstacle, so
+    /// trajectory validation may skip the exact distance query; `false` never
+    /// hides a collision, including for a high-speed step that leaves the
+    /// single-sample bounding box.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
+    /// [`SceneError::OutOfRange`] for a negative or non-finite radius.
+    pub fn swept_sphere_outside(
+        &self,
+        handle: ObstacleHandle,
+        previous: Vec3,
+        current: Vec3,
+        following: Vec3,
+        radius_adjusted: f32,
+    ) -> Result<bool, SceneError> {
+        require_non_negative("swept radius", radius_adjusted)?;
+        let entry = self.entry_query(handle)?;
+        let Some((center, half_extents)) = entry.swept_bounds(radius_adjusted) else {
+            return Ok(false);
+        };
+        let inverse = entry.inverse();
+        Ok(is_swept_sphere_outside_box(
+            inverse.transform_point(current),
+            inverse.transform_point(previous),
+            inverse.transform_point(following),
+            center,
+            half_extents,
+            radius_adjusted,
+        ))
     }
 
     fn check_voxel_capacity(&self, grid: &VoxelGrid) -> Result<(), SceneError> {

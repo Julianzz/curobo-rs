@@ -21,6 +21,8 @@ pub enum ObstacleType {
     Sphere,
     /// Dense ESDF grid (`SceneCfg.voxel`).
     VoxelGrid,
+    /// Triangle mesh (`SceneCfg.mesh`).
+    Mesh,
 }
 
 /// Scene-local identifier for one live obstacle.
@@ -61,14 +63,16 @@ impl ObstacleHandle {
 /// Obstacle counts allocated once per scene category.
 ///
 /// The defaults follow the port's Capacity defaults table for the deployment
-/// collision cache (`{cuboid: 8, mesh: 2}`; mesh storage belongs to the T14 BVH)
-/// and the Python `SceneData.create_cache` signature, whose capsule, cylinder,
-/// and voxel caches default to `None`. Categories Python leaves unallocated
-/// therefore default to zero here and must be requested explicitly.
+/// collision cache (`{cuboid: 8, mesh: 2}`) and the Python
+/// `SceneData.create_cache` signature, whose capsule, cylinder, and voxel
+/// caches default to `None`. Categories Python leaves unallocated therefore
+/// default to zero here and must be requested explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneCapacity {
     /// Maximum cuboids.
     pub cuboid: usize,
+    /// Maximum triangle meshes.
+    pub mesh: usize,
     /// Maximum capsules.
     pub capsule: usize,
     /// Maximum cylinders.
@@ -85,6 +89,7 @@ impl Default for SceneCapacity {
     fn default() -> Self {
         Self {
             cuboid: 8,
+            mesh: 2,
             capsule: 0,
             cylinder: 0,
             sphere: 0,
@@ -130,6 +135,40 @@ struct Slot<T> {
 pub(crate) struct Storage<T> {
     kind: ObstacleType,
     slots: Vec<Slot<T>>,
+}
+
+/// The uniform, object-safe view of one live obstacle that the collision
+/// queries consume.
+///
+/// `Entry<T>` caches the inverse pose, so the collision loops do not need to
+/// dispatch on the obstacle category.
+pub(crate) trait EntryQuery {
+    /// World-to-local pose of the obstacle.
+    fn inverse(&self) -> Se3;
+    /// World pose of the obstacle.
+    fn pose(&self) -> Se3;
+    /// Signed distance and the gradient of its negation, in the local frame.
+    fn local_sdf_with_gradient(&self, local: Vec3, query_distance: f32) -> (f32, Vec3);
+    /// Local-frame `(center, half_extents)` for swept rejection, or `None`.
+    fn swept_bounds(&self, radius_adjusted: f32) -> Option<(Vec3, Vec3)>;
+}
+
+impl<T: Primitive> EntryQuery for Entry<T> {
+    fn inverse(&self) -> Se3 {
+        self.inverse
+    }
+
+    fn pose(&self) -> Se3 {
+        self.data.pose()
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, query_distance: f32) -> (f32, Vec3) {
+        self.data.local_sdf_with_gradient(local, query_distance)
+    }
+
+    fn swept_bounds(&self, radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        self.data.swept_bounds(radius_adjusted)
+    }
 }
 
 impl<T: Primitive> Storage<T> {
@@ -217,7 +256,7 @@ impl<T: Primitive> Storage<T> {
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
             slot.entry.as_ref().map(|entry| {
                 (

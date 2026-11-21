@@ -7,6 +7,13 @@
 //! (`data_cuboid`, `data_capsule`, `data_cylinder`, `data_voxel`): the query
 //! point is transformed into the obstacle frame by the scene and the local
 //! signed distance is negative inside the obstacle and positive outside.
+//!
+//! Each primitive also reports the gradient of the negation of its signed
+//! distance. cuRobo differentiates a penetration depth `-sdf + radius` with
+//! respect to the query center, so `d(-sdf)/d(point)` is the direction every
+//! collision cost steps along; it points into the obstacle. The last method, a
+//! local bounding box, answers only the swept query: a sphere sweep outside it
+//! cannot touch the obstacle.
 
 use curobo_types::{Se3, Vec3};
 
@@ -53,6 +60,83 @@ pub(crate) trait Primitive {
     fn pose(&self) -> Se3;
     fn set_pose(&mut self, pose: Se3);
     fn local_sdf(&self, local: Vec3) -> f32;
+
+    /// Local signed distance and the gradient of its negation.
+    ///
+    /// The gradient is `d(-sdf)/d(point)`, cuRobo's
+    /// `compute_local_sdf_with_grad` contract, in the obstacle frame.
+    /// `query_distance` is the query sphere's adjusted radius, which only a
+    /// mesh needs to bound its closest-point search.
+    fn local_sdf_with_gradient(&self, local: Vec3, query_distance: f32) -> (f32, Vec3);
+
+    /// Local-frame `(center, half_extents)` of a box enclosing the obstacle.
+    ///
+    /// A sphere sweep outside this box, inflated by `radius_adjusted` and a
+    /// scale-relative epsilon, cannot touch the obstacle. `None` means no
+    /// rejection is sound for this query distance.
+    fn swept_bounds(&self, radius_adjusted: f32) -> Option<(Vec3, Vec3)>;
+}
+
+fn component_min(first: Vec3, second: Vec3) -> Vec3 {
+    Vec3::from_array([
+        first.x().min(second.x()),
+        first.y().min(second.y()),
+        first.z().min(second.z()),
+    ])
+    .expect("a component minimum of finite vectors is finite")
+}
+
+fn component_max(first: Vec3, second: Vec3) -> Vec3 {
+    Vec3::from_array([
+        first.x().max(second.x()),
+        first.y().max(second.y()),
+        first.z().max(second.z()),
+    ])
+    .expect("a component maximum of finite vectors is finite")
+}
+
+/// Whether both half-sweeps of a sphere are separated from a local-frame box.
+///
+/// Mirrors `is_swept_sphere_outside_box` in `data_obstacle_bounds.py`: the box
+/// spanning the current, previous, and following centers plus the two
+/// midpoints is inflated by the adjusted radius and `1e-6` of the largest
+/// coordinate scale involved, so a `false` result is the safe answer.
+pub(crate) fn is_swept_sphere_outside_box(
+    current: Vec3,
+    previous: Vec3,
+    following: Vec3,
+    center: Vec3,
+    half_extents: Vec3,
+    radius_adjusted: f32,
+) -> bool {
+    let previous_midpoint = (current + previous) * 0.5;
+    let following_midpoint = (current + following) * 0.5;
+    let lower = component_min(
+        current,
+        component_min(previous_midpoint, following_midpoint),
+    ) - center;
+    let upper = component_max(
+        current,
+        component_max(previous_midpoint, following_midpoint),
+    ) - center;
+    let mut bound_scale = 1.0f32;
+    for value in [
+        center.x(),
+        center.y(),
+        center.z(),
+        half_extents.x(),
+        half_extents.y(),
+        half_extents.z(),
+    ] {
+        bound_scale = bound_scale.max(value.abs());
+    }
+    let padding = radius_adjusted + 1.0e-6 * bound_scale;
+    lower.x() > half_extents.x() + padding
+        || lower.y() > half_extents.y() + padding
+        || lower.z() > half_extents.z() + padding
+        || upper.x() < -half_extents.x() - padding
+        || upper.y() < -half_extents.y() - padding
+        || upper.z() < -half_extents.z() - padding
 }
 
 /// Oriented box with full extents along its local axes.
@@ -97,6 +181,24 @@ impl Cuboid {
     }
 }
 
+impl Cuboid {
+    /// Per-axis distance to the box surface: negative inside, positive outside.
+    fn axis_deltas(&self, local: Vec3) -> [f32; 3] {
+        [
+            local.x().abs() - self.dimensions[0] * 0.5,
+            local.y().abs() - self.dimensions[1] * 0.5,
+            local.z().abs() - self.dimensions[2] * 0.5,
+        ]
+    }
+
+    fn sdf_from_deltas(q: [f32; 3]) -> f32 {
+        let cx = q[0].max(0.0);
+        let cy = q[1].max(0.0);
+        let cz = q[2].max(0.0);
+        (cx * cx + cy * cy + cz * cz).sqrt() + q[0].max(q[1]).max(q[2]).min(0.0)
+    }
+}
+
 impl Primitive for Cuboid {
     fn pose(&self) -> Se3 {
         self.pose
@@ -107,19 +209,52 @@ impl Primitive for Cuboid {
     }
 
     fn local_sdf(&self, local: Vec3) -> f32 {
-        let half = [
-            self.dimensions[0] * 0.5,
-            self.dimensions[1] * 0.5,
-            self.dimensions[2] * 0.5,
-        ];
-        let qx = local.x().abs() - half[0];
-        let qy = local.y().abs() - half[1];
-        let qz = local.z().abs() - half[2];
-        let cx = qx.max(0.0);
-        let cy = qy.max(0.0);
-        let cz = qz.max(0.0);
-        let outside = (cx * cx + cy * cy + cz * cz).sqrt();
-        outside + qx.max(qy).max(qz).min(0.0)
+        Self::sdf_from_deltas(self.axis_deltas(local))
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, _query_distance: f32) -> (f32, Vec3) {
+        let q = self.axis_deltas(local);
+        let sdf = Self::sdf_from_deltas(q);
+        let outside = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
+        let outside_distance =
+            (outside[0] * outside[0] + outside[1] * outside[1] + outside[2] * outside[2]).sqrt();
+        let coordinates = [local.x(), local.y(), local.z()];
+        let mut gradient = [0.0f32; 3];
+        if outside_distance > SDF_EPS {
+            let inverse = -1.0 / outside_distance;
+            for (axis, value) in gradient.iter_mut().enumerate() {
+                *value = outside[axis] * inverse;
+                if coordinates[axis] < 0.0 {
+                    *value = -*value;
+                }
+            }
+        } else {
+            let maximum = q[0].max(q[1]).max(q[2]);
+            let axis = if (q[0] - maximum).abs() < SDF_EPS {
+                0
+            } else if (q[1] - maximum).abs() < SDF_EPS {
+                1
+            } else {
+                2
+            };
+            gradient[axis] = if coordinates[axis] < 0.0 { 1.0 } else { -1.0 };
+        }
+        (
+            sdf,
+            Vec3::from_array(gradient).expect("a box normal is a finite unit vector"),
+        )
+    }
+
+    fn swept_bounds(&self, _radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        Some((
+            Vec3::ZERO,
+            Vec3::from_array([
+                self.dimensions[0] * 0.5,
+                self.dimensions[1] * 0.5,
+                self.dimensions[2] * 0.5,
+            ])
+            .expect("a validated cuboid has finite half extents"),
+        ))
     }
 }
 
@@ -189,6 +324,31 @@ impl Capsule {
     fn tip_vec(&self) -> Vec3 {
         Vec3::from_array(self.tip).expect("validated capsule tip")
     }
+
+    /// Nearest point of the local-frame segment to `local`.
+    fn closest_local(&self, local: Vec3) -> Vec3 {
+        let base = self.base_vec();
+        let segment = self.tip_vec() - base;
+        let length = segment.norm();
+        if length > SDF_EPS {
+            let axis = segment * (1.0 / length);
+            let along = (local - base).dot(axis).clamp(0.0, length);
+            base + axis * along
+        } else {
+            base
+        }
+    }
+
+    /// Unit direction from the base toward the tip, or zero for a point body.
+    fn unit_axis(&self) -> Vec3 {
+        let segment = self.tip_vec() - self.base_vec();
+        let length = segment.norm();
+        if length > SDF_EPS {
+            segment * (1.0 / length)
+        } else {
+            Vec3::ZERO
+        }
+    }
 }
 
 impl Primitive for Capsule {
@@ -201,17 +361,54 @@ impl Primitive for Capsule {
     }
 
     fn local_sdf(&self, local: Vec3) -> f32 {
-        let base = self.base_vec();
-        let segment = self.tip_vec() - base;
-        let length = segment.norm();
-        let closest = if length > SDF_EPS {
-            let axis = segment * (1.0 / length);
-            let along = (local - base).dot(axis).clamp(0.0, length);
-            base + axis * along
+        (local - self.closest_local(local)).norm() - self.radius
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, _query_distance: f32) -> (f32, Vec3) {
+        let delta = local - self.closest_local(local);
+        let length = delta.norm();
+        let sdf = length - self.radius;
+        if length > SDF_EPS {
+            return (sdf, delta * (-1.0 / length));
+        }
+        // A query on the segment has no radial direction; the cuRobo kernel
+        // picks a fixed normal from the segment axis instead.
+        let fallback = Vec3::new(-1.0, 0.0, 0.0).expect("-1 is finite");
+        let axis = self.unit_axis();
+        if axis == Vec3::ZERO {
+            return (sdf, fallback);
+        }
+        let reference = if axis.x().abs() > axis.y().abs() {
+            Vec3::Y
         } else {
-            base
+            Vec3::X
         };
-        (local - closest).norm() - self.radius
+        let normal = axis.cross(reference);
+        let norm = normal.norm();
+        if norm <= SDF_EPS {
+            (sdf, fallback)
+        } else {
+            (sdf, normal * (-1.0 / norm))
+        }
+    }
+
+    fn swept_bounds(&self, _radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        let base = self.base_vec();
+        let half_segment = (self.tip_vec() - base) * 0.5;
+        let extents = [
+            half_segment.x().abs(),
+            half_segment.y().abs(),
+            half_segment.z().abs(),
+        ];
+        Some((
+            base + half_segment,
+            Vec3::from_array([
+                extents[0] + self.radius,
+                extents[1] + self.radius,
+                extents[2] + self.radius,
+            ])
+            .expect("a validated capsule has finite bounds"),
+        ))
     }
 }
 
@@ -252,6 +449,25 @@ impl Cylinder {
     }
 }
 
+impl Cylinder {
+    /// Radial distance, radial surface delta, and axial surface delta.
+    fn deltas(&self, local: Vec3) -> (f32, f32, f32) {
+        let radial = (local.x() * local.x() + local.y() * local.y()).sqrt();
+        (
+            radial,
+            radial - self.radius,
+            local.z().abs() - 0.5 * self.height,
+        )
+    }
+
+    fn sdf_from_deltas(radial_delta: f32, axial_delta: f32) -> f32 {
+        let outside_radial = radial_delta.max(0.0);
+        let outside_axial = axial_delta.max(0.0);
+        let outside = (outside_radial * outside_radial + outside_axial * outside_axial).sqrt();
+        outside + radial_delta.max(axial_delta).min(0.0)
+    }
+}
+
 impl Primitive for Cylinder {
     fn pose(&self) -> Se3 {
         self.pose
@@ -262,13 +478,52 @@ impl Primitive for Cylinder {
     }
 
     fn local_sdf(&self, local: Vec3) -> f32 {
-        let radial = (local.x() * local.x() + local.y() * local.y()).sqrt();
-        let radial_delta = radial - self.radius;
-        let axial_delta = local.z().abs() - 0.5 * self.height;
+        let (_, radial_delta, axial_delta) = self.deltas(local);
+        Self::sdf_from_deltas(radial_delta, axial_delta)
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, _query_distance: f32) -> (f32, Vec3) {
+        let (radial, radial_delta, axial_delta) = self.deltas(local);
+        let sdf = Self::sdf_from_deltas(radial_delta, axial_delta);
         let outside_radial = radial_delta.max(0.0);
         let outside_axial = axial_delta.max(0.0);
         let outside = (outside_radial * outside_radial + outside_axial * outside_axial).sqrt();
-        outside + radial_delta.max(axial_delta).min(0.0)
+        let mut gradient = [0.0f32; 3];
+        if outside > SDF_EPS {
+            if outside_radial > 0.0 && radial > SDF_EPS {
+                let scale = -outside_radial / (outside * radial);
+                gradient[0] = scale * local.x();
+                gradient[1] = scale * local.y();
+            }
+            if outside_axial > 0.0 {
+                let mut value = -outside_axial / outside;
+                if local.z() < 0.0 {
+                    value = -value;
+                }
+                gradient[2] = value;
+            }
+        } else if radial_delta >= axial_delta {
+            if radial > SDF_EPS {
+                gradient[0] = -local.x() / radial;
+                gradient[1] = -local.y() / radial;
+            } else {
+                gradient[0] = -1.0;
+            }
+        } else {
+            gradient[2] = if local.z() < 0.0 { 1.0 } else { -1.0 };
+        }
+        (
+            sdf,
+            Vec3::from_array(gradient).expect("a cylinder normal is a finite unit vector"),
+        )
+    }
+
+    fn swept_bounds(&self, _radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        Some((
+            Vec3::ZERO,
+            Vec3::from_array([self.radius, self.radius, 0.5 * self.height])
+                .expect("a validated cylinder has finite bounds"),
+        ))
     }
 }
 
@@ -311,6 +566,27 @@ impl Primitive for Sphere {
 
     fn local_sdf(&self, local: Vec3) -> f32 {
         local.norm() - self.radius
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, _query_distance: f32) -> (f32, Vec3) {
+        let norm = local.norm();
+        let sdf = norm - self.radius;
+        // The gradient is undefined at the center; cuRobo's other primitives
+        // report zero rather than inventing a direction there.
+        let gradient = if norm > SDF_EPS {
+            local * (-1.0 / norm)
+        } else {
+            Vec3::ZERO
+        };
+        (sdf, gradient)
+    }
+
+    fn swept_bounds(&self, _radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        Some((
+            Vec3::ZERO,
+            Vec3::from_array([self.radius, self.radius, self.radius])
+                .expect("a validated sphere has a finite radius"),
+        ))
     }
 }
 
@@ -436,80 +712,108 @@ impl VoxelGrid {
         self.esdf[flat]
     }
 
-    fn sample_trilinear(&self, local: Vec3) -> f32 {
+    /// Trilinear sample of the ESDF and its gradient in local coordinates.
+    ///
+    /// A corner outside the grid is dropped and the remaining weights are
+    /// renormalized; the value and the gradient come from that same
+    /// interpolation, so the derivative is exact for the value returned. A
+    /// query with no valid corner yields `max_distance` and no gradient.
+    fn sample_trilinear_with_gradient(&self, local: Vec3) -> (f32, Vec3) {
         let [nx, ny, nz] = self.dimensions;
         let inv_voxel = 1.0 / self.voxel_size;
-        let vx = local.x() * inv_voxel + nx as f32 * 0.5 - 0.5;
-        let vy = local.y() * inv_voxel + ny as f32 * 0.5 - 0.5;
-        let vz = local.z() * inv_voxel + nz as f32 * 0.5 - 0.5;
-
-        let x0 = vx.floor() as i32;
-        let y0 = vy.floor() as i32;
-        let z0 = vz.floor() as i32;
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-        let z1 = z0 + 1;
-
-        let fx = vx - x0 as f32;
-        let fy = vy - y0 as f32;
-        let fz = vz - z0 as f32;
-        let fx1 = 1.0 - fx;
-        let fy1 = 1.0 - fy;
-        let fz1 = 1.0 - fz;
-
-        let stride_x = (ny * nz) as isize;
-        let stride_y = nz as isize;
-        let base = x0 as isize * stride_x + y0 as isize * stride_y + z0 as isize;
-
-        let x0_ok = x0 >= 0 && x0 < nx as i32;
-        let x1_ok = x1 >= 0 && x1 < nx as i32;
-        let y0_ok = y0 >= 0 && y0 < ny as i32;
-        let y1_ok = y1 >= 0 && y1 < ny as i32;
-        let z0_ok = z0 >= 0 && z0 < nz as i32;
-        let z1_ok = z1 >= 0 && z1 < nz as i32;
-
-        if x0_ok && x1_ok && y0_ok && y1_ok && z0_ok && z1_ok {
-            let at = |offset: isize| self.esdf[(base + offset) as usize];
-            let s000 = at(0);
-            let s001 = at(1);
-            let s010 = at(stride_y);
-            let s011 = at(stride_y + 1);
-            let s100 = at(stride_x);
-            let s101 = at(stride_x + 1);
-            let s110 = at(stride_x + stride_y);
-            let s111 = at(stride_x + stride_y + 1);
-            return s000 * fx1 * fy1 * fz1
-                + s001 * fx1 * fy1 * fz
-                + s010 * fx1 * fy * fz1
-                + s011 * fx1 * fy * fz
-                + s100 * fx * fy1 * fz1
-                + s101 * fx * fy1 * fz
-                + s110 * fx * fy * fz1
-                + s111 * fx * fy * fz;
-        }
-
-        let corners = [
-            (x0_ok, y0_ok, z0_ok, 0, fx1 * fy1 * fz1),
-            (x0_ok, y0_ok, z1_ok, 1, fx1 * fy1 * fz),
-            (x0_ok, y1_ok, z0_ok, stride_y, fx1 * fy * fz1),
-            (x0_ok, y1_ok, z1_ok, stride_y + 1, fx1 * fy * fz),
-            (x1_ok, y0_ok, z0_ok, stride_x, fx * fy1 * fz1),
-            (x1_ok, y0_ok, z1_ok, stride_x + 1, fx * fy1 * fz),
-            (x1_ok, y1_ok, z0_ok, stride_x + stride_y, fx * fy * fz1),
-            (x1_ok, y1_ok, z1_ok, stride_x + stride_y + 1, fx * fy * fz),
+        let coordinates = [
+            local.x() * inv_voxel + nx as f32 * 0.5 - 0.5,
+            local.y() * inv_voxel + ny as f32 * 0.5 - 0.5,
+            local.z() * inv_voxel + nz as f32 * 0.5 - 0.5,
         ];
-        let mut weighted_sum = 0.0;
-        let mut weight_sum = 0.0;
-        for (valid_x, valid_y, valid_z, offset, weight) in corners {
-            if valid_x && valid_y && valid_z {
-                weighted_sum += self.esdf[(base + offset) as usize] * weight;
-                weight_sum += weight;
+        let low = [
+            coordinates[0].floor() as i32,
+            coordinates[1].floor() as i32,
+            coordinates[2].floor() as i32,
+        ];
+        let fraction = [
+            coordinates[0] - low[0] as f32,
+            coordinates[1] - low[1] as f32,
+            coordinates[2] - low[2] as f32,
+        ];
+        let dimensions = [nx as i32, ny as i32, nz as i32];
+        let stride_y = nz as isize;
+        let stride_x = (ny * nz) as isize;
+        let strides = [stride_x, stride_y, 1isize];
+        let base = low[0] as isize * stride_x + low[1] as isize * stride_y + low[2] as isize;
+
+        let mut weighted_sum = 0.0f32;
+        let mut weight_sum = 0.0f32;
+        let mut weighted_derivative = [0.0f32; 3];
+        let mut derivative_weight = [0.0f32; 3];
+        for x_side in 0..2i32 {
+            for y_side in 0..2i32 {
+                for z_side in 0..2i32 {
+                    let index = [low[0] + x_side, low[1] + y_side, low[2] + z_side];
+                    if index
+                        .iter()
+                        .enumerate()
+                        .any(|(axis, &value)| value < 0 || value >= dimensions[axis])
+                    {
+                        continue;
+                    }
+                    let weights = [
+                        if x_side == 0 {
+                            1.0 - fraction[0]
+                        } else {
+                            fraction[0]
+                        },
+                        if y_side == 0 {
+                            1.0 - fraction[1]
+                        } else {
+                            fraction[1]
+                        },
+                        if z_side == 0 {
+                            1.0 - fraction[2]
+                        } else {
+                            fraction[2]
+                        },
+                    ];
+                    let derivative = [
+                        if x_side == 0 { -1.0f32 } else { 1.0 },
+                        if y_side == 0 { -1.0f32 } else { 1.0 },
+                        if z_side == 0 { -1.0f32 } else { 1.0 },
+                    ];
+                    let offset = (index[0] - low[0]) as isize * strides[0]
+                        + (index[1] - low[1]) as isize * strides[1]
+                        + (index[2] - low[2]) as isize * strides[2];
+                    let value = self.esdf[(base + offset) as usize];
+                    let weight = weights[0] * weights[1] * weights[2];
+                    weighted_sum += value * weight;
+                    weight_sum += weight;
+                    weighted_derivative[0] += value * derivative[0] * weights[1] * weights[2];
+                    weighted_derivative[1] += value * weights[0] * derivative[1] * weights[2];
+                    weighted_derivative[2] += value * weights[0] * weights[1] * derivative[2];
+                    derivative_weight[0] += derivative[0] * weights[1] * weights[2];
+                    derivative_weight[1] += weights[0] * derivative[1] * weights[2];
+                    derivative_weight[2] += weights[0] * weights[1] * derivative[2];
+                }
             }
         }
         if weight_sum <= 0.0 {
-            return self.max_distance;
+            return (self.max_distance, Vec3::ZERO);
         }
-        weighted_sum / weight_sum
+        let value = weighted_sum / weight_sum;
+        let gradient = Vec3::from_array([
+            (weighted_derivative[0] - value * derivative_weight[0]) / weight_sum * inv_voxel,
+            (weighted_derivative[1] - value * derivative_weight[1]) / weight_sum * inv_voxel,
+            (weighted_derivative[2] - value * derivative_weight[2]) / weight_sum * inv_voxel,
+        ])
+        .expect("a trilinear derivative of finite values is finite");
+        (value, gradient)
+    }
+
+    fn sample_value(&self, local: Vec3) -> f32 {
+        if self.dimensions.iter().any(|&dimension| dimension < 2) {
+            self.sample_nearest(local)
+        } else {
+            self.sample_trilinear_with_gradient(local).0
+        }
     }
 }
 
@@ -523,10 +827,40 @@ impl Primitive for VoxelGrid {
     }
 
     fn local_sdf(&self, local: Vec3) -> f32 {
+        self.sample_value(local)
+    }
+
+    fn local_sdf_with_gradient(&self, local: Vec3, _query_distance: f32) -> (f32, Vec3) {
         if self.dimensions.iter().any(|&dimension| dimension < 2) {
-            self.sample_nearest(local)
-        } else {
-            self.sample_trilinear(local)
+            return (self.sample_nearest(local), Vec3::ZERO);
         }
+        let (sdf, derivative) = self.sample_trilinear_with_gradient(local);
+        if sdf >= self.max_distance {
+            return (self.max_distance, Vec3::ZERO);
+        }
+        let gradient = derivative * -1.0;
+        let length = gradient.norm();
+        let gradient = if length > SDF_EPS {
+            gradient * (1.0 / length)
+        } else {
+            Vec3::ZERO
+        };
+        (sdf, gradient)
+    }
+
+    fn swept_bounds(&self, radius_adjusted: f32) -> Option<(Vec3, Vec3)> {
+        // A radius that reaches the outside sentinel can never be rejected:
+        // every sample beyond the grid reports a non-colliding distance.
+        if radius_adjusted >= self.max_distance {
+            return None;
+        }
+        let mut extents = [0.0f32; 3];
+        for (axis, &dimension) in self.dimensions.iter().enumerate() {
+            extents[axis] = self.voxel_size * (0.5 * dimension as f32 + 1.0);
+        }
+        Some((
+            Vec3::ZERO,
+            Vec3::from_array(extents).expect("a validated grid has finite extents"),
+        ))
     }
 }
