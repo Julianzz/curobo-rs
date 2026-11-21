@@ -887,7 +887,7 @@ impl Default for SceneCollisionCfg {
 }
 
 /// cuRobo's collision activation: quadratic inside the band, linear beyond it.
-fn activate_collision(distance: f32, eta: f32) -> (f32, f32) {
+pub(crate) fn activate_collision(distance: f32, eta: f32) -> (f32, f32) {
     if distance <= 0.0 {
         (0.0, 0.0)
     } else if distance > eta {
@@ -1066,7 +1066,7 @@ impl SceneCollision {
 }
 
 /// Validate a `[batch, horizon, num_spheres, 4]` sphere tensor.
-fn sphere_shape(spheres: &Tensor, what: &'static str) -> Result<[usize; 3], SceneError> {
+pub(crate) fn sphere_shape(spheres: &Tensor, what: &'static str) -> Result<[usize; 3], SceneError> {
     let shape = spheres.shape();
     if shape.len() != 4 || shape[3] != 4 {
         return Err(SceneError::TensorShape {

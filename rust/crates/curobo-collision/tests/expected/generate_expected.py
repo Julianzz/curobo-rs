@@ -20,6 +20,13 @@ NumPy Moeller-Trumbore loop over every triangle. The signed distance is negated
 to cuRobo's convention (negative inside); `trimesh` reports the opposite sign.
 For the closed unit cube the dump also checks the mesh result against the
 analytic box SDF before writing.
+
+`swept_collision.json` is an independent NumPy evaluation of
+`wp_sweep_collision_kernel.py` and `wp_speed_metric.py` with both broadphase
+rejections disabled, so the Rust swept query is compared with the unfiltered
+reference and any sweep the bounds reject would show up as a lost cost. The
+generator also evaluates both bound predicates and refuses to write a case in
+which a contributing sweep would have been rejected.
 """
 
 import argparse
@@ -590,6 +597,410 @@ def mesh_cases() -> dict[str, object]:
     }
 
 
+# =============================================================================
+# Swept collision and speed metric
+# =============================================================================
+
+SWEEP_STEPS = 3
+SWEEP_DIRECTION_EPS = 0.001
+SWEEP_JUMP_SENTINEL = 1000.0
+MIN_METRIC_SPEED = 1.0e-3
+MIN_METRIC_DT = 1.0e-6
+BOUND_EPS = 1.0e-6
+MARCH_MARGIN = 1.0e-3
+MARCH_MARGINS: list[float] = []
+
+
+def obstacle_transform(obstacle: dict[str, object]) -> tuple[np.ndarray, np.ndarray]:
+    pose = np.asarray(obstacle["pose"], dtype=np.float64)
+    return quat_to_matrix_wxyz(pose[3:]), pose[:3]
+
+
+def obstacle_local(obstacle: dict[str, object], world: np.ndarray) -> np.ndarray:
+    rotation, translation = obstacle_transform(obstacle)
+    return rotation.T @ (np.asarray(world, dtype=np.float64) - translation)
+
+
+def obstacle_local_bounds(obstacle: dict[str, object]) -> tuple[np.ndarray, np.ndarray]:
+    """Local `(center, half_extents)` of the box the swept bounds reject against."""
+    if obstacle["kind"] == "sphere":
+        return np.zeros(3), np.full(3, float(obstacle["radius"]))
+    return np.zeros(3), np.asarray(obstacle["dims"], dtype=np.float64) * 0.5
+
+
+def obstacle_sdf_grad(obstacle: dict[str, object], local: np.ndarray) -> tuple[float, np.ndarray]:
+    """Local signed distance and d(-sdf)/d(point), the gradient the kernels use."""
+    local = np.asarray(local, dtype=np.float64)
+    if obstacle["kind"] == "sphere":
+        norm = float(np.linalg.norm(local))
+        sdf = norm - float(obstacle["radius"])
+        gradient = -local / norm if norm > 1.0e-6 else np.zeros(3)
+        return sdf, gradient
+    half = np.asarray(obstacle["dims"], dtype=np.float64) * 0.5
+    q = np.abs(local) - half
+    clamped = np.maximum(q, 0.0)
+    outside = float(np.linalg.norm(clamped))
+    sdf = outside + min(float(np.max(q)), 0.0)
+    if outside > 1.0e-6:
+        return sdf, -np.sign(local) * clamped / outside
+    gradient = np.zeros(3)
+    axis = int(np.argmax(q))
+    gradient[axis] = 1.0 if local[axis] < 0.0 else -1.0
+    return sdf, gradient
+
+
+def activate(penetration: float, eta: float) -> tuple[float, float]:
+    if penetration <= 0.0:
+        return 0.0, 0.0
+    if penetration > eta:
+        return penetration - 0.5 * eta, 1.0
+    return 0.5 * penetration * penetration / eta, penetration / eta
+
+
+def sweep_jump(penetration: float, radius_adjusted: float) -> float:
+    if penetration > 0.0:
+        return penetration
+    clearance = -penetration
+    if clearance >= SWEEP_JUMP_SENTINEL:
+        return radius_adjusted
+    return max(clearance, radius_adjusted)
+
+
+def activated_local(
+    obstacle: dict[str, object], local: np.ndarray, radius_adjusted: float, eta: float
+) -> tuple[np.ndarray, float]:
+    sdf, gradient = obstacle_sdf_grad(obstacle, local)
+    penetration = -sdf + radius_adjusted
+    cost, scale = activate(penetration, eta)
+    return np.array([cost, *(scale * gradient)]), penetration
+
+
+def sweep_segment(
+    obstacle: dict[str, object],
+    current: np.ndarray,
+    neighbor: np.ndarray,
+    radius_adjusted: float,
+    eta: float,
+    current_penetration: float,
+    current_contribution: np.ndarray,
+) -> np.ndarray:
+    segment = neighbor - current
+    half_distance = float(np.linalg.norm(segment)) * 0.5
+    if half_distance <= 0.0:
+        return np.zeros(4)
+    contribution = current_contribution.copy()
+    jump = sweep_jump(current_penetration, radius_adjusted)
+    direction = segment * (0.5 / max(half_distance, SWEEP_DIRECTION_EPS))
+    for _ in range(SWEEP_STEPS - 1):
+        MARCH_MARGINS.append(abs(jump - half_distance))
+        if jump >= half_distance:
+            break
+        local = current + direction * jump
+        sample, penetration = activated_local(obstacle, local, radius_adjusted, eta)
+        contribution = contribution + sample
+        jump += sweep_jump(penetration, radius_adjusted)
+    return contribution
+
+
+def swept_contribution(
+    obstacle: dict[str, object],
+    current: np.ndarray,
+    previous: np.ndarray,
+    following: np.ndarray,
+    has_previous: bool,
+    has_following: bool,
+    radius_adjusted: float,
+    eta: float,
+) -> np.ndarray:
+    """Unfiltered local-frame sweep contribution of one obstacle, as the kernel forms it."""
+    current_contribution, current_penetration = activated_local(
+        obstacle, current, radius_adjusted, eta
+    )
+    contribution = current_contribution.copy()
+    if has_previous and SWEEP_STEPS > 0:
+        contribution = contribution + sweep_segment(
+            obstacle,
+            current,
+            previous,
+            radius_adjusted,
+            eta,
+            current_penetration,
+            current_contribution,
+        )
+    if has_following and SWEEP_STEPS > 0:
+        contribution = contribution + sweep_segment(
+            obstacle,
+            current,
+            following,
+            radius_adjusted,
+            eta,
+            current_penetration,
+            current_contribution,
+        )
+    if contribution[0] <= 0.0:
+        return np.zeros(4)
+    rotation, _ = obstacle_transform(obstacle)
+    return np.array([contribution[0], *(rotation @ contribution[1:])])
+
+
+def speed_metric(
+    contribution: np.ndarray,
+    previous: np.ndarray,
+    current: np.ndarray,
+    following: np.ndarray,
+    dt: float,
+) -> np.ndarray:
+    if contribution[0] <= 0.0:
+        return contribution
+    dt = max(dt, MIN_METRIC_DT)
+    velocity = 0.5 / dt * (following - previous)
+    speed = float(np.linalg.norm(velocity))
+    if speed < MIN_METRIC_SPEED:
+        return contribution
+    acceleration = 1.0 / (dt * dt) * (previous + following - 2.0 * current)
+    direction = velocity / speed
+    curvature = acceleration / (speed * speed)
+    gradient = contribution[1:]
+    orthogonal_gradient = gradient - float(direction @ gradient) * direction
+    orthogonal_curvature = curvature - float(direction @ curvature) * direction
+    scaled = speed * (orthogonal_gradient - contribution[0] * orthogonal_curvature)
+    return np.array([speed * contribution[0], *scaled])
+
+
+def swept_box_outside(
+    obstacle: dict[str, object],
+    current: np.ndarray,
+    previous: np.ndarray,
+    following: np.ndarray,
+    radius_adjusted: float,
+) -> bool:
+    """The local swept-box rejection of `data_obstacle_bounds.py`."""
+    center, half = obstacle_local_bounds(obstacle)
+    lower = np.minimum(current, np.minimum(0.5 * (current + previous), 0.5 * (current + following))) - center
+    upper = np.maximum(current, np.maximum(0.5 * (current + previous), 0.5 * (current + following))) - center
+    scale = max(1.0, float(np.max(np.abs(center))), float(np.max(np.abs(half))))
+    padding = radius_adjusted + BOUND_EPS * scale
+    return bool(np.any(lower > half + padding) or np.any(upper < -half - padding))
+
+
+def world_aabb_outside(
+    obstacle: dict[str, object], current_world: np.ndarray, reach: float
+) -> bool:
+    """The obstacle world-AABB rejection of `compute_swept_sphere_clearance_lower_bound`."""
+    center, half = obstacle_local_bounds(obstacle)
+    rotation, translation = obstacle_transform(obstacle)
+    world_center = rotation @ center + translation
+    world_extent = np.abs(rotation) @ half
+    return bool(
+        float(np.max(np.abs(np.asarray(current_world, dtype=np.float64) - world_center) - world_extent - reach))
+        > 0.0
+    )
+
+
+def swept_case(
+    name: str,
+    obstacles: list[dict[str, object]],
+    trajectories: list[np.ndarray],
+    radii: list[float],
+    dt: float,
+    activation_distance: float,
+    enable_speed_metric: bool,
+    sum_distance: bool,
+    weight: float = 1.0,
+) -> dict[str, object]:
+    """Evaluate unfiltered swept costs for one case and check the bounds stay sound."""
+    batch = len(trajectories)
+    horizon = int(trajectories[0].shape[0])
+    count = len(radii)
+    distance = np.zeros((batch, horizon, count))
+    gradient = np.zeros((batch, horizon, count, 4))
+    without_metric = np.zeros((batch, horizon, count))
+    colliding_pairs = 0
+    rejected_pairs = 0
+    rejected_colliding_pairs = 0
+    for b, trajectory in enumerate(trajectories):
+        trajectory = np.asarray(trajectory, dtype=np.float64)
+        assert trajectory.shape == (horizon, 3), f"{name} batch {b} has the wrong path shape"
+        for h in range(horizon):
+            current = trajectory[h]
+            previous = trajectory[h - 1] if h > 0 else current
+            following = trajectory[h + 1] if h + 1 < horizon else current
+            has_previous = h > 0
+            has_following = h + 1 < horizon
+            reach = 0.0
+            if has_previous:
+                reach = max(reach, 0.5 * float(np.max(np.abs(previous - current))))
+            if has_following:
+                reach = max(reach, 0.5 * float(np.max(np.abs(following - current))))
+            for sphere, radius in enumerate(radii):
+                radius_adjusted = radius + activation_distance
+                total = np.zeros(4)
+                for obstacle in obstacles:
+                    local_current = obstacle_local(obstacle, current)
+                    local_previous = obstacle_local(obstacle, previous) if has_previous else local_current
+                    local_following = obstacle_local(obstacle, following) if has_following else local_current
+                    contribution = swept_contribution(
+                        obstacle,
+                        local_current,
+                        local_previous,
+                        local_following,
+                        has_previous,
+                        has_following,
+                        radius_adjusted,
+                        activation_distance,
+                    )
+                    rejected = swept_box_outside(
+                        obstacle, local_current, local_previous, local_following, radius_adjusted
+                    ) or world_aabb_outside(obstacle, current, radius_adjusted + reach)
+                    if rejected:
+                        rejected_pairs += 1
+                        if contribution[0] > 0.0:
+                            rejected_colliding_pairs += 1
+                    total = total + contribution
+                weighted = weight * total
+                without_metric[b, h, sphere] = weighted[0]
+                if enable_speed_metric and has_previous and has_following:
+                    weighted = speed_metric(weighted, previous, current, following, dt)
+                distance[b, h, sphere] = weighted[0]
+                gradient[b, h, sphere] = [weighted[1], weighted[2], weighted[3], 0.0]
+                if weighted[0] > 0.0:
+                    colliding_pairs += 1
+    if rejected_colliding_pairs != 0:
+        raise SystemExit(
+            f"{name}: {rejected_colliding_pairs} contributing sweeps were rejected by the bounds"
+        )
+    if colliding_pairs == 0:
+        raise SystemExit(f"{name}: the case has no collision and proves nothing")
+    reduced = distance.sum(axis=-1) if sum_distance else distance
+    return {
+        "name": name,
+        "obstacles": [
+            {
+                "kind": obstacle["kind"],
+                **({"dims": f32_list(obstacle["dims"])} if obstacle["kind"] == "cuboid" else {}),
+                **({"radius": f32(obstacle["radius"])} if obstacle["kind"] == "sphere" else {}),
+                "pose": f32_list(obstacle["pose"]),
+            }
+            for obstacle in obstacles
+        ],
+        "spheres": [
+            [
+                [f32_list(trajectory[h]) + [f32(radius)] for radius in radii]
+                for h in range(horizon)
+            ]
+            for trajectory in trajectories
+        ],
+        "dt": f32(dt),
+        "weight": f32(weight),
+        "activation_distance": f32(activation_distance),
+        "enable_speed_metric": enable_speed_metric,
+        "sum_distance": sum_distance,
+        "distance": f32_list(reduced.reshape(-1)),
+        "distance_without_metric": f32_list(without_metric.reshape(-1)),
+        "distance_shape": (
+            [batch * horizon] if sum_distance else [batch * horizon, count]
+        ),
+        "gradient": f32_rows(gradient.reshape(-1, 4)),
+        "colliding_pairs": colliding_pairs,
+        "bound_rejected_pairs": rejected_pairs,
+        "bound_rejected_colliding_pairs": rejected_colliding_pairs,
+    }
+
+
+def swept_cases() -> dict[str, object]:
+    """Swept-collision and speed-metric goldens from an unfiltered NumPy evaluation."""
+    yaw = np.array([0.9659258262890683, 0.0, 0.0, 0.25881904510252074])
+    rotated = {"kind": "cuboid", "pose": [0.0, 0.0, 0.0, *yaw], "dims": [0.6, 0.4, 0.4]}
+    straight_x = np.array([[-1.0, 0.0, 0.0], [-0.6, 0.0, 0.0], [-0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.6, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    clear_offset = straight_x + np.array([0.0, 0.0, 0.6])
+
+    ball = {"kind": "sphere", "pose": [0.2, -0.1, 0.0, 1.0, 0.0, 0.0, 0.0], "radius": 0.25}
+    ball_path = np.array([[-1.2, 0.1, 0.0], [-0.6, 0.1, 0.0], [0.0, 0.1, 0.0], [0.6, 0.1, 0.0], [1.2, 0.1, 0.0]])
+
+    unit_box = {"kind": "cuboid", "pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], "dims": [1.0, 1.0, 1.0]}
+    fast_step = np.array([[-0.3, 0.0, 0.0], [1.2, 0.0, 0.0], [2.7, 0.0, 0.0]])
+
+    turn = np.linspace(-0.6, 0.6, 6)
+    arc_a = np.stack([0.7 * np.sin(turn), 0.35 * (1.0 - np.cos(turn)), np.zeros_like(turn)], axis=1)
+    arc_b = arc_a + np.array([0.0, 0.25, 0.0])
+    arc_c = arc_a + np.array([0.0, 0.0, 0.12])
+
+    cases = [
+        swept_case(
+            "cuboid_crossing",
+            [rotated],
+            [straight_x, clear_offset],
+            [0.05],
+            dt=0.1,
+            activation_distance=0.02,
+            enable_speed_metric=False,
+            sum_distance=False,
+            weight=1.5,
+        ),
+        swept_case(
+            "sphere_crossing",
+            [ball],
+            [ball_path],
+            [0.08, 0.03],
+            dt=0.05,
+            activation_distance=0.0,
+            enable_speed_metric=False,
+            sum_distance=False,
+        ),
+        swept_case(
+            "high_speed_step",
+            [unit_box],
+            [fast_step],
+            [0.05],
+            dt=0.1,
+            activation_distance=0.01,
+            enable_speed_metric=False,
+            sum_distance=False,
+        ),
+        swept_case(
+            "speed_metric_arc",
+            [rotated, ball],
+            [arc_a, arc_c],
+            [0.05, 0.04, 0.06],
+            dt=0.1,
+            activation_distance=0.01,
+            enable_speed_metric=True,
+            sum_distance=False,
+        ),
+        swept_case(
+            "summed_speed_metric",
+            [rotated, ball],
+            [arc_a, arc_b],
+            [0.05, 0.04],
+            dt=0.1,
+            activation_distance=0.015,
+            enable_speed_metric=True,
+            sum_distance=True,
+            weight=1.0,
+        ),
+    ]
+    margin = min(MARCH_MARGINS)
+    if margin < MARCH_MARGIN:
+        raise SystemExit(
+            f"a sweep sample sits {margin} m from its half-step, so f32 rounding could flip the "
+            "marching branch; move the fixture geometry"
+        )
+    return {
+        "generator": "tests/expected/generate_expected.py",
+        "oracle": (
+            "independent NumPy evaluation of wp_sweep_collision_kernel.py with both broadphase "
+            "rejections disabled, so the Rust query is compared with the unfiltered reference"
+        ),
+        "sweep_steps": SWEEP_STEPS,
+        "marching_margin": f32(margin),
+        "no_false_negative_rule": (
+            "a (state, sphere, obstacle) whose unfiltered contribution is positive must not be "
+            "rejected by either swept bound"
+        ),
+        "cases": cases,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=str(Path(__file__).resolve().parent), help="directory for the JSON dumps")
@@ -642,15 +1053,21 @@ def main() -> int:
 
     mesh = mesh_cases()
     (out / "mesh_queries.json").write_text(json.dumps(mesh, separators=(",", ":")) + "\n")
+
+    swept = swept_cases()
+    (out / "swept_collision.json").write_text(json.dumps(swept, separators=(",", ":")) + "\n")
     print(
         "wrote",
         out / "scene_defaults.json",
         out / "voxel_sdf.json",
         out / "mesh_queries.json",
+        out / "swept_collision.json",
         f"({mesh['franka_link1']['triangle_count']} franka triangles,",
         f"{len(mesh['franka_link1']['queries'])} franka queries,",
         f"{len(mesh['unit_cube']['queries'])} cube queries, cube analytic max error",
-        f"{mesh['unit_cube']['analytic_max_error']})",
+        f"{mesh['unit_cube']['analytic_max_error']},",
+        f"{len(swept['cases'])} swept cases,",
+        f"{sum(case['colliding_pairs'] for case in swept['cases'])} swept cost pairs)",
     )
     return 0
 

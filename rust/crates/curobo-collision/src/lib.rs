@@ -20,7 +20,9 @@
 //! checks robot spheres against the scene, both producing the distance and
 //! gradient buffers that the collision costs and `validate` consume.
 //! [`Scene::swept_sphere_outside`] is the conservative bound trajectory
-//! validation uses to skip an exact query.
+//! validation uses to skip an exact query; [`SweptCollision`] evaluates the
+//! swept states themselves, and [`apply_speed_metric`] scales an accumulated
+//! collision cost by sphere speed.
 //!
 //! Distances use cuRobo's conventions: `f32` meters, `wxyz` quaternions through
 //! [`curobo_types::Se3`], local-frame signed distances that are negative inside
@@ -34,6 +36,7 @@ mod mesh;
 mod primitive;
 mod scene;
 mod storage;
+mod swept;
 
 pub use collision::{
     LinkPair, PairState, SceneCollision, SceneCollisionCfg, SelfCollision, SelfCollisionCfg,
@@ -44,3 +47,4 @@ pub use mesh::{ClosestPoint, MeshObstacle, RayHit, TriangleMesh};
 pub use primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
 pub use scene::Scene;
 pub use storage::{ObstacleHandle, ObstacleType, SceneCapacity};
+pub use swept::{SWEEP_STEPS, SweptCollision, SweptCollisionCfg, apply_speed_metric};
