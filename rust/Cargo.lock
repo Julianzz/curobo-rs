@@ -1394,8 +1394,11 @@ dependencies = [
 name = "curobo-core"
 version = "0.1.0"
 dependencies = [
+ "curobo-parity",
  "curobo-types",
+ "proptest",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

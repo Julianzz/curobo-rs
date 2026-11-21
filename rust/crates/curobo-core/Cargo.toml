@@ -11,3 +11,8 @@ license.workspace = true
 [dependencies]
 curobo-types.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+curobo-parity.workspace = true
+proptest.workspace = true
