@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "curobo-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cubecl.workspace = true
+cubecl-cuda = { workspace = true, optional = true }
+cubecl-wgpu = { workspace = true, optional = true }
+cubecl-metal = { workspace = true, optional = true }
+cudarc = { workspace = true, optional = true }
+bytemuck.workspace = true
+
+[features]
+default = []
+cuda = ["dep:cubecl-cuda", "dep:cudarc"]
+wgpu = ["dep:cubecl-wgpu"]
+metal = ["dep:cubecl-metal"]

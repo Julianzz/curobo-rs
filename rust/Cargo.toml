@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+members = [
+  "crates/curobo-core",
+  "crates/curobo-types",
+  "crates/curobo-model",
+  "crates/curobo-kinematics",
+  "crates/curobo-collision",
+  "crates/curobo-optim",
+  "crates/curobo-cost",
+  "crates/curobo-trajectory",
+  "crates/curobo-solver",
+  "crates/curobo-graph",
+  "crates/curobo-rollout",
+  "crates/curobo-motion",
+  "crates/curobo-perception",
+  "crates/curobo-retarget",
+  "crates/curobo-calibration",
+  "crates/curobo-gpu",
+  "crates/curobo-kernels",
+  "crates/curobo-io",
+  "crates/curobo-viewer",
+  "crates/curobo-parity",
+  "crates/curobo-bench",
+  "crates/curobo-cli",
+  "crates/curobo-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+# CubeCL is pinned to an exact release: the port targets 0.11.4 semantics and the
+# 0.12 line is still pre-release.
+[workspace.dependencies]
+curobo-core = { path = "crates/curobo-core", version = "0.1.0" }
+curobo-types = { path = "crates/curobo-types", version = "0.1.0" }
+curobo-model = { path = "crates/curobo-model", version = "0.1.0" }
+curobo-kinematics = { path = "crates/curobo-kinematics", version = "0.1.0" }
+curobo-collision = { path = "crates/curobo-collision", version = "0.1.0" }
+curobo-optim = { path = "crates/curobo-optim", version = "0.1.0" }
+curobo-cost = { path = "crates/curobo-cost", version = "0.1.0" }
+curobo-trajectory = { path = "crates/curobo-trajectory", version = "0.1.0" }
+curobo-solver = { path = "crates/curobo-solver", version = "0.1.0" }
+curobo-graph = { path = "crates/curobo-graph", version = "0.1.0" }
+curobo-rollout = { path = "crates/curobo-rollout", version = "0.1.0" }
+curobo-motion = { path = "crates/curobo-motion", version = "0.1.0" }
+curobo-perception = { path = "crates/curobo-perception", version = "0.1.0" }
+curobo-retarget = { path = "crates/curobo-retarget", version = "0.1.0" }
+curobo-calibration = { path = "crates/curobo-calibration", version = "0.1.0" }
+curobo-gpu = { path = "crates/curobo-gpu", version = "0.1.0" }
+curobo-kernels = { path = "crates/curobo-kernels", version = "0.1.0" }
+curobo-io = { path = "crates/curobo-io", version = "0.1.0" }
+curobo-viewer = { path = "crates/curobo-viewer", version = "0.1.0" }
+curobo-parity = { path = "crates/curobo-parity", version = "0.1.0" }
+curobo-bench = { path = "crates/curobo-bench", version = "0.1.0" }
+curobo-cli = { path = "crates/curobo-cli", version = "0.1.0" }
+curobo-py = { path = "crates/curobo-py", version = "0.1.0" }
+cubecl = { version = "=0.11.4" }
+cubecl-cuda = { version = "=0.11.4" }
+cubecl-wgpu = { version = "=0.11.4" }
+cubecl-metal = { version = "=0.11.4" }
+cudarc = { version = "0.19" }
+nalgebra = "0.35"
+serde = { version = "1.0", features = ["derive"] }
+yaml-rust2 = "0.13"
+bytemuck = { version = "1.25", features = ["derive"] }
+safetensors = "0.8"
+approx = "0.5"
+proptest = "1.12"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+pyo3 = { version = "0.30" }
