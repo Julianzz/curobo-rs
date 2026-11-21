@@ -1001,6 +1001,204 @@ def swept_cases() -> dict[str, object]:
     }
 
 
+SPHERE_FIT_METRICS = {"interior_samples": 2048, "surface_samples": 2048, "sphere_surface_samples": 128}
+SPHERE_FIT_NUM_SPHERES = 32
+GOLDEN_ANGLE = np.float32(2.3999632)
+SURFACE_SEQUENCE_A = np.float32(0.7548776)
+SURFACE_SEQUENCE_B = np.float32(0.5698403)
+
+
+def oriented_signed_distance(mesh: trimesh.Trimesh, points: np.ndarray) -> np.ndarray:
+    """Signed distance with the Warp `mesh_query_point` closest-face-normal sign."""
+    points = np.asarray(points, dtype=np.float64)
+    closest, distance, face = trimesh.proximity.closest_point(mesh, points)
+    normals = mesh.face_normals[face]
+    facing = np.einsum("ij,ij->i", points - closest, normals)
+    return distance * np.where(facing >= 0.0, 1.0, -1.0)
+
+
+def voxel_fit(mesh: trimesh.Trimesh, num_spheres: int, minimum_radius: np.float32 = np.float32(0.0)):
+    """Independent NumPy implementation of the documented voxel fit, in float32 grid math."""
+    lower = mesh.bounds[0].astype(np.float32)
+    upper = mesh.bounds[1].astype(np.float32)
+    extents = (upper - lower).astype(np.float32)
+    volume = np.float32(extents[0] * extents[1] * extents[2])
+    pitch = np.cbrt(np.float32(volume / np.float32(num_spheres)))
+    counts = [max(1, int(np.ceil(np.float32(extents[axis] / pitch - np.float32(1e-6))))) for axis in range(3)]
+    cell = [np.float32(extents[axis] / np.float32(counts[axis])) for axis in range(3)]
+    grid = np.stack(
+        np.meshgrid(
+            lower[0] + (np.arange(counts[0], dtype=np.float32) + np.float32(0.5)) * cell[0],
+            lower[1] + (np.arange(counts[1], dtype=np.float32) + np.float32(0.5)) * cell[1],
+            lower[2] + (np.arange(counts[2], dtype=np.float32) + np.float32(0.5)) * cell[2],
+            indexing="ij",
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+    signed = oriented_signed_distance(mesh, grid)
+    radius = (-signed).astype(np.float32)
+    keep = (signed < 0.0) & (radius > minimum_radius)
+    centers = grid[keep]
+    radii = radius[keep]
+    candidate_count = int(centers.shape[0])
+    order = np.lexsort((centers[:, 2], centers[:, 1], centers[:, 0], -radii))
+    centers = centers[order][:num_spheres]
+    radii = radii[order][:num_spheres]
+    return {
+        "voxel_pitch": np.float32(pitch),
+        "candidate_count": candidate_count,
+        "spheres": [[float(value) for value in center] + [float(radius)] for center, radius in zip(centers, radii)],
+    }
+
+
+def halton(index: int, base: int) -> np.float32:
+    result = np.float32(0.0)
+    scale = np.float32(1.0) / np.float32(base)
+    while index > 0:
+        result = np.float32(result + np.float32(index % base) * scale)
+        index //= base
+        scale = np.float32(scale / np.float32(base))
+    return result
+
+
+def nearest_rank(values: np.ndarray, percent: int) -> float:
+    if values.size == 0:
+        return 0.0
+    ordered = np.sort(values)
+    rank = max(1, -(-percent * ordered.size // 100))
+    return float(ordered[rank - 1])
+
+
+def sphere_fit_metrics(mesh: trimesh.Trimesh, centers: np.ndarray, radii: np.ndarray, cfg: dict[str, int]) -> dict[str, float]:
+    """Independent NumPy evaluation of the documented deterministic sample sets."""
+    lower = mesh.bounds[0].astype(np.float32)
+    upper = mesh.bounds[1].astype(np.float32)
+    extents = (upper - lower).astype(np.float32)
+
+    budget = cfg["interior_samples"] * 8
+    candidates = np.array(
+        [
+            [
+                np.float32(lower[0] + halton(index, 2) * extents[0]),
+                np.float32(lower[1] + halton(index, 3) * extents[1]),
+                np.float32(lower[2] + halton(index, 5) * extents[2]),
+            ]
+            for index in range(1, budget + 1)
+        ],
+        dtype=np.float32,
+    )
+    inside = oriented_signed_distance(mesh, candidates) < 0.0
+    interior = candidates[inside][: cfg["interior_samples"]]
+    distances = np.linalg.norm(interior[:, None, :].astype(np.float64) - centers[None, :, :].astype(np.float64), axis=2)
+    covered = (distances < radii[None, :].astype(np.float64)).any(axis=1)
+    coverage = float(covered.mean()) if covered.size else 0.0
+
+    directions = cfg["sphere_surface_samples"]
+    samples = int(centers.shape[0]) * directions
+    sample_z = np.float32(1.0) - np.float32(2.0) * (np.arange(directions, dtype=np.float32) + np.float32(0.5)) / np.float32(directions)
+    ring = np.sqrt(np.maximum(np.float32(1.0) - sample_z * sample_z, np.float32(0.0)))
+    angle = GOLDEN_ANGLE * np.arange(directions, dtype=np.float32)
+    unit = np.stack([ring * np.cos(angle), ring * np.sin(angle), sample_z], axis=1)
+    surface_points = np.concatenate(
+        [centers[index] + radii[index] * unit for index in range(centers.shape[0])],
+        axis=0,
+    )
+    signed = oriented_signed_distance(mesh, surface_points)
+    protruding = np.abs(signed[signed > 0.0])
+    protrusion = float(protruding.size / samples) if samples else 0.0
+    protrusion_mean = float(protruding.mean()) if protruding.size else 0.0
+    protrusion_p95 = nearest_rank(protruding, 95)
+
+    triangle_corners = [mesh.triangles[index] for index in range(len(mesh.triangles))]
+    areas = np.array([0.5 * np.linalg.norm(np.cross(corners[1] - corners[0], corners[2] - corners[0])) for corners in triangle_corners], dtype=np.float32)
+    cumulative = np.cumsum(areas).astype(np.float32)
+    total = np.float32(cumulative[-1])
+    gaps = []
+    for sample in range(cfg["surface_samples"]):
+        target = np.float32(np.float32(sample + 0.5) / np.float32(cfg["surface_samples"]) * total)
+        index = int(np.minimum(np.searchsorted(cumulative, target, side="left"), len(cumulative) - 1))
+        corners = triangle_corners[index]
+        r1 = np.float32(np.float32(0.5) + np.float32(sample) * SURFACE_SEQUENCE_A)
+        r1 = np.float32(r1 - np.floor(r1))
+        r2 = np.float32(np.float32(0.5) + np.float32(sample) * SURFACE_SEQUENCE_B)
+        r2 = np.float32(r2 - np.floor(r2))
+        root = np.sqrt(r1)
+        point = corners[0] + (corners[1] - corners[0]) * (np.float32(1.0) - root) + (corners[2] - corners[0]) * (r2 * root)
+        nearest = np.min(np.linalg.norm(centers.astype(np.float64) - point, axis=1) - radii.astype(np.float64))
+        gaps.append(max(0.0, float(nearest)))
+    gaps = np.array(gaps)
+    gap_mean = float(gaps.mean()) if gaps.size else 0.0
+    gap_p95 = nearest_rank(gaps, 95)
+    max_gap = float(gaps.max()) if gaps.size else 0.0
+
+    sphere_volume = np.float32(0.0)
+    for radius in radii:
+        sphere_volume = np.float32(sphere_volume + np.float32(radius * radius * radius))
+    sphere_volume = np.float32(sphere_volume * np.float32(4.0 / 3.0 * np.pi))
+    if mesh.is_watertight and mesh.volume > 0.0:
+        mesh_volume = float(mesh.volume)
+    else:
+        mesh_volume = float(np.float32(extents[0] * extents[1] * extents[2]))
+    return {
+        "num_spheres": int(centers.shape[0]),
+        "coverage": coverage,
+        "protrusion": protrusion,
+        "protrusion_dist_mean": protrusion_mean,
+        "protrusion_dist_p95": protrusion_p95,
+        "surface_gap_mean": gap_mean,
+        "surface_gap_p95": gap_p95,
+        "max_uncovered_gap": max_gap,
+        "volume_ratio": float(sphere_volume) / max(mesh_volume, 1e-12),
+    }
+
+
+def sphere_fit_cases() -> dict[str, object]:
+    """Franka finger voxel fit and metrics, plus the analytic unit-cube fit."""
+    finger_path = MESH_FIXTURES / "franka_finger.obj"
+    finger = trimesh.load(finger_path, force="mesh", process=False)
+    finger_fit = voxel_fit(finger, SPHERE_FIT_NUM_SPHERES)
+    centers = np.array([sphere[:3] for sphere in finger_fit["spheres"]], dtype=np.float32)
+    radii = np.array([sphere[3] for sphere in finger_fit["spheres"]], dtype=np.float32)
+    finger_metrics = sphere_fit_metrics(finger, centers, radii, SPHERE_FIT_METRICS)
+
+    cube = trimesh.load(MESH_FIXTURES / "unit_cube.obj", force="mesh", process=False)
+    cube_fit = voxel_fit(cube, 8)
+    expected_cube = []
+    for x in (-0.25, 0.25):
+        for y in (-0.25, 0.25):
+            for z in (-0.25, 0.25):
+                expected_cube.append([x, y, z, 0.25])
+    expected_cube.sort(key=lambda sphere: (-sphere[3], sphere[0], sphere[1], sphere[2]))
+    return {
+        "generator": "tests/expected/generate_expected.py",
+        "oracle": (
+            "independent NumPy implementation of the documented voxel fit and metric sample sets; "
+            "closest points and face normals come from trimesh, not from Rust"
+        ),
+        "metric_cfg": SPHERE_FIT_METRICS,
+        "franka_finger": {
+            "fixture": "tests/fixtures/franka_finger.obj",
+            "sha256": sha256(finger_path),
+            "triangle_count": int(len(finger.faces)),
+            "vertex_count": int(len(finger.vertices)),
+            "num_spheres": SPHERE_FIT_NUM_SPHERES,
+            "minimum_radius": 0.0,
+            "voxel_pitch": float(finger_fit["voxel_pitch"]),
+            "candidate_count": finger_fit["candidate_count"],
+            "spheres": finger_fit["spheres"],
+            "metrics": finger_metrics,
+        },
+        "unit_cube_analytic": {
+            "fixture": "tests/fixtures/unit_cube.obj",
+            "num_spheres": 8,
+            "voxel_pitch": 0.5,
+            "candidate_count": 8,
+            "spheres": [[value if index < 3 else float(np.float32(0.25)) for index, value in enumerate(sphere)] for sphere in expected_cube],
+            "rule": "a 1 m cube: pitch cbrt(1/8) = 0.5, two cells per axis, every center inscribed with radius 0.25",
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=str(Path(__file__).resolve().parent), help="directory for the JSON dumps")
@@ -1056,18 +1254,24 @@ def main() -> int:
 
     swept = swept_cases()
     (out / "swept_collision.json").write_text(json.dumps(swept, separators=(",", ":")) + "\n")
+    sphere_fit = sphere_fit_cases()
+    (out / "sphere_fit.json").write_text(json.dumps(sphere_fit, separators=(",", ":")) + "\n")
     print(
         "wrote",
         out / "scene_defaults.json",
         out / "voxel_sdf.json",
         out / "mesh_queries.json",
         out / "swept_collision.json",
+        out / "sphere_fit.json",
         f"({mesh['franka_link1']['triangle_count']} franka triangles,",
         f"{len(mesh['franka_link1']['queries'])} franka queries,",
         f"{len(mesh['unit_cube']['queries'])} cube queries, cube analytic max error",
         f"{mesh['unit_cube']['analytic_max_error']},",
         f"{len(swept['cases'])} swept cases,",
-        f"{sum(case['colliding_pairs'] for case in swept['cases'])} swept cost pairs)",
+        f"{sum(case['colliding_pairs'] for case in swept['cases'])} swept cost pairs,",
+        f"finger fit {len(sphere_fit['franka_finger']['spheres'])} spheres,",
+        f"coverage {sphere_fit['franka_finger']['metrics']['coverage']:.4f},",
+        f"protrusion {sphere_fit['franka_finger']['metrics']['protrusion']:.4f})",
     )
     return 0
 

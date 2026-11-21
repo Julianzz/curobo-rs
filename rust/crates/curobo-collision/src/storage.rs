@@ -102,6 +102,8 @@ impl Default for SceneCapacity {
 pub(crate) struct Entry<T> {
     pub(crate) data: T,
     pub(crate) inverse: Se3,
+    /// Whether the collision queries visit this obstacle.
+    enabled: bool,
 }
 
 impl<T: Primitive> Entry<T> {
@@ -109,6 +111,7 @@ impl<T: Primitive> Entry<T> {
         Self {
             inverse: data.pose().inverse(),
             data,
+            enabled: true,
         }
     }
 
@@ -237,6 +240,25 @@ impl<T: Primitive> Storage<T> {
         Ok(())
     }
 
+    /// Enable or disable one live obstacle for the collision queries.
+    ///
+    /// A disabled obstacle keeps its slot, handle, and geometry: explicit
+    /// distance queries still answer, replaced geometry keeps the disabled
+    /// state, and [`Storage::iter`] (which every collision and swept query uses)
+    /// skips it until it is enabled again.
+    pub(crate) fn set_enabled(
+        &mut self,
+        handle: ObstacleHandle,
+        enabled: bool,
+    ) -> Result<(), SceneError> {
+        self.get_mut(handle)?.enabled = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn is_enabled(&self, handle: ObstacleHandle) -> Result<bool, SceneError> {
+        Ok(self.get(handle)?.enabled)
+    }
+
     pub(crate) fn remove(&mut self, handle: ObstacleHandle) -> Result<(), SceneError> {
         let index = self.slot_index(handle)?;
         self.slots[index].entry = None;
@@ -258,12 +280,15 @@ impl<T: Primitive> Storage<T> {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
-            slot.entry.as_ref().map(|entry| {
-                (
-                    ObstacleHandle::new(self.kind, index as u32, slot.generation),
-                    entry,
-                )
-            })
+            slot.entry
+                .as_ref()
+                .filter(|entry| entry.enabled)
+                .map(|entry| {
+                    (
+                        ObstacleHandle::new(self.kind, index as u32, slot.generation),
+                        entry,
+                    )
+                })
         })
     }
 

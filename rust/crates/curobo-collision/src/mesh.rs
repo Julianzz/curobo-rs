@@ -12,6 +12,11 @@
 //! * [`TriangleMesh::signed_distance`] is negative inside the surface and
 //!   positive outside it, with the sign taken from a ray-parity containment
 //!   test,
+//! * [`TriangleMesh::oriented_signed_distance`] keeps the same distance but
+//!   takes the sign from the closest triangle's winding, the Warp
+//!   `mesh_query_point` convention that stays defined on an open mesh,
+//! * [`TriangleMesh::is_watertight`] and [`TriangleMesh::volume`] report whether
+//!   the ray-parity sign is meaningful and the enclosed volume when it is,
 //! * [`TriangleMesh::ray`] returns the nearest surface hit along a ray.
 //!
 //! Everything here runs on the CPU with `f32` math. There is no Warp, Python,
@@ -525,6 +530,76 @@ impl TriangleMesh {
         }
     }
 
+    /// Signed distance with the Warp `mesh_query_point` sign.
+    ///
+    /// The sign comes from the closest triangle's winding: a point behind that
+    /// triangle's normal plane is negative (inside), a point in front of it is
+    /// positive (outside). This is the convention of
+    /// `WarpMeshQuery.query_sdf` in the sphere-fitting module
+    /// (`result.sign * distance`), and unlike [`TriangleMesh::signed_distance`]
+    /// it is defined for the open collision shells cuRobo ships, for example the
+    /// Franka finger mesh. A sliver triangle has no usable normal; such a query
+    /// falls back to the ray-parity sign of [`TriangleMesh::contains`].
+    pub fn oriented_signed_distance(&self, point: Vec3) -> f32 {
+        let closest = self.closest_point(point);
+        oriented_sign(self, point, &closest) * closest.distance
+    }
+
+    /// Whether every undirected edge is shared by exactly two triangles.
+    ///
+    /// This is trimesh's `is_watertight` predicate: a mesh with an open boundary
+    /// or a non-manifold edge is not watertight, and the ray-parity sign of
+    /// [`TriangleMesh::signed_distance`] is only meaningful when it is.
+    pub fn is_watertight(&self) -> bool {
+        let mut edges: Vec<u64> = Vec::with_capacity(self.triangles.len() * 3);
+        for triangle in &self.triangles {
+            for (first, second) in [
+                (triangle[0], triangle[1]),
+                (triangle[1], triangle[2]),
+                (triangle[2], triangle[0]),
+            ] {
+                let (low, high) = if first <= second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                edges.push((u64::from(low) << 32) | u64::from(high));
+            }
+        }
+        edges.sort_unstable();
+        let mut position = 0;
+        while position < edges.len() {
+            let edge = edges[position];
+            let mut end = position + 1;
+            while end < edges.len() && edges[end] == edge {
+                end += 1;
+            }
+            if end - position != 2 {
+                return false;
+            }
+            position = end;
+        }
+        true
+    }
+
+    /// Signed enclosed volume by the divergence theorem.
+    ///
+    /// Returns `None` for a mesh that [is not watertight](Self::is_watertight),
+    /// and `Some(volume)` otherwise: positive for consistent outward winding,
+    /// negative for consistent inward winding. Mirrors trimesh's `mesh.volume`,
+    /// which the sphere-fit volume ratio uses for closed meshes.
+    pub fn volume(&self) -> Option<f32> {
+        if !self.is_watertight() {
+            return None;
+        }
+        let mut total = 0.0f32;
+        for index in 0..self.triangles.len() {
+            let corners = self.corners(index as u32);
+            total += corners[0].dot(corners[1].cross(corners[2]));
+        }
+        Some(total / 6.0)
+    }
+
     /// Signed distance, clamped to `max_distance` in the cuRobo sense.
     ///
     /// When the nearest surface point is farther than `max_distance` the value
@@ -828,6 +903,26 @@ impl Primitive for MeshObstacle {
             ])
             .expect("a finite inflated mesh half extent"),
         ))
+    }
+}
+
+/// Sign of a closest-point query under the Warp closest-face-normal convention.
+///
+/// A sliver triangle has no usable normal, so the ray-parity sign is used
+/// instead; that keeps every query defined and never panics.
+fn oriented_sign(mesh: &TriangleMesh, point: Vec3, closest: &ClosestPoint) -> f32 {
+    let corners = mesh.corners(closest.triangle as u32);
+    let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+    if normal.norm_squared() > 0.0 && normal.is_finite() {
+        if normal.dot(point - closest.point) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    } else if mesh.contains(point) {
+        -1.0
+    } else {
+        1.0
     }
 }
 

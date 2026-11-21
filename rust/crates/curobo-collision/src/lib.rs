@@ -24,20 +24,31 @@
 //! swept states themselves, and [`apply_speed_metric`] scales an accumulated
 //! collision cost by sphere speed.
 //!
+//! [`fit_spheres_to_mesh`] approximates a mesh with inscribed spheres on a
+//! deterministic voxel grid, [`compute_sphere_fit_metrics`] reports the coverage,
+//! protrusion, and gap quality of that approximation, and [`AttachmentManager`]
+//! installs a grasped object's spheres in a robot link and combines payload
+//! inertials, without rebuilding the planner or the model.
+//!
 //! Distances use cuRobo's conventions: `f32` meters, `wxyz` quaternions through
 //! [`curobo_types::Se3`], local-frame signed distances that are negative inside
 //! an obstacle, and a cached world-to-local transform per obstacle.
 
 #![warn(missing_docs)]
 
+mod attachment;
 mod collision;
 mod error;
 mod mesh;
 mod primitive;
 mod scene;
+mod sphere_fit;
 mod storage;
 mod swept;
 
+pub use attachment::{
+    AttachmentError, AttachmentManager, DetachOutcome, INACTIVE_SPHERE_RADIUS, LinkInertial,
+};
 pub use collision::{
     LinkPair, PairState, SceneCollision, SceneCollisionCfg, SelfCollision, SelfCollisionCfg,
     SelfCollisionReduction, SelfCollisionTable, SpherePair,
@@ -46,5 +57,9 @@ pub use error::{MeshError, SceneError};
 pub use mesh::{ClosestPoint, MeshObstacle, RayHit, TriangleMesh};
 pub use primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
 pub use scene::Scene;
+pub use sphere_fit::{
+    MAX_GRID_POINTS, SphereFitConfig, SphereFitError, SphereFitMetricCfg, SphereFitMetrics,
+    SphereFitResult, compute_sphere_fit_metrics, fit_spheres_to_mesh,
+};
 pub use storage::{ObstacleHandle, ObstacleType, SceneCapacity};
 pub use swept::{SWEEP_STEPS, SweptCollision, SweptCollisionCfg, apply_speed_metric};

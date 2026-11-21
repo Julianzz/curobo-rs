@@ -281,6 +281,69 @@ impl Scene {
         self.meshes.clear();
     }
 
+    /// Enable or disable one obstacle for the collision and swept queries.
+    ///
+    /// Disabling keeps the slot, handle, geometry, and pose in place, matching
+    /// the Python `SceneCollision.enable_obstacle(name, enable=False)`: a
+    /// disabled obstacle is skipped by the scene-collision query and by
+    /// [`Scene::swept_sphere_outside`], while [`Scene::signed_distance`] and
+    /// [`Scene::count`] still see it. An obstacle attached to a robot link is
+    /// disabled when the object is attached and enabled again on detach.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn set_obstacle_enabled(
+        &mut self,
+        handle: ObstacleHandle,
+        enabled: bool,
+    ) -> Result<(), SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => self.cuboids.set_enabled(handle, enabled),
+            ObstacleType::Capsule => self.capsules.set_enabled(handle, enabled),
+            ObstacleType::Cylinder => self.cylinders.set_enabled(handle, enabled),
+            ObstacleType::Sphere => self.spheres.set_enabled(handle, enabled),
+            ObstacleType::VoxelGrid => self.voxels.set_enabled(handle, enabled),
+            ObstacleType::Mesh => self.meshes.set_enabled(handle, enabled),
+        }
+    }
+
+    /// Whether one obstacle takes part in the collision and swept queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn is_obstacle_enabled(&self, handle: ObstacleHandle) -> Result<bool, SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => self.cuboids.is_enabled(handle),
+            ObstacleType::Capsule => self.capsules.is_enabled(handle),
+            ObstacleType::Cylinder => self.cylinders.is_enabled(handle),
+            ObstacleType::Sphere => self.spheres.is_enabled(handle),
+            ObstacleType::VoxelGrid => self.voxels.is_enabled(handle),
+            ObstacleType::Mesh => self.meshes.is_enabled(handle),
+        }
+    }
+
+    /// The cuboid behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn cuboid(&self, handle: ObstacleHandle) -> Result<&Cuboid, SceneError> {
+        Ok(&self.cuboids.get(handle)?.data)
+    }
+
+    /// The mesh obstacle behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn mesh(&self, handle: ObstacleHandle) -> Result<&MeshObstacle, SceneError> {
+        Ok(&self.meshes.get(handle)?.data)
+    }
+
     /// Signed distance from a world point to one obstacle.
     ///
     /// The value is negative inside the obstacle, matching the Python
