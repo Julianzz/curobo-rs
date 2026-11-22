@@ -33,6 +33,7 @@
 mod config;
 mod error;
 mod geometry;
+mod mpc;
 mod objective;
 mod residual;
 mod result;
@@ -44,6 +45,9 @@ mod test_support;
 
 pub use config::IkSolverCfg;
 pub use error::IkError;
+pub use mpc::{
+    MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcReuseCounters, MpcStatus,
+};
 pub use result::IkResult;
 pub use solver::IkSolver;
 pub use trajopt::{SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptSolver};
