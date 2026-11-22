@@ -32,10 +32,16 @@ pub enum MotionPlannerError {
     /// The graph planner rejected a request.
     #[error("graph failure: {0}")]
     Graph(String),
+    /// A batch request exceeds the planner's fixed capacity.
+    #[error("batch capacity exceeded")]
+    Capacity,
     /// The planner was destroyed and cannot be reused.
     #[error("motion planner has been destroyed")]
     Destroyed,
 }
+
+/// Alias used by batch callers that name the typed planner error `PlannerError`.
+pub type PlannerError = MotionPlannerError;
 
 /// Which attempt produced one planning result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
