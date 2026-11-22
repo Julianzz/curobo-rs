@@ -312,19 +312,14 @@ impl<'a> SplinePath<'a> {
                 detail: format!("needs {} rows, found {}", self.dof, out.len()),
             });
         }
-        let coordinate = self.span(rate.progress);
-        let basis_values = cubic_basis(coordinate.local);
-        let spans = self.span_count() as f32;
-        for (index, slot) in out.iter_mut().enumerate() {
-            let (support, centered) = gather(lane, coordinate.segment, self.dof, index);
-            let normalized = [
-                dot(&basis_values.position, &support),
-                dot(&basis_values.velocity, &centered) * spans,
-                dot(&basis_values.acceleration, &centered) * spans * spans,
-                dot(&basis_values.jerk, &centered) * spans * spans * spans,
-            ];
-            *slot = physical_derivatives(&normalized, &rate);
-        }
+        sample_physical(
+            lane,
+            self.dof,
+            self.span(rate.progress),
+            self.span_count() as f32,
+            &rate,
+            out,
+        );
         Ok(())
     }
 
@@ -377,4 +372,31 @@ fn dot(weights: &[f32; CUBIC_SUPPORT], values: &[f32; CUBIC_SUPPORT]) -> f32 {
         sum += weight * value;
     }
     sum
+}
+
+/// Write one lane's physical state at `coordinate` into caller-owned `out`.
+///
+/// `lane` is `[count, dof]` row-major and `out` holds one `[P, dP/dt, d2P/dt2,
+/// d3P/dt3]` row per coordinate. This is the dense-interpolation body shared by
+/// [`SplinePath::sample_time`] and [`crate::interpolate_into`], which accepts any
+/// cubic control count rather than only the optimizer's `12..=1024` polygon.
+pub(crate) fn sample_physical(
+    lane: &[f32],
+    dof: usize,
+    coordinate: SpanCoordinate,
+    spans: f32,
+    rate: &TimingRate,
+    out: &mut [[f32; 4]],
+) {
+    let basis_values = cubic_basis(coordinate.local);
+    for (index, slot) in out.iter_mut().enumerate() {
+        let (support, centered) = gather(lane, coordinate.segment, dof, index);
+        let normalized = [
+            dot(&basis_values.position, &support),
+            dot(&basis_values.velocity, &centered) * spans,
+            dot(&basis_values.acceleration, &centered) * spans * spans,
+            dot(&basis_values.jerk, &centered) * spans * spans * spans,
+        ];
+        *slot = physical_derivatives(&normalized, rate);
+    }
 }

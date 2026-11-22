@@ -27,6 +27,12 @@
 //! families and globally slowed if needed, so an infeasible path surfaces as a
 //! typed [`TrajectoryError`] instead of an unusable trajectory. Values are `f32`
 //! in meters, radians, and seconds throughout.
+//!
+//! [`interpolate_into`] samples a complete spline onto a uniform physical grid
+//! (position, velocity, acceleration, and jerk) into caller-owned buffers, and
+//! [`TrajectoryExecutionManager`] indexes that dense trajectory one command at a
+//! time. Both take an explicit capture context and never allocate on the sampling
+//! path or synchronize a device.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -34,9 +40,12 @@
 mod basis;
 mod boundary;
 mod error;
+mod execution;
+mod interpolation;
 mod layout;
 mod seed_fitter;
 mod spline;
+mod state_buffer;
 mod timeopt;
 mod timeopt_tables;
 mod timing;
@@ -46,7 +55,12 @@ pub use boundary::{
     BOUNDARY_SUPPORT, BoundaryState, complete_cubic_controls, goal_support, start_support,
 };
 pub use curobo_types::{SplineTrajectory, TimeOptTiming, TrajectoryTiming, UniformTiming};
-pub use error::TrajectoryError;
+pub use error::{Capability, TrajectoryError};
+pub use execution::TrajectoryExecutionManager;
+pub use interpolation::{
+    ExecutionContext, InterpolationPlan, InterpolationRequest, InterpolationWorkspace, interpolate,
+    interpolate_into,
+};
 pub use layout::{
     ControlSpace, DEFAULT_INTERPOLATION_STEPS, MAX_CONTROLS, MAX_SPLINE_KNOTS, MIN_CONTROLS,
     MIN_TRAJOPT_KNOTS, SplineLayout, reference_sample_indices, validate_control_count,
@@ -57,6 +71,7 @@ pub use seed_fitter::{
     resample_by_arc_length,
 };
 pub use spline::{SpanCoordinate, SplinePath, span_coordinate};
+pub use state_buffer::JointStateBuffer;
 pub use timeopt::{
     DEFAULT_TIMEOPT_INTERVALS, DEFAULT_TIMEOPT_ITERATIONS, TimeOptConfig, TimeOptLimits,
     TimeOptOutput, TimeOptRequest, TimeOptSolver,
