@@ -9,7 +9,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+curobo-collision.workspace = true
+curobo-cost.workspace = true
 curobo-graph.workspace = true
 curobo-kinematics.workspace = true
+curobo-model.workspace = true
 curobo-solver.workspace = true
 curobo-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+curobo-core.workspace = true

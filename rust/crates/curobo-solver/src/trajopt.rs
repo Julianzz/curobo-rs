@@ -15,7 +15,7 @@
 use curobo_collision::Scene;
 use curobo_cost::{
     Bounds, CSpaceCostCfg, CSpaceCostType, JointLimits, PositionCSpaceCost, PositionCSpaceInputs,
-    SceneCollisionCost, SceneCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg,
+    SceneCollisionCost, SceneCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria,
 };
 use curobo_kinematics::Kinematics;
 use curobo_trajectory::{
@@ -24,6 +24,7 @@ use curobo_trajectory::{
 use curobo_types::{
     GoalToolPose, JointState, Pose, SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming,
 };
+use std::sync::Arc;
 
 use crate::{IkSolver, IkSolverCfg};
 
@@ -285,7 +286,7 @@ pub struct TrajOptSolver {
     cspace: PositionCSpaceCost,
     pose_cost: ToolPoseCost,
     scene_collision: SceneCollisionCost,
-    scene: Option<Scene>,
+    scene: Option<Arc<Scene>>,
     lower: Vec<f32>,
     upper: Vec<f32>,
     ik: IkSolver,
@@ -404,9 +405,50 @@ impl TrajOptSolver {
         &self.kinematics
     }
 
+    /// The single IK solver owned by this trajectory optimizer.
+    ///
+    /// A motion planner must use this solver instead of constructing a second
+    /// IK instance for the same model.
+    pub fn ik(&self) -> &IkSolver {
+        &self.ik
+    }
+
+    /// Mutable access to the single owned IK solver.
+    pub fn ik_mut(&mut self) -> &mut IkSolver {
+        &mut self.ik
+    }
+
+    /// The collision world currently shared with the motion planner.
+    pub fn scene(&self) -> Option<&Scene> {
+        self.scene.as_deref()
+    }
+
+    /// Replace the per-link tool-pose criteria without rebuilding the solver.
+    ///
+    /// The vector must follow the configured tool-frame order.
+    pub fn update_tool_criteria(
+        &mut self,
+        criteria: Vec<ToolPoseCriteria>,
+    ) -> Result<(), TrajOptError> {
+        let current = self.pose_cost.cfg();
+        let next = ToolPoseCostCfg {
+            base: current.base.clone(),
+            tool_frames: current.tool_frames.clone(),
+            criteria,
+        };
+        self.pose_cost =
+            ToolPoseCost::new(next).map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        Ok(())
+    }
+
+    /// Replay the owned IK seed window from its first sample.
+    pub fn reset_seed(&mut self) {
+        self.ik.reset_seed();
+    }
+
     /// Replace the world scene while keeping collision buffers and seeds.
     pub fn update_world(&mut self, scene: Scene) {
-        self.scene = Some(scene);
+        self.scene = Some(Arc::new(scene));
     }
 
     /// Optimize a joint-space path between two measured configurations.

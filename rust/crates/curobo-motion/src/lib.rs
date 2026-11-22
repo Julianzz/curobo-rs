@@ -3,4 +3,14 @@
 
 //! Motion planning facade over solvers, graphs, and kinematics.
 //!
-//! Scaffold only: no public API is defined yet.
+//! [`MotionPlanner`] is the single construction point: it owns one trajectory
+//! optimizer, which in turn owns the only IK solver used by the planner. Build
+//! it once, warm it, and reuse it; never construct a planner inside a request
+//! loop or cache one by locked-joint values.
+
+pub mod planner;
+
+pub use planner::{
+    AttemptKind, MotionPlanner, MotionPlannerConfig, MotionPlannerError, MotionPlannerResult,
+    MotionPlannerStatus, PlannerTelemetry,
+};
