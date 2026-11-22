@@ -37,6 +37,7 @@ mod objective;
 mod residual;
 mod result;
 mod solver;
+mod trajopt;
 
 #[cfg(test)]
 mod test_support;
@@ -45,5 +46,6 @@ pub use config::IkSolverCfg;
 pub use error::IkError;
 pub use result::IkResult;
 pub use solver::IkSolver;
+pub use trajopt::{SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptSolver};
 
 pub use curobo_optim::{SeedInput, SeedWindow};

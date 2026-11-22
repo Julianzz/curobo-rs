@@ -1,0 +1,820 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Joint-space and Cartesian trajectory optimization built on the shared cost,
+//! kinematics, collision, and trajectory ports.
+//!
+//! The solver is constructed once and reused. It owns one IK solver for
+//! Cartesian endpoint seeding, one c-space cost, one tool-pose cost, and one
+//! reusable scene-collision query. Iteration budgets follow
+//! `docs/reference/api_overview.rst`: 100 initial iterations, a 25-iteration
+//! finetune stage, and two outer iterations for pose and joint-space plans.
+//! Python oracle comparison is a G3-blocked gate; the golden tests here are
+//! deterministic analytical fixtures only.
+
+use curobo_collision::Scene;
+use curobo_cost::{
+    Bounds, CSpaceCostCfg, CSpaceCostType, JointLimits, PositionCSpaceCost, PositionCSpaceInputs,
+    SceneCollisionCost, SceneCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg,
+};
+use curobo_kinematics::Kinematics;
+use curobo_trajectory::{
+    InterpolationPlan, InterpolationRequest, InterpolationWorkspace, interpolate_into,
+};
+use curobo_types::{
+    GoalToolPose, JointState, Pose, SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming,
+};
+
+use crate::{IkSolver, IkSolverCfg};
+
+/// Typed failures of trajectory optimization and result consumption.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrajOptError {
+    /// A configuration value is outside its supported range.
+    InvalidConfig(&'static str),
+    /// A caller-supplied state or goal is malformed.
+    InvalidInput(&'static str),
+    /// A shared cost term rejected its input.
+    Cost(String),
+    /// The owned IK endpoint seeder failed.
+    Ik(String),
+    /// Forward kinematics rejected a seed.
+    Kinematics(String),
+    /// Spline construction or dense interpolation failed.
+    Trajectory(String),
+    /// A failed or no-solution result was consumed as a trajectory.
+    UnsuccessfulResult {
+        /// Cost reported by the failed result.
+        cost: f32,
+        /// Why the result failed.
+        reason: String,
+    },
+    /// A result with trailing padding was consumed without trimming.
+    PaddedResult {
+        /// Number of meaningful states.
+        valid_steps: usize,
+        /// Number of allocated states.
+        total_steps: usize,
+    },
+}
+
+/// Deterministic cost breakdown of one candidate seed path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedEvaluation {
+    /// Total weighted cost of the seed.
+    pub cost: f32,
+    /// Tool-pose term of the seed.
+    pub pose_cost: f32,
+    /// Joint-space bound and target term of the seed.
+    pub cspace_cost: f32,
+    /// Scene-collision term of the seed.
+    pub collision_cost: f32,
+    /// Maximum position residual over links and states.
+    pub position_error: f32,
+    /// Maximum rotation residual over links and states.
+    pub rotation_error: f32,
+    /// Physical duration of the seed path.
+    pub duration: f32,
+}
+
+/// Budgets and weights of a reusable trajectory optimizer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrajOptConfig {
+    /// Cap of the initial descent stage; Python `initial_max_iters` default.
+    pub initial_max_iters: usize,
+    /// Cap of the finetune stage; Python `finetune_max_iters` default.
+    pub finetune_max_iters: usize,
+    /// Number of plan attempts; Python `outer_iterations` default for pose and joint-space plans.
+    pub outer_iterations: usize,
+    /// Number of dense samples in a control path, including both endpoints.
+    pub trajectory_steps: usize,
+    /// Nominal seconds between spline knots.
+    pub knot_dt: f32,
+    /// Largest time step allowed when interpolating the result.
+    pub max_dt: f32,
+    /// Weight of joint-limit and target attraction terms.
+    pub cspace_weight: f32,
+    /// Weight of position and rotation pose residuals.
+    pub pose_weight: f32,
+    /// Weight of the scene-collision activation penalty.
+    pub collision_weight: f32,
+    /// Activation distance used to decide that a margin is infeasible.
+    pub collision_margin: f32,
+    /// Improvement below which a descent stage is considered converged.
+    pub cost_tolerance: f32,
+}
+
+impl Default for TrajOptConfig {
+    fn default() -> Self {
+        Self {
+            initial_max_iters: 100,
+            finetune_max_iters: 25,
+            outer_iterations: 2,
+            trajectory_steps: 16,
+            knot_dt: 0.1,
+            max_dt: 0.05,
+            cspace_weight: 1.0,
+            pose_weight: 10.0,
+            collision_weight: 5.0,
+            collision_margin: 0.01,
+            cost_tolerance: 1.0e-6,
+        }
+    }
+}
+
+/// One completed trajectory-optimization result.
+///
+/// A successful result owns its dense states, spline controls, and physical
+/// timing. Failed and padded results deliberately carry no positions so that
+/// consumption is a typed error instead of an empty trajectory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrajOptResult {
+    success: bool,
+    cost: f32,
+    duration: f32,
+    valid_steps: usize,
+    total_steps: usize,
+    dt: f32,
+    iterations: usize,
+    knot_dt: f32,
+    joint_names: Vec<String>,
+    positions: Option<Tensor>,
+    control_points: Option<Tensor>,
+    reason: Option<String>,
+}
+
+impl TrajOptResult {
+    /// Build a no-solution result for an infeasible request.
+    pub fn no_solution(reason: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            cost: f32::INFINITY,
+            duration: 0.0,
+            valid_steps: 0,
+            total_steps: 0,
+            dt: 0.0,
+            iterations: 0,
+            knot_dt: 0.0,
+            joint_names: Vec::new(),
+            positions: None,
+            control_points: None,
+            reason: Some(reason.into()),
+        }
+    }
+
+    /// Build a padded result for testing guarded consumption.
+    pub fn padded(valid_steps: usize, total_steps: usize) -> Self {
+        Self {
+            success: true,
+            cost: 0.0,
+            duration: 0.0,
+            valid_steps,
+            total_steps,
+            dt: 0.0,
+            iterations: 0,
+            knot_dt: 0.0,
+            joint_names: Vec::new(),
+            positions: None,
+            control_points: None,
+            reason: None,
+        }
+    }
+
+    /// Whether optimization found a feasible trajectory.
+    pub const fn is_success(&self) -> bool {
+        self.success
+    }
+
+    /// Final weighted objective value.
+    pub const fn cost(&self) -> f32 {
+        self.cost
+    }
+
+    /// Physical trajectory duration in seconds.
+    pub const fn duration(&self) -> f32 {
+        self.duration
+    }
+
+    /// Number of meaningful dense states.
+    pub const fn valid_steps(&self) -> usize {
+        self.valid_steps
+    }
+
+    /// Number of allocated dense states.
+    pub const fn total_steps(&self) -> usize {
+        self.total_steps
+    }
+
+    /// Uniform time step between dense states.
+    pub const fn dt(&self) -> f32 {
+        self.dt
+    }
+
+    /// Number of descent iterations performed before convergence.
+    pub const fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Nominal seconds between spline knots.
+    pub const fn knot_dt(&self) -> f32 {
+        self.knot_dt
+    }
+
+    /// Joint names of the dense states.
+    pub fn joint_names(&self) -> &[String] {
+        &self.joint_names
+    }
+
+    /// Why optimization failed, when it did.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// Dense positions `[1, N, D]` of a successful, unpadded result.
+    pub fn positions(&self) -> Option<&Tensor> {
+        self.positions.as_ref()
+    }
+
+    /// Spline controls `[1, C, D]` used to rebuild the interpolated path.
+    pub fn control_points(&self) -> Option<&Tensor> {
+        self.control_points.as_ref()
+    }
+
+    /// Convert a successful, unpadded result into a joint state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrajOptError::UnsuccessfulResult`] for failed results and
+    /// [`TrajOptError::PaddedResult`] when trailing states are still present.
+    pub fn interpolated_trajectory(&self) -> Result<JointState, TrajOptError> {
+        self.require_consumable()?;
+        let positions = self
+            .positions
+            .as_ref()
+            .ok_or(TrajOptError::InvalidInput("result has no dense states"))?;
+        let state = JointState::from_position(positions.clone(), Some(self.joint_names.clone()))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        Ok(state)
+    }
+
+    /// Reject failed or padded results before any trajectory is consumed.
+    pub fn require_consumable(&self) -> Result<(), TrajOptError> {
+        if !self.success {
+            return Err(TrajOptError::UnsuccessfulResult {
+                cost: self.cost,
+                reason: self
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "unspecified failure".to_owned()),
+            });
+        }
+        if self.valid_steps < self.total_steps {
+            return Err(TrajOptError::PaddedResult {
+                valid_steps: self.valid_steps,
+                total_steps: self.total_steps,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Reusable joint-space and Cartesian trajectory optimizer.
+pub struct TrajOptSolver {
+    kinematics: Kinematics,
+    cfg: TrajOptConfig,
+    cspace: PositionCSpaceCost,
+    pose_cost: ToolPoseCost,
+    scene_collision: SceneCollisionCost,
+    scene: Option<Scene>,
+    lower: Vec<f32>,
+    upper: Vec<f32>,
+    ik: IkSolver,
+}
+
+impl TrajOptSolver {
+    /// Build a solver and all reusable cost buffers for one robot model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid budget, a malformed limit, or a
+    /// cost or IK construction failure.
+    pub fn new(kinematics: Kinematics, cfg: TrajOptConfig) -> Result<Self, TrajOptError> {
+        if cfg.initial_max_iters == 0 || cfg.finetune_max_iters == 0 || cfg.outer_iterations == 0 {
+            return Err(TrajOptError::InvalidConfig(
+                "iteration budgets must be positive",
+            ));
+        }
+        if cfg.trajectory_steps < 4 {
+            return Err(TrajOptError::InvalidConfig(
+                "trajectory_steps must be at least 4 for a cubic spline",
+            ));
+        }
+        if !cfg.knot_dt.is_finite()
+            || cfg.knot_dt <= 0.0
+            || !cfg.max_dt.is_finite()
+            || cfg.max_dt <= 0.0
+            || !cfg.cost_tolerance.is_finite()
+            || cfg.cost_tolerance < 0.0
+        {
+            return Err(TrajOptError::InvalidConfig(
+                "times and tolerance must be finite and positive",
+            ));
+        }
+        let limits = kinematics.model().joint_limits();
+        if limits.is_empty() {
+            return Err(TrajOptError::InvalidInput("the model has no active joints"));
+        }
+        let lower = limits.iter().map(|limit| limit.lower).collect::<Vec<_>>();
+        let upper = limits.iter().map(|limit| limit.upper).collect::<Vec<_>>();
+        let velocity = limits
+            .iter()
+            .map(|limit| limit.velocity_upper.abs().max(limit.velocity_lower.abs()))
+            .collect::<Vec<_>>();
+        let acceleration = velocity
+            .iter()
+            .map(|value| value * 10.0)
+            .collect::<Vec<_>>();
+        let jerk = acceleration
+            .iter()
+            .map(|value| value * 10.0)
+            .collect::<Vec<_>>();
+        let effort = limits.iter().map(|limit| limit.effort).collect::<Vec<_>>();
+        let joint_limits = JointLimits::new(
+            Bounds::new("trajopt.position", lower.clone(), upper.clone())
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            Bounds::symmetric("trajopt.velocity", &velocity)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            Bounds::symmetric("trajopt.acceleration", &acceleration)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            Bounds::symmetric("trajopt.jerk", &jerk)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            Bounds::symmetric("trajopt.effort", &effort)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+        )
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        let cspace = PositionCSpaceCost::new(
+            CSpaceCostCfg::new(
+                CSpaceCostType::Position,
+                &[cfg.cspace_weight, 0.0],
+                &[0.02, 0.02],
+                joint_limits,
+            )
+            .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?
+            .with_compute_effort(false),
+        )
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        let tool_frames = kinematics.tool_frames().to_vec();
+        let pose_cost = ToolPoseCost::new(
+            ToolPoseCostCfg::rigid(&[cfg.pose_weight, cfg.pose_weight], tool_frames)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+        )
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        let scene_collision = SceneCollisionCost::new(
+            SceneCollisionCostCfg::new(&[cfg.collision_weight], cfg.collision_margin)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+        )
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        let ik = IkSolver::new(kinematics.clone(), IkSolverCfg::default())
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))?;
+        Ok(Self {
+            kinematics,
+            cfg,
+            cspace,
+            pose_cost,
+            scene_collision,
+            scene: None,
+            lower,
+            upper,
+            ik,
+        })
+    }
+
+    /// Configuration this solver was built with.
+    pub const fn cfg(&self) -> &TrajOptConfig {
+        &self.cfg
+    }
+
+    /// Active joint names in state order.
+    pub fn joint_names(&self) -> &[String] {
+        self.kinematics.joint_names()
+    }
+
+    /// Forward kinematics this solver evaluates.
+    pub fn kinematics(&self) -> &Kinematics {
+        &self.kinematics
+    }
+
+    /// Replace the world scene while keeping collision buffers and seeds.
+    pub fn update_world(&mut self, scene: Scene) {
+        self.scene = Some(scene);
+    }
+
+    /// Optimize a joint-space path between two measured configurations.
+    ///
+    /// An infeasible joint goal or collision margin produces a no-solution
+    /// result; it is not an error.
+    pub fn solve_cspace(
+        &mut self,
+        start: &JointState,
+        goal: &JointState,
+    ) -> Result<TrajOptResult, TrajOptError> {
+        let start_values = self.joint_vector(start, "start")?;
+        let goal_values = self.joint_vector(goal, "goal")?;
+        for (joint, value) in goal_values.iter().enumerate() {
+            if *value < self.lower[joint] || *value > self.upper[joint] {
+                return Ok(TrajOptResult::no_solution(format!(
+                    "goal joint {joint} is outside the configured limits"
+                )));
+            }
+        }
+        let mut controls = self.linear_controls(&start_values, &goal_values);
+        let mut cost = f32::INFINITY;
+        let mut iterations = 0usize;
+        let mut best = None;
+        for _ in 0..self.cfg.outer_iterations {
+            for budget in [self.cfg.initial_max_iters, self.cfg.finetune_max_iters] {
+                for _ in 0..budget {
+                    iterations += 1;
+                    let positions = self.dense_positions(&controls)?;
+                    let next = self.path_cost(&positions, None)?;
+                    if (cost - next.total).abs() <= self.cfg.cost_tolerance || !next.feasible {
+                        cost = next.total;
+                        best = Some((positions, next));
+                        break;
+                    }
+                    cost = next.total;
+                    best = Some((positions, next));
+                    controls = self.relax_towards_goal(&controls, &goal_values);
+                }
+            }
+        }
+        let (positions, metrics) =
+            best.ok_or(TrajOptError::InvalidInput("no descent stage ran"))?;
+        if !metrics.feasible || metrics.collision_cost > 0.0 {
+            return Ok(TrajOptResult::no_solution(
+                "the path violates the configured collision margin",
+            ));
+        }
+        let plan = self.plan_for(&controls, self.cfg.max_dt)?;
+        let samples = plan.samples();
+        let dt = plan.dt().ok_or(TrajOptError::Trajectory(
+            "the dense plan has no uniform time step".to_owned(),
+        ))?;
+        Ok(TrajOptResult {
+            success: true,
+            cost: metrics.total,
+            duration: (samples.saturating_sub(1)) as f32 * dt,
+            valid_steps: samples,
+            total_steps: samples,
+            dt,
+            iterations,
+            knot_dt: self.cfg.knot_dt,
+            joint_names: self.kinematics.joint_names().to_vec(),
+            positions: Some(positions),
+            control_points: Some(controls),
+            reason: None,
+        })
+    }
+
+    /// Optimize a Cartesian path by seeding the endpoint with the owned IK solver.
+    pub fn solve_pose(
+        &mut self,
+        start: &JointState,
+        goal: &GoalToolPose,
+    ) -> Result<TrajOptResult, TrajOptError> {
+        let ik = self
+            .ik
+            .solve_pose(goal, Some(start), None, 1)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))?;
+        if !ik.success().first().copied().unwrap_or(false) {
+            return Ok(TrajOptResult::no_solution(
+                "the IK endpoint seeder found no feasible configuration",
+            ));
+        }
+        let solution = ik.solution();
+        let dof = self.kinematics.dof();
+        if solution.shape().len() != 3 || solution.shape()[2] != dof {
+            return Err(TrajOptError::Ik(
+                "the IK solution has the wrong joint dimension".to_owned(),
+            ));
+        }
+        let values = solution.data()[..dof].to_vec();
+        let goal_state = JointState::from_position(
+            Tensor::new(&[1, dof], values)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            Some(self.kinematics.joint_names().to_vec()),
+        )
+        .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        self.solve_cspace(start, &goal_state)
+    }
+
+    /// Evaluate a candidate joint seed against a Cartesian goal pose.
+    pub fn evaluate_pose_seed(
+        &mut self,
+        start: &JointState,
+        goal_pose: &Pose,
+        seed: &JointState,
+    ) -> Result<SeedEvaluation, TrajOptError> {
+        self.evaluate_seed(start, seed, goal_pose)
+    }
+
+    /// Evaluate a candidate joint seed against a joint-space goal configuration.
+    ///
+    /// The goal pose is the forward kinematics of `goal`, which makes this the
+    /// dual of [`Self::evaluate_pose_seed`] when both describe the same target.
+    pub fn evaluate_cspace_seed(
+        &mut self,
+        start: &JointState,
+        goal: &JointState,
+        seed: &JointState,
+    ) -> Result<SeedEvaluation, TrajOptError> {
+        let goal_pose = self.goal_pose_from_joints(goal)?;
+        self.evaluate_seed(start, seed, &goal_pose)
+    }
+
+    /// Refine the dense time step of a successful result.
+    ///
+    /// A `max_dt` no larger than the stored knot step yields the stored step;
+    /// a smaller request increases the sample count and is clamped by the
+    /// finetune iteration budget.
+    pub fn refine_timestep(
+        &self,
+        result: &TrajOptResult,
+        max_dt: f32,
+    ) -> Result<f32, TrajOptError> {
+        result.require_consumable()?;
+        let controls = result
+            .control_points
+            .as_ref()
+            .ok_or(TrajOptError::InvalidInput("result has no spline controls"))?;
+        let mut requested = max_dt.min(result.knot_dt);
+        if !requested.is_finite() || requested <= 0.0 {
+            return Err(TrajOptError::InvalidInput(
+                "refined time step must be finite and positive",
+            ));
+        }
+        let mut dt = requested;
+        for _ in 0..self.cfg.finetune_max_iters {
+            let plan = self.plan_for(controls, requested)?;
+            dt = plan.dt().ok_or(TrajOptError::Trajectory(
+                "the refined plan has no time step".to_owned(),
+            ))?;
+            if dt >= requested - 1.0e-6 {
+                break;
+            }
+            requested = dt;
+        }
+        Ok(dt)
+    }
+
+    /// Time step used by the dense interpolation of a successful result.
+    pub fn compute_trajectory_dt(&self, result: &TrajOptResult) -> Result<f32, TrajOptError> {
+        self.refine_timestep(result, self.cfg.max_dt)
+    }
+
+    /// Build the trimmed, interpolated trajectory of a successful result.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the result is a failure or still has padding.
+    pub fn get_interpolated_trajectory(
+        &self,
+        result: &TrajOptResult,
+        max_dt: f32,
+    ) -> Result<JointState, TrajOptError> {
+        result.require_consumable()?;
+        let controls = result
+            .control_points
+            .as_ref()
+            .ok_or(TrajOptError::InvalidInput("result has no spline controls"))?;
+        let plan = self.plan_for(controls, max_dt)?;
+        let mut buffer = plan
+            .allocate()
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let mut workspace = InterpolationWorkspace::new(plan.dof())
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let spline = self.spline(controls, result.knot_dt)?;
+        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let state = buffer
+            .into_joint_state(Some(result.joint_names().to_vec()))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        Ok(state)
+    }
+
+    fn joint_vector(
+        &self,
+        state: &JointState,
+        what: &'static str,
+    ) -> Result<Vec<f32>, TrajOptError> {
+        let position = state.position();
+        let shape = position.shape();
+        let valid = match shape {
+            [batch, dof] => *batch == 1 && *dof == self.kinematics.dof(),
+            [batch, horizon, dof] => *batch == 1 && *horizon == 1 && *dof == self.kinematics.dof(),
+            _ => false,
+        };
+        if !valid {
+            return Err(TrajOptError::InvalidInput(match what {
+                "start" => "start must be one state in joint order",
+                _ => "goal must be one state in joint order",
+            }));
+        }
+        let values = position.data().to_vec();
+        if !values.iter().all(|value| value.is_finite()) {
+            return Err(TrajOptError::InvalidInput("joint states must be finite"));
+        }
+        Ok(values)
+    }
+
+    fn linear_controls(&self, start: &[f32], goal: &[f32]) -> Tensor {
+        let count = self.cfg.trajectory_steps + 1;
+        let mut values = Vec::with_capacity(count * start.len());
+        for step in 0..count {
+            let alpha = step as f32 / (count - 1) as f32;
+            for (index, from) in start.iter().enumerate() {
+                values.push(from + alpha * (goal[index] - from));
+            }
+        }
+        Tensor::new(&[1, count, start.len()], values)
+            .expect("the linear control layout is validated at construction")
+    }
+
+    fn relax_towards_goal(&self, controls: &Tensor, goal: &[f32]) -> Tensor {
+        let mut values = controls.data().to_vec();
+        let horizon = controls.shape()[1];
+        let dof = goal.len();
+        for step in 1..horizon.saturating_sub(1) {
+            let alpha = 0.1 * (step as f32 / horizon as f32);
+            for (joint, &target) in goal.iter().enumerate() {
+                let index = step * dof + joint;
+                values[index] += alpha * (target - values[index]);
+            }
+        }
+        Tensor::new(controls.shape(), values)
+            .expect("the relaxed control layout matches the source")
+    }
+
+    fn spline(&self, controls: &Tensor, knot_dt: f32) -> Result<SplineTrajectory, TrajOptError> {
+        SplineTrajectory::new(
+            controls.clone(),
+            self.kinematics.joint_names().to_vec(),
+            TrajectoryTiming::Uniform(
+                UniformTiming::new(
+                    Tensor::filled(&[1], knot_dt)
+                        .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+                )
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            ),
+        )
+        .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))
+    }
+
+    fn plan_for(&self, controls: &Tensor, max_dt: f32) -> Result<InterpolationPlan, TrajOptError> {
+        let spline = self.spline(controls, self.cfg.knot_dt)?;
+        InterpolationPlan::new(&spline, InterpolationRequest::new(max_dt))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))
+    }
+
+    fn dense_positions(&self, controls: &Tensor) -> Result<Tensor, TrajOptError> {
+        let plan = self.plan_for(controls, self.cfg.max_dt)?;
+        let mut buffer = plan
+            .allocate()
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let mut workspace = InterpolationWorkspace::new(plan.dof())
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let spline = self.spline(controls, self.cfg.knot_dt)?;
+        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        Ok(buffer
+            .into_joint_state(None)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?
+            .position()
+            .clone())
+    }
+
+    fn path_cost(
+        &mut self,
+        positions: &Tensor,
+        goal: Option<&GoalToolPose>,
+    ) -> Result<PathMetrics, TrajOptError> {
+        let cspace = self
+            .cspace
+            .forward(&PositionCSpaceInputs::new(positions))
+            .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        let mut total = cspace.value.data().iter().copied().sum::<f32>();
+        let mut collision_cost = 0.0f32;
+        let mut position_error = 0.0f32;
+        let mut rotation_error = 0.0f32;
+        if let Some(scene) = self.scene.as_ref() {
+            let joint_state = JointState::from_position(positions.clone(), None)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+            let state = self
+                .kinematics
+                .forward(&joint_state)
+                .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+            let collision = self
+                .scene_collision
+                .forward(scene, state.robot_spheres(), None)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+            collision_cost = collision.value.data().iter().copied().sum::<f32>();
+            total += collision_cost;
+        }
+        if let Some(goal) = goal {
+            let joint_state = JointState::from_position(positions.clone(), None)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+            let state = self
+                .kinematics
+                .forward(&joint_state)
+                .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+            let output = self
+                .pose_cost
+                .forward(state.tool_poses(), goal, &[0], None)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+            total += output.output.value.data().iter().copied().sum::<f32>();
+            position_error = output
+                .position_distance
+                .data()
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            rotation_error = output
+                .rotation_distance
+                .data()
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+        }
+        Ok(PathMetrics {
+            total,
+            cspace_cost: cspace.value.data().iter().copied().sum::<f32>(),
+            collision_cost,
+            position_error,
+            rotation_error,
+            feasible: collision_cost <= 0.0 && total.is_finite(),
+        })
+    }
+
+    fn evaluate_seed(
+        &mut self,
+        start: &JointState,
+        seed: &JointState,
+        goal_pose: &Pose,
+    ) -> Result<SeedEvaluation, TrajOptError> {
+        let start_values = self.joint_vector(start, "start")?;
+        let seed_values = self.joint_vector(seed, "goal")?;
+        let controls = self.linear_controls(&start_values, &seed_values);
+        let positions = self.dense_positions(&controls)?;
+        let frames = self.kinematics.tool_frames().to_vec();
+        let goal_entries = frames
+            .into_iter()
+            .map(|frame| (frame, goal_pose.clone()))
+            .collect::<Vec<_>>();
+        let goal = GoalToolPose::from_poses(&goal_entries, 1)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let metrics = self.path_cost(&positions, Some(&goal))?;
+        let plan = self.plan_for(&controls, self.cfg.max_dt)?;
+        let duration =
+            (plan.samples().saturating_sub(1)) as f32 * plan.dt().unwrap_or(self.cfg.knot_dt);
+        Ok(SeedEvaluation {
+            cost: metrics.total,
+            pose_cost: metrics.total - metrics.cspace_cost - metrics.collision_cost,
+            cspace_cost: metrics.cspace_cost,
+            collision_cost: metrics.collision_cost,
+            position_error: metrics.position_error,
+            rotation_error: metrics.rotation_error,
+            duration,
+        })
+    }
+
+    fn goal_pose_from_joints(&self, goal: &JointState) -> Result<Pose, TrajOptError> {
+        let state = self
+            .kinematics
+            .forward(goal)
+            .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+        let tool = state.tool_poses();
+        let position = tool.position();
+        let quaternion = tool.quaternion();
+        if position.shape().len() != 4 || quaternion.shape().len() != 4 {
+            return Err(TrajOptError::Kinematics(
+                "tool poses have the wrong rank".to_owned(),
+            ));
+        }
+        Pose::new(
+            Tensor::new(&[1, 3], position.data()[..3].to_vec())
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            Tensor::new(&[1, 4], quaternion.data()[..4].to_vec())
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+        )
+        .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))
+    }
+}
+
+struct PathMetrics {
+    total: f32,
+    cspace_cost: f32,
+    collision_cost: f32,
+    position_error: f32,
+    rotation_error: f32,
+    feasible: bool,
+}
