@@ -1559,10 +1559,15 @@ dependencies = [
 name = "curobo-solver"
 version = "0.1.0"
 dependencies = [
+ "curobo-collision",
+ "curobo-core",
  "curobo-cost",
+ "curobo-kinematics",
+ "curobo-model",
  "curobo-optim",
  "curobo-trajectory",
  "curobo-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
