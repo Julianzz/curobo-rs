@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Array-based depth filtering, robot segmentation, and block-sparse TSDF storage.
+//! Array-based depth filtering, robot segmentation, block-sparse TSDF storage,
+//! and camera/LiDAR TSDF integration.
 //!
 //! The crate consumes caller-owned arrays and returns views into reusable buffers.
 //! All measurements use metres, radians, seconds, row-major images, and `wxyz`
@@ -13,10 +14,14 @@ mod block_hash;
 mod checkpoint;
 mod depth;
 mod error;
+mod integrator_tsdf;
 mod mapper_capacity;
 mod observation;
+mod project_camera;
+mod project_lidar;
 mod segmentation;
 mod storage;
+mod tsdf_geometry;
 
 pub use block_hash::{
     COORD_BIAS, COORD_MAX, COORD_MIN, HASH_BITS_PER_AXIS, HASH_EMPTY, HASH_PRIME_X, HASH_PRIME_Y,
@@ -27,6 +32,10 @@ pub use block_hash::{
 pub use checkpoint::{CHECKPOINT_FORMAT, CHECKPOINT_VERSION, CheckpointMeta};
 pub use depth::{DepthFilter, FilterDepthConfig, FilteredDepth};
 pub use error::{MapperError, MapperResult, PerceptionError, Result};
+pub use integrator_tsdf::{
+    DecayStats, IntegrationStats, IntegratorConfig, TSDF_WEIGHT_MAX, TSDF_WEIGHT_MIN,
+    TsdfIntegrator, tsdf_observation_weight,
+};
 pub use mapper_capacity::{
     DEFAULT_BLOCK_SIZE, DEFAULT_DEPTH_MAXIMUM_M, DEFAULT_DEPTH_MINIMUM_M,
     DEFAULT_ESDF_VOXEL_SIZE_M, DEFAULT_HASH_LOAD_FACTOR, DEFAULT_MINIMUM_TSDF_WEIGHT,
@@ -36,6 +45,8 @@ pub use mapper_capacity::{
 };
 pub use observation::{
     CameraObservation, CameraObservationView, LidarObservation, LidarObservationView,
+    LidarRangeImage,
 };
 pub use segmentation::{RobotMask, RobotSegmenter};
 pub use storage::{BlockSparseStorage, HashStats, StorageConfig, StorageStats};
+pub use tsdf_geometry::VoxelGeometry;

@@ -69,6 +69,8 @@ pub enum MapperError {
     CheckpointMismatch,
     /// A checkpoint can only be restored into an empty storage instance.
     TargetNotEmpty,
+    /// One sensor pass touched more blocks than the integrator's visible cap.
+    VisibleCapacity,
 }
 
 impl Display for MapperError {
@@ -84,6 +86,7 @@ impl Display for MapperError {
             Self::CorruptCheckpoint => "block checkpoint is corrupt or truncated",
             Self::CheckpointMismatch => "block checkpoint does not match the target storage",
             Self::TargetNotEmpty => "block checkpoint requires an empty target storage",
+            Self::VisibleCapacity => "visible block count exceeds the integrator capacity",
         };
         formatter.write_str(message)
     }

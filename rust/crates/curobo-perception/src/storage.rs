@@ -458,6 +458,26 @@ impl BlockSparseStorage {
         Ok(())
     }
 
+    /// Marks every active block whose key satisfies `mark`, returning the count.
+    ///
+    /// Batch form of [`Self::mark_frustum`] used by the frustum-aware decay
+    /// pass: the predicate sees only the block key, so it never borrows the
+    /// storage it marks and the pass needs no per-frame allocation.
+    pub(crate) fn mark_frustum_where(&mut self, mut mark: impl FnMut([i32; 3]) -> bool) -> u32 {
+        let mut marked = 0;
+        for pool_idx in 0..self.num_allocated {
+            let index = pool_idx as usize;
+            if self.block_to_hash_slot[index] < 0 {
+                continue;
+            }
+            if mark(self.block_coords[index]) {
+                self.frustum_flags[index] = 1;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     /// Applies one decay step and refreshes the block weight sums.
     ///
     /// In-frustum blocks decay by `time_decay * frustum_decay`; every other block

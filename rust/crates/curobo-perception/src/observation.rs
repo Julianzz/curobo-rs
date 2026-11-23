@@ -332,6 +332,104 @@ impl<'a> LidarObservationView<'a> {
     }
 }
 
+/// A borrowed LiDAR range image covering a full azimuth sweep.
+///
+/// Values are row-major `height * width` ranges in metres. Row 0 sits at
+/// `elevation_range_rad[1]`, the last row at `elevation_range_rad[0]`, and the
+/// azimuth of column 0 is `-pi`. A single-row image has no elevation axis and
+/// is integrated as a horizontal ring, matching the Python LiDAR kernels.
+#[derive(Debug, Clone, Copy)]
+pub struct LidarRangeImage<'a> {
+    ranges: &'a [f32],
+    height: usize,
+    width: usize,
+    pose: [f32; 7],
+    valid_range_m: [f32; 2],
+    elevation_range_rad: [f32; 2],
+}
+
+impl<'a> LidarRangeImage<'a> {
+    /// Validates a borrowed range image and its sensor contract.
+    ///
+    /// # Errors
+    ///
+    /// - [`PerceptionError::InvalidImageSize`] for a zero height or width.
+    /// - [`PerceptionError::InvalidShape`] when `ranges` is not `height * width` long.
+    /// - [`PerceptionError::InvalidPose`] for a non-finite pose or zero quaternion.
+    /// - [`PerceptionError::InvalidConfig`] when the range or elevation limits are
+    ///   non-finite, unordered, or the minimum range is negative.
+    pub fn new(
+        ranges: &'a [f32],
+        height: usize,
+        width: usize,
+        pose: [f32; 7],
+        valid_range_m: [f32; 2],
+        elevation_range_rad: [f32; 2],
+    ) -> Result<Self> {
+        let expected = checked_frame_len(height, width)?;
+        if ranges.len() != expected {
+            return Err(PerceptionError::InvalidShape);
+        }
+        validate_pose(pose)?;
+        let [min_range, max_range] = valid_range_m;
+        if !min_range.is_finite()
+            || !max_range.is_finite()
+            || min_range < 0.0
+            || max_range < min_range
+        {
+            return Err(PerceptionError::InvalidConfig);
+        }
+        let [min_elevation, max_elevation] = elevation_range_rad;
+        if !min_elevation.is_finite() || !max_elevation.is_finite() || max_elevation < min_elevation
+        {
+            return Err(PerceptionError::InvalidConfig);
+        }
+        Ok(Self {
+            ranges,
+            height,
+            width,
+            pose,
+            valid_range_m,
+            elevation_range_rad,
+        })
+    }
+
+    /// Range at a flat row-major index; `index` must be below `height * width`.
+    pub fn range(&self, index: usize) -> f32 {
+        self.ranges[index]
+    }
+
+    /// Image height in pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Image width in pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Sensor-to-robot pose `[x, y, z, qw, qx, qy, qz]`.
+    pub fn pose(&self) -> [f32; 7] {
+        self.pose
+    }
+
+    /// Inclusive `[minimum, maximum]` accepted range in metres.
+    pub fn valid_range(&self) -> [f32; 2] {
+        self.valid_range_m
+    }
+
+    /// Inclusive `[minimum, maximum]` elevation in radians.
+    pub fn elevation_range(&self) -> [f32; 2] {
+        self.elevation_range_rad
+    }
+
+    /// Returns true when `value` lies inside the sensor's valid range.
+    pub fn range_valid(&self, value: f32) -> bool {
+        value >= self.valid_range_m[0] && value <= self.valid_range_m[1]
+    }
+}
+
 pub(crate) fn checked_frame_len(height: usize, width: usize) -> Result<usize> {
     if height == 0 || width == 0 {
         return Err(PerceptionError::InvalidImageSize);
