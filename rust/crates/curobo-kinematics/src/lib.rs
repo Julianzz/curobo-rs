@@ -52,7 +52,10 @@ pub use curobo_types::TypeError;
 pub use dynamics::{Dynamics, DynamicsError, InverseDynamicsGradients, LinkInertia};
 pub use kinematics::{Kinematics, KinematicsState};
 pub use reducer::{JointReduction, ReducerError, reduce_dof};
-pub use spatial::{Matrix6, SpatialForce, SpatialMotion};
+pub use spatial::{
+    Matrix6, SpatialForce, SpatialMotion, accumulate_transformed_inertia, force_cross,
+    motion_cross, transform_force, transform_motion,
+};
 pub use state_ops::{
     FilterCoeff, StateOpsError, append_joints_to_state, blend_joint_states,
     copy_joint_state_at_index, gather_joint_state_by_seed, get_joint_state_at_horizon_index,

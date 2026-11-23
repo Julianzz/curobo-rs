@@ -1,6 +1,58 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! CubeCL kernels for kinematics, collision, and optimization.
+//! CubeCL kernels for the hot paths of kinematics, dynamics, collision, cost,
+//! optimization, and IK result processing.
 //!
-//! Scaffold only: no public API is defined yet.
+//! Each [`CoreKernel`] has one CubeCL source and one host reference in
+//! [`reference`]. The reference is the native CPU oracle: the
+//! [`curobo_gpu::CpuBackend`] executes it through [`run_reference`], and the
+//! conformance suite compares the portable device result against it. The
+//! reference mirrors the Python kernel named in each kernel's documentation, and
+//! where a `curobo-*` crate already carries that arithmetic the crate is used as
+//! a second oracle.
+//!
+//! # Public surface
+//!
+//! No CubeCL type appears in this crate's public API. A Rust consumer works with
+//! fixtures and their registration specifications, the native oracle
+//! ([`run_reference`]), the opaque [`KernelClient`] built by [`client_for`], the
+//! capability matrix, and the typed errors. The CubeCL sources and the client's
+//! interior are private to this crate, so a consumer never names a CubeCL type.
+//!
+//! A fixture declares a fixed shape ([`CoreShape`]); [`Fixture::spec`] turns it
+//! into the [`curobo_gpu::KernelSpec`] the backend registers, and the same
+//! fixture is what [`KernelClient::run`] launches. Every function a kernel
+//! computes is `f32`, matching the port's conventions.
+//!
+//! # Parity status
+//!
+//! Native CPU and `cubecl-wgpu` are measured here. CUDA is **G3-blocked**: this
+//! host has no CUDA device, so [`capability_matrix`] reports it as
+//! [`Support::Unmeasured`] and no CUDA result is claimed.
+//!
+//! # Escape hatches
+//!
+//! None of the twelve kernels needs one: every kernel is portable CubeCL, no
+//! direct CUDA kernel exists, and no hand-written WGSL or MSL exists. The
+//! policy and the per-platform fallback rules are in `ESCAPE_HATCH.md`.
+
+#![warn(missing_docs)]
+// Only the launch helper needs `unsafe`: CubeCL 0.11.4 takes buffer lengths
+// through `BufferArg::from_raw_parts`. Every other module is safe code.
+
+pub mod catalog;
+pub mod cpu;
+mod device;
+pub mod fixtures;
+mod gpu;
+pub mod reference;
+
+pub use catalog::{
+    CoreKernel, KernelParams, Subsystem, Support, UncoveredKernel, capability_matrix,
+    uncovered_kernels,
+};
+pub use cpu::{KernelTiming, Outputs, run_reference, time_reference};
+pub use device::{KernelClient, client_for};
+pub use fixtures::{CoreShape, Fixture, FixtureBuffer, PARAM_COUNT, fixtures};
+pub use gpu::KernelError;

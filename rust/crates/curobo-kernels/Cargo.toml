@@ -11,4 +11,21 @@ license.workspace = true
 [dependencies]
 curobo-gpu.workspace = true
 cubecl.workspace = true
-bytemuck.workspace = true
+cubecl-runtime.workspace = true
+thiserror.workspace = true
+cubecl-wgpu = { workspace = true, optional = true }
+
+[features]
+# The portable wgpu route (Metal on macOS, Vulkan on Linux) is compiled by
+# default so `cargo test -p curobo-kernels` runs the local conformance path.
+# The Metal/Vulkan runtime wiring is T47 and the CUDA graph path is T46; until
+# those tasks register their adapters no feature here can select them.
+default = ["wgpu"]
+wgpu = ["dep:cubecl-wgpu"]
+
+[dev-dependencies]
+curobo-core.workspace = true
+curobo-types.workspace = true
+curobo-kinematics.workspace = true
+curobo-optim.workspace = true
+curobo-parity.workspace = true

@@ -1460,9 +1460,16 @@ dependencies = [
 name = "curobo-kernels"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "cubecl",
+ "cubecl-runtime",
+ "cubecl-wgpu",
+ "curobo-core",
  "curobo-gpu",
+ "curobo-kinematics",
+ "curobo-optim",
+ "curobo-parity",
+ "curobo-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -290,6 +290,11 @@ impl<'a> KernelContext<'a> {
         self.work
     }
 
+    /// Registered name of the executing kernel.
+    pub fn key(&self) -> KernelKey {
+        self.key
+    }
+
     /// Reads binding `index`.
     pub fn read(&self, index: usize) -> Result<&[f32], GpuError> {
         let access = self.binding_access(index)?;

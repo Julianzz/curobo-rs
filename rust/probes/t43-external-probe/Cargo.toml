@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# External-consumer probe for T43 (plan todo 43).
+#
+# Deliberately its own workspace, and deliberately without a CubeCL dependency:
+# this crate can only compile if `curobo-kernels` exposes a CubeCL-free public
+# API, which is the contract C11 asks for.
+[workspace]
+
+[package]
+name = "t43-external-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+curobo-kernels = { path = "../../crates/curobo-kernels" }
+curobo-gpu = { path = "../../crates/curobo-gpu" }
