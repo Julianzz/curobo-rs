@@ -606,9 +606,7 @@ fn core_conformance_capability_matrix_covers_every_backend() {
     assert_eq!(
         owners,
         vec![
-            ("bspline_eval", "T44"),
-            ("seed_fitter", "T44"),
-            ("timeopt_reduce", "T44"),
+            ("timeopt_interior_point", "host"),
             ("tsdf_integrate", "T45"),
             ("esdf_jfa", "T45"),
             ("marching_cubes", "T45"),

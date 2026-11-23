@@ -68,7 +68,7 @@ pub use layout::{
 };
 pub use seed_fitter::{
     MIN_SEED_KNOTS, SeedFitConfig, SeedFitLimits, SeedFitOutput, SeedFitRequest, SeedFitter,
-    resample_by_arc_length,
+    required_timestep, resample_by_arc_length,
 };
 pub use spline::{SpanCoordinate, SplinePath, span_coordinate};
 pub use state_buffer::JointStateBuffer;

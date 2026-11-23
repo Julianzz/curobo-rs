@@ -10,6 +10,8 @@ license.workspace = true
 
 [dependencies]
 curobo-gpu.workspace = true
+curobo-trajectory.workspace = true
+curobo-types.workspace = true
 cubecl.workspace = true
 cubecl-runtime.workspace = true
 thiserror.workspace = true
@@ -25,7 +27,6 @@ wgpu = ["dep:cubecl-wgpu"]
 
 [dev-dependencies]
 curobo-core.workspace = true
-curobo-types.workspace = true
 curobo-kinematics.workspace = true
 curobo-optim.workspace = true
 curobo-parity.workspace = true

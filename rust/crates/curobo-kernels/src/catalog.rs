@@ -7,8 +7,9 @@
 use curobo_gpu::{
     BackendKind, Capability, CapabilityError, CapabilitySet, DeviceProperties, KernelKey, WorkShape,
 };
+use curobo_trajectory::QUADRATURE_NODES;
 
-use crate::fixtures::Fixture;
+use crate::fixtures::{CoreShape, Fixture};
 
 /// Extents every kernel reads from the leading `params` binding.
 ///
@@ -33,11 +34,17 @@ pub struct KernelParams {
     pub tools: usize,
     /// Reserved slot, always `0`.
     pub reserved: usize,
+    /// Complete cubic control points `C` of a trajectory kernel.
+    pub controls: usize,
+    /// Native samples, constraint points, or requested times `N`.
+    pub samples: usize,
+    /// Uniform time-opt intervals `G`.
+    pub intervals: usize,
 }
 
 impl KernelParams {
     /// Element count of the encoded buffer.
-    pub const SLOTS: usize = 8;
+    pub const SLOTS: usize = 11;
 
     /// Encodes the extents in binding order.
     pub fn encode(self) -> [f32; Self::SLOTS] {
@@ -50,6 +57,9 @@ impl KernelParams {
             self.history as f32,
             self.tools as f32,
             self.reserved as f32,
+            self.controls as f32,
+            self.samples as f32,
+            self.intervals as f32,
         ]
     }
 
@@ -81,6 +91,9 @@ impl KernelParams {
             history: slot(5)?,
             tools: slot(6)?,
             reserved: slot(7)?,
+            controls: slot(8)?,
+            samples: slot(9)?,
+            intervals: slot(10)?,
         })
     }
 }
@@ -100,6 +113,9 @@ pub enum Subsystem {
     Optimizer,
     /// IK result post-processing.
     Solver,
+    /// Cubic B-spline evaluation, seed fitting, time-opt reductions, and dense
+    /// trajectory interpolation.
+    Trajectory,
 }
 
 impl Subsystem {
@@ -112,6 +128,7 @@ impl Subsystem {
             Subsystem::Cost => "cost",
             Subsystem::Optimizer => "optimizer",
             Subsystem::Solver => "solver",
+            Subsystem::Trajectory => "trajectory",
         }
     }
 }
@@ -151,10 +168,28 @@ pub enum CoreKernel {
     /// IK seed pose errors and the success mask:
     /// `solver/processor_ik_result.py`.
     IkResultErrors,
+    /// Complete cubic polygon evaluation at normalized progress:
+    /// `trajectory/bspline/bspline_kernel.cuh`.
+    TrajectoryBsplineInterpolate,
+    /// Arc-length resampling of a dense graph path:
+    /// `trajectory/seed_fitter/seed_fitter_kernel.cuh`.
+    TrajectorySeedResample,
+    /// Required-timestep reduction of one lane's native derivatives:
+    /// `trajectory/seed_fitter/seed_fitter_kernel.cuh`.
+    TrajectorySeedRequiredDt,
+    /// Duration quadrature over the time-opt interval tables:
+    /// `trajectory/timeopt/timeopt_io_kernel.cuh`.
+    TrajectoryTimeOptDuration,
+    /// Fixed-iteration inversion of the integrated time table:
+    /// `trajectory/timeopt/timeopt_path_helpers.cuh`.
+    TrajectoryTimeOptProgress,
+    /// Dense physical-time interpolation of a spline:
+    /// `trajectory_interpolation_warp.py`.
+    TrajectoryInterpolate,
 }
 
 impl CoreKernel {
-    /// Every kernel this task ships, in catalogue order.
+    /// Every core kernel from T43, in catalogue order.
     pub const ALL: [CoreKernel; 12] = [
         CoreKernel::FkChain,
         CoreKernel::JointJacobian,
@@ -168,6 +203,16 @@ impl CoreKernel {
         CoreKernel::DotReduce,
         CoreKernel::LbfgsTwoLoop,
         CoreKernel::IkResultErrors,
+    ];
+
+    /// Every trajectory kernel from T44, in catalogue order.
+    pub const TRAJECTORY: [CoreKernel; 6] = [
+        CoreKernel::TrajectoryBsplineInterpolate,
+        CoreKernel::TrajectorySeedResample,
+        CoreKernel::TrajectorySeedRequiredDt,
+        CoreKernel::TrajectoryTimeOptDuration,
+        CoreKernel::TrajectoryTimeOptProgress,
+        CoreKernel::TrajectoryInterpolate,
     ];
 
     /// Stable registration key.
@@ -185,6 +230,12 @@ impl CoreKernel {
             CoreKernel::DotReduce => "core.dot_reduce",
             CoreKernel::LbfgsTwoLoop => "core.lbfgs_two_loop",
             CoreKernel::IkResultErrors => "core.ik_result_errors",
+            CoreKernel::TrajectoryBsplineInterpolate => "trajectory.bspline_interpolate",
+            CoreKernel::TrajectorySeedResample => "trajectory.seed_resample",
+            CoreKernel::TrajectorySeedRequiredDt => "trajectory.seed_required_dt",
+            CoreKernel::TrajectoryTimeOptDuration => "trajectory.timeopt_duration",
+            CoreKernel::TrajectoryTimeOptProgress => "trajectory.timeopt_progress",
+            CoreKernel::TrajectoryInterpolate => "trajectory.interpolate",
         })
     }
 
@@ -201,17 +252,28 @@ impl CoreKernel {
             CoreKernel::ToolPoseCost | CoreKernel::CspaceBoundCost => Subsystem::Cost,
             CoreKernel::DotReduce | CoreKernel::LbfgsTwoLoop => Subsystem::Optimizer,
             CoreKernel::IkResultErrors => Subsystem::Solver,
+            CoreKernel::TrajectoryBsplineInterpolate
+            | CoreKernel::TrajectorySeedResample
+            | CoreKernel::TrajectorySeedRequiredDt
+            | CoreKernel::TrajectoryTimeOptDuration
+            | CoreKernel::TrajectoryTimeOptProgress
+            | CoreKernel::TrajectoryInterpolate => Subsystem::Trajectory,
         }
     }
 
     /// Capabilities the adapter must advertise before the kernel is registered.
     ///
-    /// The three kernels that reduce or iterate through workgroup shared memory
-    /// require [`Capability::SharedMemory`]; none needs a device-wide atomic, so
-    /// all of them run on every backend that has shared memory.
+    /// The kernels that reduce through workgroup shared memory require
+    /// [`Capability::SharedMemory`]; none needs a device-wide atomic, so all of
+    /// them run on every backend that has shared memory.
     pub fn required_capabilities(self) -> CapabilitySet {
         match self {
-            CoreKernel::SelfCollisionMetric | CoreKernel::DotReduce | CoreKernel::LbfgsTwoLoop => {
+            CoreKernel::SelfCollisionMetric
+            | CoreKernel::DotReduce
+            | CoreKernel::LbfgsTwoLoop
+            | CoreKernel::TrajectorySeedResample
+            | CoreKernel::TrajectorySeedRequiredDt
+            | CoreKernel::TrajectoryTimeOptDuration => {
                 CapabilitySet::of(&[Capability::KernelLaunch, Capability::SharedMemory])
             }
             _ => CapabilitySet::of(&[Capability::KernelLaunch]),
@@ -219,10 +281,19 @@ impl CoreKernel {
     }
 
     /// Threads per workgroup the kernel dispatch uses for `shape`.
-    pub(crate) fn workgroup_units(self, pairs: usize, dof: usize) -> usize {
+    pub(crate) fn workgroup_units(self, shape: CoreShape) -> usize {
         match self {
-            CoreKernel::SelfCollisionMetric => reduction_block(pairs),
-            CoreKernel::DotReduce => reduction_block(dof),
+            CoreKernel::SelfCollisionMetric => reduction_block(shape.pairs),
+            CoreKernel::DotReduce => reduction_block(shape.dof),
+            CoreKernel::TrajectoryBsplineInterpolate
+            | CoreKernel::TrajectorySeedRequiredDt
+            | CoreKernel::TrajectoryInterpolate => reduction_block(shape.samples * shape.dof),
+            CoreKernel::TrajectorySeedResample | CoreKernel::TrajectoryTimeOptProgress => {
+                reduction_block(shape.samples)
+            }
+            CoreKernel::TrajectoryTimeOptDuration => {
+                reduction_block(shape.intervals * QUADRATURE_NODES)
+            }
             _ => 1,
         }
     }
@@ -252,28 +323,19 @@ pub struct UncoveredKernel {
     pub name: &'static str,
     /// Subsystem it belongs to.
     pub subsystem: Subsystem,
-    /// Plan todo that ports it.
+    /// Plan todo that ports it, or `"host"` when the device path intentionally
+    /// keeps the CPU solver for that family.
     pub owner: &'static str,
 }
 
 /// Kernel families outside this task, reported so the capability matrix covers
-/// the whole planning surface rather than the twelve covered kernels alone.
+/// the whole planning surface rather than the covered kernels alone.
 pub const fn uncovered_kernels() -> &'static [UncoveredKernel] {
     &[
         UncoveredKernel {
-            name: "bspline_eval",
-            subsystem: Subsystem::Kinematics,
-            owner: "T44",
-        },
-        UncoveredKernel {
-            name: "seed_fitter",
-            subsystem: Subsystem::Optimizer,
-            owner: "T44",
-        },
-        UncoveredKernel {
-            name: "timeopt_reduce",
-            subsystem: Subsystem::Optimizer,
-            owner: "T44",
+            name: "timeopt_interior_point",
+            subsystem: Subsystem::Trajectory,
+            owner: "host",
         },
         UncoveredKernel {
             name: "tsdf_integrate",

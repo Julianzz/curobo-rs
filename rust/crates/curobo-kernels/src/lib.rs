@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! CubeCL kernels for the hot paths of kinematics, dynamics, collision, cost,
-//! optimization, and IK result processing.
+//! optimization, IK result processing, and trajectory evaluation.
 //!
 //! Each [`CoreKernel`] has one CubeCL source and one host reference in
 //! [`reference`]. The reference is the native CPU oracle: the
@@ -10,15 +10,18 @@
 //! conformance suite compares the portable device result against it. The
 //! reference mirrors the Python kernel named in each kernel's documentation, and
 //! where a `curobo-*` crate already carries that arithmetic the crate is used as
-//! a second oracle.
+//! a second oracle. The trajectory kernels of [`CoreKernel::TRAJECTORY`] call
+//! `curobo-trajectory` directly and consume its basis and time-opt tables as
+//! read bindings, so host and device share one indexing contract.
 //!
 //! # Public surface
 //!
 //! No CubeCL type appears in this crate's public API. A Rust consumer works with
 //! fixtures and their registration specifications, the native oracle
 //! ([`run_reference`]), the opaque [`KernelClient`] built by [`client_for`], the
-//! capability matrix, and the typed errors. The CubeCL sources and the client's
-//! interior are private to this crate, so a consumer never names a CubeCL type.
+//! fixed-shape [`TrajectoryPlan`], the capability matrix, and the typed errors.
+//! The CubeCL sources and the client's interior are private to this crate, so a
+//! consumer never names a CubeCL type.
 //!
 //! A fixture declares a fixed shape ([`CoreShape`]); [`Fixture::spec`] turns it
 //! into the [`curobo_gpu::KernelSpec`] the backend registers, and the same
@@ -33,9 +36,9 @@
 //!
 //! # Escape hatches
 //!
-//! None of the twelve kernels needs one: every kernel is portable CubeCL, no
-//! direct CUDA kernel exists, and no hand-written WGSL or MSL exists. The
-//! policy and the per-platform fallback rules are in `ESCAPE_HATCH.md`.
+//! No kernel needs one: every kernel is portable CubeCL, no direct CUDA kernel
+//! exists, and no hand-written WGSL or MSL exists. The policy and the
+//! per-platform fallback rules are in `ESCAPE_HATCH.md`.
 
 #![warn(missing_docs)]
 // Only the launch helper needs `unsafe`: CubeCL 0.11.4 takes buffer lengths
@@ -47,6 +50,7 @@ mod device;
 pub mod fixtures;
 mod gpu;
 pub mod reference;
+pub mod trajectory;
 
 pub use catalog::{
     CoreKernel, KernelParams, Subsystem, Support, UncoveredKernel, capability_matrix,
@@ -56,3 +60,4 @@ pub use cpu::{KernelTiming, Outputs, run_reference, time_reference};
 pub use device::{KernelClient, client_for};
 pub use fixtures::{CoreShape, Fixture, FixtureBuffer, PARAM_COUNT, fixtures};
 pub use gpu::KernelError;
+pub use trajectory::{TrajectoryPlan, TrajectoryShape, trajectory_fixtures, trajectory_shape};

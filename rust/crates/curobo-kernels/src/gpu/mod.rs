@@ -26,6 +26,7 @@ pub(crate) mod launch;
 mod math;
 mod optimizer;
 mod solver;
+mod trajectory;
 
 use cubecl::client::Client;
 use cubecl::prelude::{CubeCount, CubeDim};
@@ -48,6 +49,36 @@ pub enum KernelError {
         binding: &'static str,
         /// Runtime failure text.
         reason: String,
+    },
+    /// The fixture is not one of the trajectory kernels.
+    #[error("kernel {kernel} is not a trajectory kernel")]
+    NotTrajectory {
+        /// Kernel the fixture names.
+        kernel: KernelKey,
+    },
+    /// The requested trajectory shape is not usable.
+    #[error("trajectory shape is invalid: {reason}")]
+    InvalidShape {
+        /// Why the shape cannot describe a trajectory launch.
+        reason: &'static str,
+    },
+    /// A trajectory extent changed after the plan captured its shape.
+    #[error("trajectory {what} was captured as {expected} but is now {found}")]
+    ShapeChanged {
+        /// Extent that changed.
+        what: &'static str,
+        /// Extent the plan captured.
+        expected: usize,
+        /// Extent the fixture carries.
+        found: usize,
+    },
+    /// A trajectory input binding holds a non-finite value.
+    #[error("trajectory binding {binding} holds a non-finite value at index {index}")]
+    NonFinite {
+        /// Declared binding name.
+        binding: &'static str,
+        /// Index of the first non-finite value.
+        index: usize,
     },
 }
 
@@ -213,6 +244,100 @@ pub(crate) fn run_on_client(client: &Client, fixture: &Fixture) -> Result<Output
             arg(6),
             arg(7),
             arg(8),
+        ),
+        CoreKernel::TrajectoryBsplineInterpolate => trajectory::bspline_interpolate::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+            block,
+        ),
+        CoreKernel::TrajectorySeedResample => trajectory::seed_resample::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            fixture.shape().samples,
+            2 * fixture.shape().samples,
+            block,
+        ),
+        CoreKernel::TrajectorySeedRequiredDt => trajectory::seed_required_dt::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+            block,
+            rounds,
+            3 * block,
+        ),
+        CoreKernel::TrajectoryTimeOptDuration => trajectory::timeopt_duration::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            block,
+            rounds,
+        ),
+        CoreKernel::TrajectoryTimeOptProgress => trajectory::timeopt_progress::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            block,
+            fixture.shape().intervals,
+        ),
+        CoreKernel::TrajectoryInterpolate => trajectory::interpolate::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+            arg(9),
+            arg(11),
+            arg(12),
+            arg(13),
+            arg(14),
+            arg(15),
+            arg(16),
+            block,
+            fixture.shape().intervals,
         ),
     }
 

@@ -601,19 +601,14 @@ impl Operator<'_> {
 
     /// Uniform timestep one lane's derivatives require at the reference interval.
     fn required_dt(&self, velocity: &[f32], acceleration: &[f32], jerk: &[f32]) -> f32 {
-        let dof = self.dof();
-        let mut velocity_score = 0.0f32;
-        let mut acceleration_score = 0.0f32;
-        let mut jerk_score = 0.0f32;
-        for index in 0..velocity.len() {
-            let joint = index % dof;
-            velocity_score =
-                velocity_score.max((velocity[index] / self.limits.max_velocity()[joint]).abs());
-            acceleration_score = acceleration_score
-                .max((acceleration[index] / self.limits.max_acceleration()[joint]).abs());
-            jerk_score = jerk_score.max((jerk[index] / self.limits.max_jerk()[joint]).abs());
-        }
-        let scale = velocity_score.max(acceleration_score.sqrt().max(jerk_score.cbrt()));
+        let scale = required_timestep(
+            velocity,
+            acceleration,
+            jerk,
+            self.limits.max_velocity(),
+            self.limits.max_acceleration(),
+            self.limits.max_jerk(),
+        );
         scale * self.config.trajectory_dt * (1.0 + self.config.dt_epsilon)
     }
 
@@ -1290,6 +1285,43 @@ fn arc_progress(native: usize, steps: usize) -> Result<Vec<f32>, TrajectoryError
     }
     progress[native - steps..].fill(1.0);
     Ok(progress)
+}
+
+/// Largest velocity, acceleration, and jerk ratio of one lane's native states.
+///
+/// Returns `max(|v| / vmax, sqrt(|a| / amax), cbrt(|j| / jmax))`, the scale
+/// [`SeedFitter`] multiplies by the reference timestep. `velocity`,
+/// `acceleration`, and `jerk` are `[steps * dof]` row-major states and the three
+/// limit slices hold one bound per joint. This is the exact reduction of
+/// `required_dt_kernel` in
+/// `curobo/_src/curobolib/kernels/trajectory/seed_fitter/seed_fitter_kernel.cuh`,
+/// shared with the `trajectory.seed_required_dt` kernel oracle.
+///
+/// # Panics
+///
+/// Panics when a limit slice is empty or the derivative slices disagree in
+/// length; [`SeedFitter`] validates both before it calls this helper.
+#[must_use]
+pub fn required_timestep(
+    velocity: &[f32],
+    acceleration: &[f32],
+    jerk: &[f32],
+    max_velocity: &[f32],
+    max_acceleration: &[f32],
+    max_jerk: &[f32],
+) -> f32 {
+    let dof = max_velocity.len();
+    let mut velocity_score = 0.0f32;
+    let mut acceleration_score = 0.0f32;
+    let mut jerk_score = 0.0f32;
+    for index in 0..velocity.len() {
+        let joint = index % dof;
+        velocity_score = velocity_score.max((velocity[index] / max_velocity[joint]).abs());
+        acceleration_score =
+            acceleration_score.max((acceleration[index] / max_acceleration[joint]).abs());
+        jerk_score = jerk_score.max((jerk[index] / max_jerk[joint]).abs());
+    }
+    velocity_score.max(acceleration_score.sqrt().max(jerk_score.cbrt()))
 }
 
 /// Resample a dense polyline onto normalized arc-length `arc_progress`.

@@ -27,6 +27,12 @@ pub struct CoreShape {
     pub pairs: usize,
     /// Optimizer history entries.
     pub history: usize,
+    /// Complete cubic control points of a trajectory kernel.
+    pub controls: usize,
+    /// Native samples, constraint points, or requested times of a trajectory kernel.
+    pub samples: usize,
+    /// Uniform time-opt intervals of a trajectory kernel.
+    pub intervals: usize,
 }
 
 impl CoreShape {
@@ -46,6 +52,30 @@ impl CoreShape {
             spheres,
             pairs,
             history,
+            controls: 0,
+            samples: 0,
+            intervals: 0,
+        }
+    }
+
+    /// Builds the extents of one trajectory kernel fixture.
+    pub const fn trajectory(
+        batch: usize,
+        dof: usize,
+        controls: usize,
+        samples: usize,
+        intervals: usize,
+    ) -> Self {
+        Self {
+            batch,
+            dof,
+            links: 0,
+            spheres: 0,
+            pairs: 0,
+            history: 0,
+            controls,
+            samples,
+            intervals,
         }
     }
 
@@ -59,6 +89,9 @@ impl CoreShape {
             history: self.history,
             tools: 1,
             reserved: 0,
+            controls: self.controls,
+            samples: self.samples,
+            intervals: self.intervals,
         }
     }
 }
@@ -153,8 +186,7 @@ impl Fixture {
 
     /// Threads per workgroup this kernel dispatches for the fixture shape.
     pub(crate) fn workgroup_units(&self) -> usize {
-        self.kernel
-            .workgroup_units(self.shape.pairs, self.shape.dof)
+        self.kernel.workgroup_units(self.shape)
     }
 
     /// Dispatch shape of the launch.
@@ -170,6 +202,10 @@ impl Fixture {
         match self.kernel {
             CoreKernel::LbfgsTwoLoop => LBFGS_ALPHA_CAPACITY * size_of::<f32>(),
             CoreKernel::SelfCollisionMetric | CoreKernel::DotReduce => {
+                self.workgroup_units() * size_of::<f32>()
+            }
+            CoreKernel::TrajectorySeedResample => 2 * self.shape.samples * size_of::<f32>(),
+            CoreKernel::TrajectorySeedRequiredDt | CoreKernel::TrajectoryTimeOptDuration => {
                 self.workgroup_units() * size_of::<f32>()
             }
             _ => 0,

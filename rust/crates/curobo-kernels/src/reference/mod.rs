@@ -20,6 +20,7 @@ pub mod kinematics;
 pub mod math;
 pub mod optimizer;
 pub mod solver;
+pub mod trajectory;
 
 use curobo_gpu::{GpuError, KernelContext, ReferenceKernel};
 
@@ -40,6 +41,12 @@ pub fn reference_for(kernel: CoreKernel) -> Option<ReferenceKernel> {
         CoreKernel::DotReduce => optimizer::dot_reduce,
         CoreKernel::LbfgsTwoLoop => optimizer::lbfgs_two_loop,
         CoreKernel::IkResultErrors => solver::ik_result_errors,
+        CoreKernel::TrajectoryBsplineInterpolate => trajectory::bspline_interpolate,
+        CoreKernel::TrajectorySeedResample => trajectory::seed_resample,
+        CoreKernel::TrajectorySeedRequiredDt => trajectory::seed_required_dt,
+        CoreKernel::TrajectoryTimeOptDuration => trajectory::timeopt_duration,
+        CoreKernel::TrajectoryTimeOptProgress => trajectory::timeopt_progress,
+        CoreKernel::TrajectoryInterpolate => trajectory::interpolate,
     })
 }
 
