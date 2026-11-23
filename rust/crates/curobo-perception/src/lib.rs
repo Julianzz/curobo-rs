@@ -5,7 +5,9 @@
 //! camera/LiDAR TSDF integration, dense ESDF computation, voxel/point extraction,
 //! semantic filtering, raycast pose refinement, marching-cubes mesh extraction,
 //! TSDF rendering, projective texture projection, rigid/articulated object
-//! geometry, and object pose detection over the shared calibration refinement.
+//! geometry, object pose detection over the shared calibration refinement, and
+//! the reusable mapper lifecycle that composes those stages with block-checkpoint
+//! import/export.
 //!
 //! The crate consumes caller-owned arrays and returns views into reusable buffers.
 //! All measurements use metres, radians, seconds, row-major images, and `wxyz`
@@ -24,6 +26,7 @@ mod filter_semantic;
 mod geometry_object;
 mod integrator_esdf;
 mod integrator_tsdf;
+mod mapper;
 mod mapper_capacity;
 mod observation;
 mod project_camera;
@@ -68,6 +71,7 @@ pub use integrator_tsdf::{
     DecayStats, IntegrationStats, IntegratorConfig, TSDF_WEIGHT_MAX, TSDF_WEIGHT_MIN,
     TsdfIntegrator, tsdf_observation_weight,
 };
+pub use mapper::{DEFAULT_EXTRACTION_CAPACITY, FrameStats, Mapper, MapperConfig};
 pub use mapper_capacity::{
     DEFAULT_BLOCK_SIZE, DEFAULT_DEPTH_MAXIMUM_M, DEFAULT_DEPTH_MINIMUM_M,
     DEFAULT_ESDF_VOXEL_SIZE_M, DEFAULT_HASH_LOAD_FACTOR, DEFAULT_MINIMUM_TSDF_WEIGHT,
