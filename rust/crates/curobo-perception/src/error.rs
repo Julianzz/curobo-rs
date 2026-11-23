@@ -59,6 +59,11 @@ pub enum MapperError {
     HashTableFull,
     /// The pool index is not an active block of this storage instance.
     UnknownBlock,
+    /// A caller-supplied block index names no live block of the target storage: it
+    /// was never allocated, has been released, or lies past the pool high-water
+    /// mark. Public entry points report this for a corrupt index argument, while
+    /// storage methods keep reporting [`Self::UnknownBlock`].
+    InvalidIndex,
     /// A voxel index does not fit the block's `block_size ** 3` voxels.
     InvalidVoxelIndex,
     /// An optional storage channel was addressed while disabled.
@@ -81,6 +86,7 @@ impl Display for MapperError {
             Self::Capacity => "block pool capacity is exhausted",
             Self::HashTableFull => "hash table has no insertable slot",
             Self::UnknownBlock => "pool index does not name an active block",
+            Self::InvalidIndex => "block index does not name a live block of the target storage",
             Self::InvalidVoxelIndex => "voxel index is outside the block",
             Self::ChannelDisabled => "the addressed storage channel is disabled",
             Self::CorruptCheckpoint => "block checkpoint is corrupt or truncated",

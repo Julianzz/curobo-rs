@@ -3,7 +3,8 @@
 
 //! Array-based depth filtering, robot segmentation, block-sparse TSDF storage,
 //! camera/LiDAR TSDF integration, dense ESDF computation, voxel/point extraction,
-//! semantic filtering, and raycast pose refinement.
+//! semantic filtering, raycast pose refinement, marching-cubes mesh extraction,
+//! TSDF rendering, and projective texture projection.
 //!
 //! The crate consumes caller-owned arrays and returns views into reusable buffers.
 //! All measurements use metres, radians, seconds, row-major images, and `wxyz`
@@ -15,6 +16,7 @@ mod block_hash;
 mod checkpoint;
 mod depth;
 mod error;
+mod extractor_mesh;
 mod extractor_voxels;
 mod filter_semantic;
 mod integrator_esdf;
@@ -23,8 +25,10 @@ mod mapper_capacity;
 mod observation;
 mod project_camera;
 mod project_lidar;
+mod project_texture;
 mod raycast_tsdf;
 mod refiner_pose;
+mod renderer_tsdf;
 mod segmentation;
 mod storage;
 mod tsdf_geometry;
@@ -38,6 +42,11 @@ pub use block_hash::{
 pub use checkpoint::{CHECKPOINT_FORMAT, CHECKPOINT_VERSION, CheckpointMeta};
 pub use depth::{DepthFilter, FilterDepthConfig, FilteredDepth};
 pub use error::{MapperError, MapperResult, PerceptionError, Result};
+pub use extractor_mesh::{
+    MAX_MESH_REFINE_ITERATIONS, MeshExtractionConfig, MeshExtractionStats, MeshExtractionWorkspace,
+    MeshView, TRIANGLE_RELATIVE_AREA_EPSILON, UNCOLORED_VERTEX, extract_mesh, extract_mesh_block,
+    filter_triangles,
+};
 pub use extractor_voxels::{
     ExtractionWorkspace, MatchedVoxels, OccupiedVoxels, PointQuery, SurfacePoints, SurfaceVoxels,
     VoxelQuery,
@@ -65,11 +74,20 @@ pub use observation::{
     CameraObservation, CameraObservationView, LidarObservation, LidarObservationView,
     LidarRangeImage,
 };
+pub use project_texture::{
+    ProjectedTexture, TEXTURE_DEPTH_MAXIMUM_M, TEXTURE_DEPTH_MINIMUM_M,
+    TEXTURE_RANGE_TOLERANCE_SCALE, TEXTURE_VOXEL_TOLERANCE_SCALE, TextureProjectionConfig,
+    TextureProjector, TextureView,
+};
 pub use raycast_tsdf::{
     HIT_REFINE_ITERATIONS, PixelRaycastSettings, RAYCAST_MAX_STEPS, RAYCAST_STEP_SCALE, RayHit,
     RaycastBuffers, RaycastHits, SDF_INFINITY, SdfSample, TsdfSampler,
 };
 pub use refiner_pose::{PoseRefineStatus, PoseRefinement, PoseRefinerConfig, RaycastPoseRefiner};
+pub use renderer_tsdf::{
+    RENDER_DEPTH_MAXIMUM_M, RENDER_DEPTH_MINIMUM_M, RENDER_MINIMUM_TSDF_WEIGHT, RenderConfig,
+    TsdfRenderer, depth_to_colormap, normals_to_colormap,
+};
 pub use segmentation::{RobotMask, RobotSegmenter};
 pub use storage::{BlockSparseStorage, HashStats, StorageConfig, StorageStats};
 pub use tsdf_geometry::VoxelGeometry;
