@@ -1530,6 +1530,7 @@ name = "curobo-perception"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "curobo-calibration",
  "curobo-types",
  "safetensors",
 ]

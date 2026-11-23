@@ -4,7 +4,8 @@
 //! Array-based depth filtering, robot segmentation, block-sparse TSDF storage,
 //! camera/LiDAR TSDF integration, dense ESDF computation, voxel/point extraction,
 //! semantic filtering, raycast pose refinement, marching-cubes mesh extraction,
-//! TSDF rendering, and projective texture projection.
+//! TSDF rendering, projective texture projection, rigid/articulated object
+//! geometry, and object pose detection over the shared calibration refinement.
 //!
 //! The crate consumes caller-owned arrays and returns views into reusable buffers.
 //! All measurements use metres, radians, seconds, row-major images, and `wxyz`
@@ -15,10 +16,12 @@
 mod block_hash;
 mod checkpoint;
 mod depth;
+mod detector_pose;
 mod error;
 mod extractor_mesh;
 mod extractor_voxels;
 mod filter_semantic;
+mod geometry_object;
 mod integrator_esdf;
 mod integrator_tsdf;
 mod mapper_capacity;
@@ -41,6 +44,7 @@ pub use block_hash::{
 };
 pub use checkpoint::{CHECKPOINT_FORMAT, CHECKPOINT_VERSION, CheckpointMeta};
 pub use depth::{DepthFilter, FilterDepthConfig, FilteredDepth};
+pub use detector_pose::{PoseDetection, PoseDetector, PoseDetectorConfig};
 pub use error::{MapperError, MapperResult, PerceptionError, Result};
 pub use extractor_mesh::{
     MAX_MESH_REFINE_ITERATIONS, MeshExtractionConfig, MeshExtractionStats, MeshExtractionWorkspace,
@@ -55,6 +59,7 @@ pub use filter_semantic::{
     BlockFeatureField, FEATURE_WEIGHT_EPSILON, SemanticFilter, SemanticMasks, SemanticMode,
     feature_axis_from_local, feature_node_from_local, feature_node_from_local_index,
 };
+pub use geometry_object::{ArticulatedLink, ArticulatedObject, ObjectJoint, RigidObject};
 pub use integrator_esdf::{
     ESDF_SMOOTHING_LIMIT, ESDF_UNOBSERVED_DISTANCE, EsdfConfig, EsdfIntegrator, EsdfStats,
     JfaSteps, MAX_ESDF_GRID_AXIS, jfa_pass_count, jfa_steps, pack_site, smooth_esdf, unpack_site,

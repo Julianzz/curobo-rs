@@ -23,6 +23,11 @@ pub enum PerceptionError {
     InvalidSpheres,
     /// Depth limits are non-finite, non-positive, or reversed.
     InvalidDepthRange,
+    /// The point set or mesh sample does not constrain a rigid pose, or a
+    /// refinement rejected every measurement.
+    Degenerate,
+    /// A mesh-distance refinement was requested with a triangle-less mesh.
+    EmptyMesh,
 }
 
 impl Display for PerceptionError {
@@ -35,6 +40,8 @@ impl Display for PerceptionError {
             Self::InvalidConfig => "invalid perception configuration",
             Self::InvalidSpheres => "invalid collision sphere array",
             Self::InvalidDepthRange => "invalid depth range",
+            Self::Degenerate => "degenerate measurement set",
+            Self::EmptyMesh => "mesh contains no triangles",
         };
         formatter.write_str(message)
     }

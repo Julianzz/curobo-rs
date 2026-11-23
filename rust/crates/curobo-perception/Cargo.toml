@@ -10,5 +10,6 @@ license.workspace = true
 
 [dependencies]
 curobo-types.workspace = true
+curobo-calibration.workspace = true
 bytemuck.workspace = true
 safetensors.workspace = true

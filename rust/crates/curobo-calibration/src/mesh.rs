@@ -67,6 +67,18 @@ impl TriangleMesh {
         })
     }
 
+    /// Vertices in the mesh frame, indexed by [`Self::triangles`].
+    #[must_use]
+    pub fn vertices(&self) -> &[[f32; 3]] {
+        &self.vertices
+    }
+
+    /// Triangle indices into [`Self::vertices`].
+    #[must_use]
+    pub fn triangles(&self) -> &[[usize; 3]] {
+        &self.triangles
+    }
+
     /// Unsigned distance and its unit gradient at a query point.
     ///
     /// # Errors
