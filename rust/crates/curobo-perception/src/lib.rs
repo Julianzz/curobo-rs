@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Array-based depth filtering, robot segmentation, block-sparse TSDF storage,
-//! camera/LiDAR TSDF integration, and dense ESDF computation.
+//! camera/LiDAR TSDF integration, dense ESDF computation, voxel/point extraction,
+//! semantic filtering, and raycast pose refinement.
 //!
 //! The crate consumes caller-owned arrays and returns views into reusable buffers.
 //! All measurements use metres, radians, seconds, row-major images, and `wxyz`
@@ -14,12 +15,16 @@ mod block_hash;
 mod checkpoint;
 mod depth;
 mod error;
+mod extractor_voxels;
+mod filter_semantic;
 mod integrator_esdf;
 mod integrator_tsdf;
 mod mapper_capacity;
 mod observation;
 mod project_camera;
 mod project_lidar;
+mod raycast_tsdf;
+mod refiner_pose;
 mod segmentation;
 mod storage;
 mod tsdf_geometry;
@@ -33,6 +38,14 @@ pub use block_hash::{
 pub use checkpoint::{CHECKPOINT_FORMAT, CHECKPOINT_VERSION, CheckpointMeta};
 pub use depth::{DepthFilter, FilterDepthConfig, FilteredDepth};
 pub use error::{MapperError, MapperResult, PerceptionError, Result};
+pub use extractor_voxels::{
+    ExtractionWorkspace, MatchedVoxels, OccupiedVoxels, PointQuery, SurfacePoints, SurfaceVoxels,
+    VoxelQuery,
+};
+pub use filter_semantic::{
+    BlockFeatureField, FEATURE_WEIGHT_EPSILON, SemanticFilter, SemanticMasks, SemanticMode,
+    feature_axis_from_local, feature_node_from_local, feature_node_from_local_index,
+};
 pub use integrator_esdf::{
     ESDF_SMOOTHING_LIMIT, ESDF_UNOBSERVED_DISTANCE, EsdfConfig, EsdfIntegrator, EsdfStats,
     JfaSteps, MAX_ESDF_GRID_AXIS, jfa_pass_count, jfa_steps, pack_site, smooth_esdf, unpack_site,
@@ -52,6 +65,11 @@ pub use observation::{
     CameraObservation, CameraObservationView, LidarObservation, LidarObservationView,
     LidarRangeImage,
 };
+pub use raycast_tsdf::{
+    HIT_REFINE_ITERATIONS, PixelRaycastSettings, RAYCAST_MAX_STEPS, RAYCAST_STEP_SCALE, RayHit,
+    RaycastBuffers, RaycastHits, SDF_INFINITY, SdfSample, TsdfSampler,
+};
+pub use refiner_pose::{PoseRefineStatus, PoseRefinement, PoseRefinerConfig, RaycastPoseRefiner};
 pub use segmentation::{RobotMask, RobotSegmenter};
 pub use storage::{BlockSparseStorage, HashStats, StorageConfig, StorageStats};
 pub use tsdf_geometry::VoxelGeometry;

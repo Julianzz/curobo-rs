@@ -52,6 +52,35 @@ impl VoxelGeometry {
         (self.block_size as usize).pow(3)
     }
 
+    /// Block edge length in voxels.
+    #[must_use]
+    pub fn block_size(&self) -> i32 {
+        self.block_size
+    }
+
+    /// Centred block offset added to a zero-based block coordinate
+    /// (`blocks / 2` per axis).
+    #[must_use]
+    pub fn block_offset(&self) -> [i32; 3] {
+        self.block_offset
+    }
+
+    /// Grid block index to centred block key (`block - offset` per axis).
+    #[must_use]
+    pub fn grid_to_block_key(&self, block_grid: [i32; 3]) -> [i32; 3] {
+        [
+            block_grid[0] - self.block_offset[0],
+            block_grid[1] - self.block_offset[1],
+            block_grid[2] - self.block_offset[2],
+        ]
+    }
+
+    /// Voxel edge length in metres.
+    #[must_use]
+    pub fn voxel_size(&self) -> f32 {
+        self.voxel_size
+    }
+
     /// Block edge length in metres.
     #[must_use]
     pub fn block_extent(&self) -> f32 {
@@ -86,10 +115,35 @@ impl VoxelGeometry {
     /// `world_to_block_and_local` in the Python kernels.
     #[must_use]
     pub fn world_to_block_and_local(&self, world: [f32; 3]) -> Option<([i32; 3], usize)> {
+        let (key, local) = self.world_to_block_and_continuous_local(world)?;
+        let mut index = [0_i32; 3];
+        for (axis, slot) in index.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *slot = local[axis].floor() as i32;
+            }
+        }
+        #[allow(clippy::cast_sign_loss)]
+        let local_index = (index[2] * self.block_size * self.block_size
+            + index[1] * self.block_size
+            + index[0]) as usize;
+        debug_assert!(local_index < self.block_voxels());
+        Some((key, local_index))
+    }
+
+    /// Block key and within-block continuous voxel coordinates of `world`.
+    ///
+    /// The local coordinates are `[0, block_size)` per axis and keep the
+    /// fractional offset that the control-grid and trilinear samplers need.
+    #[must_use]
+    pub fn world_to_block_and_continuous_local(
+        &self,
+        world: [f32; 3],
+    ) -> Option<([i32; 3], [f32; 3])> {
         let continuous = self.world_to_continuous_voxel(world);
         let extents = [self.grid[2], self.grid[1], self.grid[0]];
         let mut key = [0_i32; 3];
-        let mut local = [0_i32; 3];
+        let mut local = [0.0_f32; 3];
         for axis in 0..3 {
             let floored = continuous[axis].floor();
             if !(floored >= 0.0 && floored < extents[axis] as f32) {
@@ -99,17 +153,12 @@ impl VoxelGeometry {
             let index = floored as i32;
             let block = index.div_euclid(self.block_size);
             key[axis] = block - self.block_offset[axis];
-            local[axis] = index - block * self.block_size;
+            local[axis] = continuous[axis] - (block * self.block_size) as f32;
         }
         if !is_valid_block_coord(key) {
             return None;
         }
-        #[allow(clippy::cast_sign_loss)]
-        let local_index = (local[2] * self.block_size * self.block_size
-            + local[1] * self.block_size
-            + local[0]) as usize;
-        debug_assert!(local_index < self.block_voxels());
-        Some((key, local_index))
+        Some((key, local))
     }
 
     /// World coordinate of local voxel `local` inside the block addressed by `key`.
