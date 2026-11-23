@@ -1431,6 +1431,7 @@ dependencies = [
  "cubecl-metal",
  "cubecl-wgpu",
  "cudarc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
