@@ -607,9 +607,6 @@ fn core_conformance_capability_matrix_covers_every_backend() {
         owners,
         vec![
             ("timeopt_interior_point", "host"),
-            ("tsdf_integrate", "T45"),
-            ("esdf_jfa", "T45"),
-            ("marching_cubes", "T45"),
             ("dispatch_graph", "T46"),
         ],
         "the uncovered families keep their plan owners"

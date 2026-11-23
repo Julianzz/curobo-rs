@@ -40,11 +40,23 @@ pub struct KernelParams {
     pub samples: usize,
     /// Uniform time-opt intervals `G`.
     pub intervals: usize,
+    /// Mapping image width or lattice count on the slowest axis `W`.
+    pub width: usize,
+    /// Mapping image height or lattice count on the middle axis `H`.
+    pub height: usize,
+    /// Mapping lattice count on the fastest axis `D`.
+    pub depth: usize,
+    /// Hash-table capacity `C`.
+    pub capacity: usize,
+    /// Voxels, pixels, cubes, or rays the mapper launch covers `V`.
+    pub voxels: usize,
+    /// Distinct block coordinates `N`.
+    pub blocks: usize,
 }
 
 impl KernelParams {
     /// Element count of the encoded buffer.
-    pub const SLOTS: usize = 11;
+    pub const SLOTS: usize = 17;
 
     /// Encodes the extents in binding order.
     pub fn encode(self) -> [f32; Self::SLOTS] {
@@ -60,6 +72,12 @@ impl KernelParams {
             self.controls as f32,
             self.samples as f32,
             self.intervals as f32,
+            self.width as f32,
+            self.height as f32,
+            self.depth as f32,
+            self.capacity as f32,
+            self.voxels as f32,
+            self.blocks as f32,
         ]
     }
 
@@ -94,6 +112,12 @@ impl KernelParams {
             controls: slot(8)?,
             samples: slot(9)?,
             intervals: slot(10)?,
+            width: slot(11)?,
+            height: slot(12)?,
+            depth: slot(13)?,
+            capacity: slot(14)?,
+            voxels: slot(15)?,
+            blocks: slot(16)?,
         })
     }
 }
@@ -116,6 +140,9 @@ pub enum Subsystem {
     /// Cubic B-spline evaluation, seed fitting, time-opt reductions, and dense
     /// trajectory interpolation.
     Trajectory,
+    /// Block-sparse mapping: hashing and allocation, TSDF and LiDAR fusion,
+    /// JFA/ESDF fields, sparse extraction, marching cubes, and raycasting.
+    Mapper,
 }
 
 impl Subsystem {
@@ -129,6 +156,7 @@ impl Subsystem {
             Subsystem::Optimizer => "optimizer",
             Subsystem::Solver => "solver",
             Subsystem::Trajectory => "trajectory",
+            Subsystem::Mapper => "mapper",
         }
     }
 }
@@ -186,6 +214,35 @@ pub enum CoreKernel {
     /// Dense physical-time interpolation of a spline:
     /// `trajectory_interpolation_warp.py`.
     TrajectoryInterpolate,
+    /// Spatial hash of block coordinates and the collision depth of each key:
+    /// `builder_hash.spatial_hash`.
+    MapperHashProbe,
+    /// Deterministic block-table allocation with linear probing, pool reuse, and
+    /// a capacity report: `builder_hash.hash_insert`.
+    MapperHashAllocate,
+    /// One camera frame fused into per-voxel TSDF sums: `wp_tsdf_integrate`.
+    MapperTsdfIntegrate,
+    /// One LiDAR range image fused into per-voxel TSDF sums:
+    /// `wp_tsdf_integrate` (range-image path).
+    MapperLidarIntegrate,
+    /// ESDF site seeds from an observed TSDF band: `seed_esdf_sites_gather_kernel`.
+    MapperEsdfSiteInit,
+    /// One jump-flooding propagation pass at step `2^k`:
+    /// `esdf/kernel/wp_jfa.py`.
+    MapperEsdfJfaPass,
+    /// Distance and sign of the nearest site: `compute_esdf_from_min_tsdf_kernel`.
+    MapperEsdfResolve,
+    /// One separable `[1, 2, 1]` Gaussian pass over the ESDF field:
+    /// `smooth_esdf`.
+    MapperEsdfSmoothAxis,
+    /// Order-preserving sparse compaction of a per-voxel selection:
+    /// `wp_mc_filter.py`.
+    MapperExtractCompact,
+    /// Marching-cubes isosurface of one dense cube lattice:
+    /// `mesh_extractor.py` and `wp_mc_common.py`.
+    MapperMarchingCubes,
+    /// First TSDF zero crossing along a ray: `wp_raycast_pose_refine.py`.
+    MapperRaycast,
 }
 
 impl CoreKernel {
@@ -215,6 +272,21 @@ impl CoreKernel {
         CoreKernel::TrajectoryInterpolate,
     ];
 
+    /// Every mapper kernel from T45, in catalogue order.
+    pub const MAPPER: [CoreKernel; 11] = [
+        CoreKernel::MapperHashProbe,
+        CoreKernel::MapperHashAllocate,
+        CoreKernel::MapperTsdfIntegrate,
+        CoreKernel::MapperLidarIntegrate,
+        CoreKernel::MapperEsdfSiteInit,
+        CoreKernel::MapperEsdfJfaPass,
+        CoreKernel::MapperEsdfResolve,
+        CoreKernel::MapperEsdfSmoothAxis,
+        CoreKernel::MapperExtractCompact,
+        CoreKernel::MapperMarchingCubes,
+        CoreKernel::MapperRaycast,
+    ];
+
     /// Stable registration key.
     pub const fn key(self) -> KernelKey {
         KernelKey::new(match self {
@@ -236,6 +308,17 @@ impl CoreKernel {
             CoreKernel::TrajectoryTimeOptDuration => "trajectory.timeopt_duration",
             CoreKernel::TrajectoryTimeOptProgress => "trajectory.timeopt_progress",
             CoreKernel::TrajectoryInterpolate => "trajectory.interpolate",
+            CoreKernel::MapperHashProbe => "mapper.hash_probe",
+            CoreKernel::MapperHashAllocate => "mapper.hash_allocate",
+            CoreKernel::MapperTsdfIntegrate => "mapper.tsdf_integrate",
+            CoreKernel::MapperLidarIntegrate => "mapper.lidar_integrate",
+            CoreKernel::MapperEsdfSiteInit => "mapper.esdf_site_init",
+            CoreKernel::MapperEsdfJfaPass => "mapper.esdf_jfa_pass",
+            CoreKernel::MapperEsdfResolve => "mapper.esdf_resolve",
+            CoreKernel::MapperEsdfSmoothAxis => "mapper.esdf_smooth_axis",
+            CoreKernel::MapperExtractCompact => "mapper.extract_compact",
+            CoreKernel::MapperMarchingCubes => "mapper.marching_cubes",
+            CoreKernel::MapperRaycast => "mapper.raycast",
         })
     }
 
@@ -258,6 +341,17 @@ impl CoreKernel {
             | CoreKernel::TrajectoryTimeOptDuration
             | CoreKernel::TrajectoryTimeOptProgress
             | CoreKernel::TrajectoryInterpolate => Subsystem::Trajectory,
+            CoreKernel::MapperHashProbe
+            | CoreKernel::MapperHashAllocate
+            | CoreKernel::MapperTsdfIntegrate
+            | CoreKernel::MapperLidarIntegrate
+            | CoreKernel::MapperEsdfSiteInit
+            | CoreKernel::MapperEsdfJfaPass
+            | CoreKernel::MapperEsdfResolve
+            | CoreKernel::MapperEsdfSmoothAxis
+            | CoreKernel::MapperExtractCompact
+            | CoreKernel::MapperMarchingCubes
+            | CoreKernel::MapperRaycast => Subsystem::Mapper,
         }
     }
 
@@ -274,6 +368,12 @@ impl CoreKernel {
             | CoreKernel::TrajectorySeedResample
             | CoreKernel::TrajectorySeedRequiredDt
             | CoreKernel::TrajectoryTimeOptDuration => {
+                CapabilitySet::of(&[Capability::KernelLaunch, Capability::SharedMemory])
+            }
+            // The compaction kernel scans its selection in one workgroup, so it
+            // needs workgroup shared memory. Every other mapper kernel owns
+            // disjoint output elements and needs no device feature.
+            CoreKernel::MapperExtractCompact => {
                 CapabilitySet::of(&[Capability::KernelLaunch, Capability::SharedMemory])
             }
             _ => CapabilitySet::of(&[Capability::KernelLaunch]),
@@ -294,6 +394,7 @@ impl CoreKernel {
             CoreKernel::TrajectoryTimeOptDuration => {
                 reduction_block(shape.intervals * QUADRATURE_NODES)
             }
+            CoreKernel::MapperExtractCompact => COMPACT_CAPACITY,
             _ => 1,
         }
     }
@@ -301,6 +402,14 @@ impl CoreKernel {
 
 /// Depth of the `alpha` scratch the two-loop kernel keeps in shared memory.
 pub const LBFGS_ALPHA_CAPACITY: usize = 32;
+
+/// Workgroup width of the sparse compaction scan, and the largest selection it
+/// compacts in one launch.
+///
+/// The scan is a shared-memory Hillis-Steele prefix over this many lanes, the
+/// portable form the T2 spike measured on every backend; a selection wider than
+/// this is a shape error rather than a silent truncation.
+pub const COMPACT_CAPACITY: usize = 64;
 
 /// Power-of-two shared-memory block for a reduction, capped at one warp.
 pub(crate) const fn reduction_block(width: usize) -> usize {
@@ -336,21 +445,6 @@ pub const fn uncovered_kernels() -> &'static [UncoveredKernel] {
             name: "timeopt_interior_point",
             subsystem: Subsystem::Trajectory,
             owner: "host",
-        },
-        UncoveredKernel {
-            name: "tsdf_integrate",
-            subsystem: Subsystem::Collision,
-            owner: "T45",
-        },
-        UncoveredKernel {
-            name: "esdf_jfa",
-            subsystem: Subsystem::Collision,
-            owner: "T45",
-        },
-        UncoveredKernel {
-            name: "marching_cubes",
-            subsystem: Subsystem::Collision,
-            owner: "T45",
         },
         UncoveredKernel {
             name: "dispatch_graph",

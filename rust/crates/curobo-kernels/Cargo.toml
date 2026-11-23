@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 curobo-gpu.workspace = true
+curobo-perception.workspace = true
 curobo-trajectory.workspace = true
 curobo-types.workspace = true
 cubecl.workspace = true

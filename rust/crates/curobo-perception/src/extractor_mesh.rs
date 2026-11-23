@@ -62,7 +62,7 @@ pub const TRIANGLE_RELATIVE_AREA_EPSILON: f32 = 1.0e-6;
 pub const UNCOLORED_VERTEX: [u8; 3] = [0, 0, 0];
 
 /// Edge endpoints as cube-corner pairs (standard marching-cubes numbering).
-const EDGE_CORNERS: [[usize; 2]; 12] = [
+pub const EDGE_CORNERS: [[usize; 2]; 12] = [
     [0, 1],
     [1, 2],
     [2, 3],
@@ -78,7 +78,7 @@ const EDGE_CORNERS: [[usize; 2]; 12] = [
 ];
 
 /// Cube corner offsets in `(x, y, z)` voxel steps.
-const CORNER_OFFSETS: [[i32; 3]; 8] = [
+pub const CORNER_OFFSETS: [[i32; 3]; 8] = [
     [0, 0, 0],
     [1, 0, 0],
     [1, 1, 0],
@@ -90,7 +90,7 @@ const CORNER_OFFSETS: [[i32; 3]; 8] = [
 ];
 
 /// Edge-crossing fraction guard (`|s0 - s1| < 1e-10`).
-const EDGE_PARALLEL_EPSILON: f32 = 1.0e-10;
+pub const EDGE_PARALLEL_EPSILON: f32 = 1.0e-10;
 /// Refinement stop when the vertex already sits on the isosurface.
 const REFINE_ZERO_EPSILON: f32 = 1.0e-6;
 /// Refinement stop when the sample is unobserved (the Python `100.0` gate).
@@ -797,7 +797,7 @@ fn unit_normal(gradient: Option<[f32; 3]>) -> [f32; 3] {
 
 /// Per-configuration triangle list: five triangles of three edge indices,
 /// padded with `-1` (Python `TRIANGLE_TABLE`).
-const TRIANGLE_TABLE: [[i8; 16]; 256] = [
+pub const TRIANGLE_TABLE: [[i8; 16]; 256] = [
     [
         -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
     ],
@@ -1061,7 +1061,7 @@ const TRIANGLE_TABLE: [[i8; 16]; 256] = [
 ];
 
 /// Triangles emitted per cube configuration (Python `NUM_TRIANGLES_TABLE`).
-const TRIANGLE_COUNTS: [u8; 256] = [
+pub const TRIANGLE_COUNTS: [u8; 256] = [
     0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 2, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 3,
     1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 3, 2, 3, 3, 2, 3, 4, 4, 3, 3, 4, 4, 3, 4, 5, 5, 2,
     1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 3, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 4,

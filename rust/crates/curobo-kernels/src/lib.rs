@@ -36,9 +36,12 @@
 //!
 //! # Escape hatches
 //!
-//! No kernel needs one: every kernel is portable CubeCL, no direct CUDA kernel
-//! exists, and no hand-written WGSL or MSL exists. The policy and the
-//! per-platform fallback rules are in `ESCAPE_HATCH.md`.
+//! No kernel needs an escape hatch: every kernel — the core, trajectory, and
+//! mapper families — is portable CubeCL, no direct CUDA kernel exists, and no
+//! hand-written WGSL or MSL exists. The T2 spike measured the two primitives the
+//! mapper family was expected to need, mesh BVH traversal and sparse compaction,
+//! as portable, so neither is on a direct-backend path. The policy and the
+//! per-platform rules are in `ESCAPE_HATCH.md`.
 
 #![warn(missing_docs)]
 // Only the launch helper needs `unsafe`: CubeCL 0.11.4 takes buffer lengths
@@ -49,15 +52,17 @@ pub mod cpu;
 mod device;
 pub mod fixtures;
 mod gpu;
+pub mod mapper;
 pub mod reference;
 pub mod trajectory;
 
 pub use catalog::{
-    CoreKernel, KernelParams, Subsystem, Support, UncoveredKernel, capability_matrix,
-    uncovered_kernels,
+    COMPACT_CAPACITY, CoreKernel, KernelParams, Subsystem, Support, UncoveredKernel,
+    capability_matrix, uncovered_kernels,
 };
 pub use cpu::{KernelTiming, Outputs, run_reference, time_reference};
 pub use device::{KernelClient, client_for};
 pub use fixtures::{CoreShape, Fixture, FixtureBuffer, PARAM_COUNT, fixtures};
 pub use gpu::KernelError;
+pub use mapper::{HashAllocation, hash_allocation, mapper_fixtures};
 pub use trajectory::{TrajectoryPlan, TrajectoryShape, trajectory_fixtures, trajectory_shape};

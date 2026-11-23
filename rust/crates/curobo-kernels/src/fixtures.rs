@@ -4,9 +4,11 @@
 //! Fixed-shape conformance fixtures: one per core kernel, shared by the native
 //! CPU reference run, the portable device run, and the timing table.
 
-use curobo_gpu::{Access, BindingSpec, KernelSpec, WorkShape};
+use curobo_gpu::{
+    Access, BackendKind, BindingSpec, DeviceProperties, GpuError, KernelSpec, WorkShape,
+};
 
-use crate::catalog::{CoreKernel, KernelParams, LBFGS_ALPHA_CAPACITY};
+use crate::catalog::{CoreKernel, KernelParams, LBFGS_ALPHA_CAPACITY, backend_capabilities};
 use crate::reference;
 
 /// Element count of the leading `params` binding every kernel declares.
@@ -33,6 +35,18 @@ pub struct CoreShape {
     pub samples: usize,
     /// Uniform time-opt intervals of a trajectory kernel.
     pub intervals: usize,
+    /// Mapping image width or lattice count on the slowest axis.
+    pub width: usize,
+    /// Mapping image height or lattice count on the middle axis.
+    pub height: usize,
+    /// Mapping lattice count on the fastest axis.
+    pub depth: usize,
+    /// Hash-table capacity.
+    pub capacity: usize,
+    /// Voxels, pixels, cubes, or rays the mapper launch covers.
+    pub voxels: usize,
+    /// Distinct block coordinates.
+    pub blocks: usize,
 }
 
 impl CoreShape {
@@ -55,6 +69,12 @@ impl CoreShape {
             controls: 0,
             samples: 0,
             intervals: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            capacity: 0,
+            voxels: 0,
+            blocks: 0,
         }
     }
 
@@ -76,6 +96,49 @@ impl CoreShape {
             controls,
             samples,
             intervals,
+            width: 0,
+            height: 0,
+            depth: 0,
+            capacity: 0,
+            voxels: 0,
+            blocks: 0,
+        }
+    }
+
+    /// Builds the extents of one mapper kernel fixture.
+    ///
+    /// `items` is the launch grid: one work item per voxel, pixel, cube, or ray.
+    /// `voxels` is the element count of a field the kernel indexes, which differs
+    /// from `items` for a kernel that owns one workgroup and scans the field
+    /// itself. `width`, `height`, and `depth` describe the mapping lattice or the
+    /// image the kernel indexes; `capacity` is the hash-table slot count and
+    /// `blocks` the number of block keys the hash kernels receive.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn mapper(
+        items: usize,
+        voxels: usize,
+        width: usize,
+        height: usize,
+        depth: usize,
+        capacity: usize,
+        blocks: usize,
+    ) -> Self {
+        Self {
+            batch: items,
+            dof: 0,
+            links: 0,
+            spheres: 0,
+            pairs: 0,
+            history: 0,
+            controls: 0,
+            samples: 0,
+            intervals: 0,
+            width,
+            height,
+            depth,
+            capacity,
+            voxels,
+            blocks,
         }
     }
 
@@ -92,6 +155,12 @@ impl CoreShape {
             controls: self.controls,
             samples: self.samples,
             intervals: self.intervals,
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            capacity: self.capacity,
+            voxels: self.voxels,
+            blocks: self.blocks,
         }
     }
 }
@@ -170,7 +239,7 @@ impl Fixture {
         self.buffers
             .iter()
             .enumerate()
-            .filter(|(_, buffer)| buffer.data.is_none())
+            .filter(|(_, buffer)| buffer.access == Access::Write)
             .map(|(index, _)| index)
     }
 
@@ -208,8 +277,41 @@ impl Fixture {
             CoreKernel::TrajectorySeedRequiredDt | CoreKernel::TrajectoryTimeOptDuration => {
                 self.workgroup_units() * size_of::<f32>()
             }
+            CoreKernel::MapperExtractCompact => crate::catalog::COMPACT_CAPACITY * size_of::<f32>(),
             _ => 0,
         }
+    }
+
+    /// Checks this fixture against one backend's declared capabilities and
+    /// limits before a launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::Capability`] when the adapter does not advertise a
+    /// capability the kernel declares, [`GpuError::Limit`] when the launch
+    /// exceeds a declared device limit, and [`GpuError::BackendUnavailable`] when
+    /// the adapter has no declared properties on this host. It never falls back
+    /// to another backend.
+    pub fn check_capabilities(&self, backend: BackendKind) -> Result<(), GpuError> {
+        let Some(properties) = DeviceProperties::declared(backend) else {
+            return Err(GpuError::BackendUnavailable { kind: backend });
+        };
+        let spec = self.spec();
+        if let Some(capability) =
+            backend_capabilities(backend).missing(spec.required_capabilities())
+        {
+            return Err(GpuError::Capability(curobo_gpu::CapabilityError::Missing {
+                backend,
+                capability,
+            }));
+        }
+        properties
+            .check(
+                spec.bindings().len(),
+                spec.work(),
+                spec.shared_bytes_requested(),
+            )
+            .map_err(GpuError::Capability)
     }
 
     /// Registration declaration for this fixture.
@@ -258,6 +360,20 @@ impl FixtureBuilder {
         self.buffers.push(FixtureBuffer {
             name,
             access: Access::Write,
+            count,
+            data: None,
+        });
+        self
+    }
+
+    /// Adds a read-write scratch binding of `count` zeroed elements.
+    ///
+    /// A scratch binding is uploaded zeroed, written by the kernel, and never
+    /// read back, so it is neither an input nor an output of the launch.
+    pub fn scratch(mut self, name: &'static str, count: usize) -> Self {
+        self.buffers.push(FixtureBuffer {
+            name,
+            access: Access::ReadWrite,
             count,
             data: None,
         });

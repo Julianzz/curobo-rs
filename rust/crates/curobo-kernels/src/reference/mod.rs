@@ -17,6 +17,7 @@ pub mod collision;
 pub mod cost;
 pub mod dynamics;
 pub mod kinematics;
+pub mod mapper;
 pub mod math;
 pub mod optimizer;
 pub mod solver;
@@ -47,6 +48,17 @@ pub fn reference_for(kernel: CoreKernel) -> Option<ReferenceKernel> {
         CoreKernel::TrajectoryTimeOptDuration => trajectory::timeopt_duration,
         CoreKernel::TrajectoryTimeOptProgress => trajectory::timeopt_progress,
         CoreKernel::TrajectoryInterpolate => trajectory::interpolate,
+        CoreKernel::MapperHashProbe => mapper::hash_probe,
+        CoreKernel::MapperHashAllocate => mapper::hash_allocate,
+        CoreKernel::MapperTsdfIntegrate => mapper::tsdf_integrate,
+        CoreKernel::MapperLidarIntegrate => mapper::lidar_integrate,
+        CoreKernel::MapperEsdfSiteInit => mapper::esdf_site_init,
+        CoreKernel::MapperEsdfJfaPass => mapper::esdf_jfa_pass,
+        CoreKernel::MapperEsdfResolve => mapper::esdf_resolve,
+        CoreKernel::MapperEsdfSmoothAxis => mapper::esdf_smooth_axis,
+        CoreKernel::MapperExtractCompact => mapper::extract_compact,
+        CoreKernel::MapperMarchingCubes => mapper::marching_cubes,
+        CoreKernel::MapperRaycast => mapper::raycast,
     })
 }
 

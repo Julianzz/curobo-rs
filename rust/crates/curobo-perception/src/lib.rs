@@ -50,8 +50,11 @@ pub use depth::{DepthFilter, FilterDepthConfig, FilteredDepth};
 pub use detector_pose::{PoseDetection, PoseDetector, PoseDetectorConfig};
 pub use error::{MapperError, MapperResult, PerceptionError, Result};
 pub use extractor_mesh::{
-    MAX_MESH_REFINE_ITERATIONS, MeshExtractionConfig, MeshExtractionStats, MeshExtractionWorkspace,
-    MeshView, TRIANGLE_RELATIVE_AREA_EPSILON, UNCOLORED_VERTEX, extract_mesh, extract_mesh_block,
+    CORNER_OFFSETS as MC_CORNER_OFFSETS, EDGE_CORNERS as MC_EDGE_CORNERS,
+    EDGE_PARALLEL_EPSILON as MC_EDGE_PARALLEL_EPSILON, MAX_MESH_REFINE_ITERATIONS,
+    MeshExtractionConfig, MeshExtractionStats, MeshExtractionWorkspace, MeshView,
+    TRIANGLE_COUNTS as MC_TRIANGLE_COUNTS, TRIANGLE_RELATIVE_AREA_EPSILON,
+    TRIANGLE_TABLE as MC_TRIANGLE_TABLE, UNCOLORED_VERTEX, extract_mesh, extract_mesh_block,
     filter_triangles,
 };
 pub use extractor_voxels::{

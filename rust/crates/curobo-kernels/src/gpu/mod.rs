@@ -23,6 +23,7 @@ mod cost;
 mod dynamics;
 mod kinematics;
 pub(crate) mod launch;
+mod mapper;
 mod math;
 mod optimizer;
 mod solver;
@@ -79,6 +80,24 @@ pub enum KernelError {
         binding: &'static str,
         /// Index of the first non-finite value.
         index: usize,
+    },
+    /// A mapper hash table could not place every requested block.
+    #[error(
+        "mapper hash {reason} ran out after {allocated} blocks; {failures} keys were not placed"
+    )]
+    HashCapacity {
+        /// Capacity that ran out: `"pool"` or `"probe chain"`.
+        reason: &'static str,
+        /// Blocks the table held when the launch finished.
+        allocated: usize,
+        /// Keys the launch could not place.
+        failures: usize,
+    },
+    /// A mapper result binding is missing or shorter than the kernel contract.
+    #[error("mapper output {what} is missing or short")]
+    MapperShape {
+        /// Output that could not be decoded.
+        what: &'static str,
     },
 }
 
@@ -338,6 +357,127 @@ pub(crate) fn run_on_client(client: &Client, fixture: &Fixture) -> Result<Output
             arg(16),
             block,
             fixture.shape().intervals,
+        ),
+        CoreKernel::MapperHashProbe => mapper::hash_probe::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+        ),
+        CoreKernel::MapperHashAllocate => mapper::hash_allocate::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+        ),
+        CoreKernel::MapperTsdfIntegrate => mapper::tsdf_integrate::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+        ),
+        CoreKernel::MapperLidarIntegrate => mapper::lidar_integrate::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+        ),
+        CoreKernel::MapperEsdfSiteInit => mapper::esdf_site_init::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+        ),
+        CoreKernel::MapperEsdfJfaPass => mapper::esdf_jfa_pass::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+        ),
+        CoreKernel::MapperEsdfResolve => mapper::esdf_resolve::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+        ),
+        CoreKernel::MapperEsdfSmoothAxis => mapper::esdf_smooth_axis::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+        ),
+        CoreKernel::MapperExtractCompact => mapper::extract_compact::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            crate::catalog::COMPACT_CAPACITY,
+            rounds,
+        ),
+        CoreKernel::MapperMarchingCubes => mapper::marching_cubes::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+        ),
+        CoreKernel::MapperRaycast => mapper::raycast::launch(
+            client,
+            CubeCount::new_1d(grid),
+            CubeDim::new_1d(units),
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
         ),
     }
 

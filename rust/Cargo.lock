@@ -1468,6 +1468,7 @@ dependencies = [
  "curobo-kinematics",
  "curobo-optim",
  "curobo-parity",
+ "curobo-perception",
  "curobo-trajectory",
  "curobo-types",
  "thiserror 2.0.21",
