@@ -53,7 +53,7 @@ pub use component::{
 };
 pub use cspace::{
     CSpaceCostCfg, CSpaceCostType, CSpaceDistCost, CSpaceDistCostCfg, PositionCSpaceCost,
-    PositionCSpaceInputs, StateCSpaceCost, StateCSpaceInputs,
+    PositionCSpaceInputs, PositionCSpaceWorkspace, StateCSpaceCost, StateCSpaceInputs,
 };
 pub use error::CostError;
 pub use joint_limits::JointLimits;

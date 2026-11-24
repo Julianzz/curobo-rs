@@ -56,6 +56,75 @@ impl KinematicsState {
     pub fn horizon(&self) -> usize {
         self.link_poses.position().shape()[1]
     }
+
+    /// Resize an allocated state for a new `[batch, horizon]` grid.
+    pub fn resize(&mut self, batch: usize, horizon: usize) -> Result<(), TypeError> {
+        let links = self.link_poses.position().shape()[2];
+        let tools = self.tool_poses.position().shape()[2];
+        let spheres = self.robot_spheres.shape()[2];
+        let dof = self.tool_jacobians.shape()[4];
+        self.link_poses
+            .position_mut()
+            .resize(&[batch, horizon, links, 3], 0.0)?;
+        self.link_poses
+            .quaternion_mut()
+            .resize(&[batch, horizon, links, 4], 0.0)?;
+        self.tool_poses
+            .position_mut()
+            .resize(&[batch, horizon, tools, 3], 0.0)?;
+        self.tool_poses
+            .quaternion_mut()
+            .resize(&[batch, horizon, tools, 4], 0.0)?;
+        self.tool_jacobians
+            .resize(&[batch, horizon, tools, 6, dof], 0.0)?;
+        self.robot_spheres
+            .resize(&[batch, horizon, spheres, 4], 0.0)?;
+        Ok(())
+    }
+
+    fn allocate(
+        batch: usize,
+        horizon: usize,
+        links: usize,
+        tools: usize,
+        spheres: usize,
+        dof: usize,
+        tool_frames: &[String],
+    ) -> Result<Self, TypeError> {
+        let link_poses = Pose::new(
+            Tensor::zeros(&[batch, horizon, links, 3])?,
+            Tensor::zeros(&[batch, horizon, links, 4])?,
+        )?;
+        let tool_poses = ToolPose::new(
+            tool_frames.to_vec(),
+            Tensor::zeros(&[batch, horizon, tools, 3])?,
+            Tensor::zeros(&[batch, horizon, tools, 4])?,
+        )?;
+        Ok(Self {
+            link_poses,
+            tool_poses,
+            tool_jacobians: Tensor::zeros(&[batch, horizon, tools, 6, dof])?,
+            robot_spheres: Tensor::zeros(&[batch, horizon, spheres, 4])?,
+        })
+    }
+}
+
+/// Reusable scratch storage for one fused forward-kinematics pass.
+///
+/// Construct this once from a [`Kinematics`] and pass it to
+/// [`Kinematics::forward_into`] so steady-state requests do not allocate.
+#[derive(Debug)]
+pub struct KinematicsWorkspace {
+    transforms: Vec<Se3>,
+}
+
+impl KinematicsWorkspace {
+    /// Reserve link-transform storage for `kinematics`.
+    pub fn new(kinematics: &Kinematics) -> Self {
+        Self {
+            transforms: Vec::with_capacity(kinematics.num_links()),
+        }
+    }
 }
 
 /// CPU implementation of the fused cuRobo forward-kinematics pass.
@@ -160,62 +229,123 @@ impl Kinematics {
     /// when a scaled coordinate overflows.
     pub fn forward(&self, joint_state: &JointState) -> Result<KinematicsState, TypeError> {
         let (batch, horizon, position) = self.sample_grid(joint_state)?;
+        let mut state = self.allocate_state(batch, horizon)?;
+        let mut workspace = KinematicsWorkspace::new(self);
+        self.forward_grid(&mut state, &mut workspace, batch, horizon, position)?;
+        Ok(state)
+    }
+
+    /// Allocate one output state for a fixed `[batch, horizon]` grid.
+    ///
+    /// Keep the state and a matching [`KinematicsWorkspace`] across requests.
+    pub fn allocate_state(
+        &self,
+        batch: usize,
+        horizon: usize,
+    ) -> Result<KinematicsState, TypeError> {
+        KinematicsState::allocate(
+            batch,
+            horizon,
+            self.links.len(),
+            self.tool_links.len(),
+            self.model.spheres().len(),
+            self.dof(),
+            &self.tool_frames,
+        )
+    }
+
+    /// Evaluate into preallocated output and scratch storage.
+    ///
+    /// The state's batch and horizon must match `joint_state`; no heap
+    /// allocation happens on this path.
+    pub fn forward_into(
+        &self,
+        state: &mut KinematicsState,
+        workspace: &mut KinematicsWorkspace,
+        joint_state: &JointState,
+    ) -> Result<(), TypeError> {
+        let (batch, horizon, position) = self.sample_grid(joint_state)?;
+        if state.batch_size() != batch || state.horizon() != horizon {
+            return Err(ShapeError::Mismatch {
+                what: "kinematics state",
+                expected: vec![batch, horizon],
+                got: vec![state.batch_size(), state.horizon()],
+            }
+            .into());
+        }
+        self.forward_grid(state, workspace, batch, horizon, position)
+    }
+
+    fn forward_grid(
+        &self,
+        state: &mut KinematicsState,
+        workspace: &mut KinematicsWorkspace,
+        batch: usize,
+        horizon: usize,
+        position: &[f32],
+    ) -> Result<(), TypeError> {
         let dof = self.dof();
         let links = self.links.len();
         let tools = self.tool_links.len();
         let spheres = self.model.spheres().len();
         let samples = batch * horizon;
+        if workspace.transforms.capacity() < links {
+            workspace
+                .transforms
+                .reserve_exact(links - workspace.transforms.capacity());
+        }
 
-        let mut link_position = Vec::with_capacity(samples * links * 3);
-        let mut link_quaternion = Vec::with_capacity(samples * links * 4);
-        let mut jacobian = vec![0.0f32; samples * tools * 6 * dof];
-        let mut sphere_position = Vec::with_capacity(samples * spheres * 4);
-        let mut transforms: Vec<Se3> = Vec::with_capacity(links);
+        let KinematicsState {
+            link_poses,
+            tool_poses,
+            tool_jacobians,
+            robot_spheres,
+        } = state;
+        let (link_position, link_quaternion) = link_poses.data_mut();
+        let (tool_position, tool_quaternion) = tool_poses.data_mut();
+        let jacobian = tool_jacobians.data_mut();
+        let sphere_position = robot_spheres.data_mut();
 
         for sample in 0..samples {
             let configuration = &position[sample * dof..(sample + 1) * dof];
-            link_transforms(&self.links, configuration, &mut transforms)?;
-            for transform in &transforms {
-                link_position.extend_from_slice(&transform.translation().to_array());
-                link_quaternion.extend_from_slice(&transform.quaternion()?.to_array());
+            link_transforms(&self.links, configuration, &mut workspace.transforms)?;
+            for (link, transform) in workspace.transforms.iter().enumerate() {
+                let base = (sample * links + link) * 3;
+                link_position[base..base + 3].copy_from_slice(&transform.translation().to_array());
+                let base = (sample * links + link) * 4;
+                link_quaternion[base..base + 4]
+                    .copy_from_slice(&transform.quaternion()?.to_array());
             }
             for (tool, &link) in self.tool_links.iter().enumerate() {
-                let tool_position = transforms[link].translation();
+                let transform = &workspace.transforms[link];
+                let position_base = (sample * tools + tool) * 3;
+                tool_position[position_base..position_base + 3]
+                    .copy_from_slice(&transform.translation().to_array());
+                let quaternion_base = (sample * tools + tool) * 4;
+                tool_quaternion[quaternion_base..quaternion_base + 4]
+                    .copy_from_slice(&transform.quaternion()?.to_array());
+                let tool_translation = transform.translation();
                 for joint in 0..dof {
                     let column = jacobian_column(
                         &self.links,
-                        &transforms,
+                        &workspace.transforms,
                         &self.tool_joint_links[tool * dof + joint],
-                        tool_position,
+                        tool_translation,
                     );
                     for row in 0..6 {
                         jacobian[((sample * tools + tool) * 6 + row) * dof + joint] = column[row];
                     }
                 }
             }
-            for sphere in self.model.spheres() {
+            for (index, sphere) in self.model.spheres().iter().enumerate() {
                 let center = Vec3::from_array(sphere.center)?;
-                let world = transforms[sphere.link].transform_point(center);
-                sphere_position.extend_from_slice(&world.to_array());
-                sphere_position.push(sphere.radius);
+                let world = workspace.transforms[sphere.link].transform_point(center);
+                let base = (sample * spheres + index) * 4;
+                sphere_position[base..base + 3].copy_from_slice(&world.to_array());
+                sphere_position[base + 3] = sphere.radius;
             }
         }
-
-        let link_poses = Pose::new(
-            Tensor::new(&[batch, horizon, links, 3], link_position)?,
-            Tensor::new(&[batch, horizon, links, 4], link_quaternion)?,
-        )?;
-        let tool_poses = ToolPose::new(
-            self.tool_frames.clone(),
-            link_poses.position().gather(2, &self.tool_links)?,
-            link_poses.quaternion().gather(2, &self.tool_links)?,
-        )?;
-        Ok(KinematicsState {
-            link_poses,
-            tool_poses,
-            tool_jacobians: Tensor::new(&[batch, horizon, tools, 6, dof], jacobian)?,
-            robot_spheres: Tensor::new(&[batch, horizon, spheres, 4], sphere_position)?,
-        })
+        Ok(())
     }
 
     /// Validate the joint state and reduce it to `[batch, horizon, dof]`.

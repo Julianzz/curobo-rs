@@ -194,10 +194,73 @@ impl SceneCollisionCost {
         self.finish(self.discrete.distance(), self.discrete.gradient())
     }
 
+    /// Evaluate into a preallocated collision output.
+    pub fn forward_into(
+        &mut self,
+        output: &mut CostOutput,
+        scene: &Scene,
+        spheres: &Tensor,
+        dt: Option<f32>,
+    ) -> Result<(), CostError> {
+        let shape = spheres.shape();
+        if shape.len() != 4 || shape[3] != 4 {
+            return Err(CostError::Shape {
+                what: "scene_collision spheres",
+                expected: vec![shape[0], shape[1], shape[2], 4],
+                found: shape.to_vec(),
+            });
+        }
+        require_finite("scene_collision spheres", spheres)?;
+        if let Some(swept) = self.swept.as_mut() {
+            let dt = dt.ok_or_else(|| CostError::Invalid {
+                what: "scene_collision trajectory_dt",
+                detail: "the swept query needs a timestep".to_owned(),
+            })?;
+            swept.forward(scene, spheres, dt)?;
+            let distance = swept.distance();
+            let gradient = swept.gradient();
+            return Self::finish_into(self.cfg.base.convert_to_binary, output, distance, gradient);
+        }
+        self.discrete.forward(scene, spheres)?;
+        let distance = self.discrete.distance();
+        let gradient = self.discrete.gradient();
+        Self::finish_into(self.cfg.base.convert_to_binary, output, distance, gradient)
+    }
+
     fn finish(&self, distance: &Tensor, gradient: &Tensor) -> Result<CostOutput, CostError> {
         let shape = gradient.shape();
+        let mut output = CostOutput::zeros(&shape[..2], shape)?;
+        Self::finish_into(
+            self.cfg.base.convert_to_binary,
+            &mut output,
+            distance,
+            gradient,
+        )?;
+        Ok(output)
+    }
+
+    fn finish_into(
+        convert_to_binary: bool,
+        output: &mut CostOutput,
+        distance: &Tensor,
+        gradient: &Tensor,
+    ) -> Result<(), CostError> {
+        let shape = gradient.shape();
         let (batch, horizon) = (shape[0], shape[1]);
-        let mut value = vec![0.0f32; batch * horizon];
+        if output.value.shape() != [batch, horizon]
+            || output
+                .gradient
+                .spheres
+                .as_ref()
+                .is_none_or(|value| value.shape() != shape)
+        {
+            return Err(CostError::Shape {
+                what: "scene_collision output",
+                expected: shape.to_vec(),
+                found: output.value.shape().to_vec(),
+            });
+        }
+        let value = output.value.data_mut();
         if distance.shape() == [batch, horizon] {
             value.copy_from_slice(distance.data());
         } else if distance.shape() == [batch, horizon, shape[2]] {
@@ -215,18 +278,22 @@ impl SceneCollisionCost {
                 found: distance.shape().to_vec(),
             });
         }
-        let output = CostOutput::new(
-            Tensor::new(&[batch, horizon], value)?,
-            CostGradient {
-                spheres: Some(gradient.clone()),
-                ..CostGradient::default()
-            },
-        );
-        Ok(if self.cfg.base.convert_to_binary {
-            output.into_binary()
-        } else {
-            output
-        })
+        output
+            .gradient
+            .spheres
+            .as_mut()
+            .expect("the output shape check installed a sphere gradient")
+            .data_mut()
+            .copy_from_slice(gradient.data());
+        if convert_to_binary {
+            for slot in value.iter_mut() {
+                *slot = slot.min(1.0);
+                if *slot > 0.0 {
+                    *slot += 1.0;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -407,6 +474,56 @@ impl SelfCollisionCost {
         } else {
             output
         })
+    }
+
+    /// Evaluate into a preallocated self-collision output.
+    pub fn forward_into(
+        &mut self,
+        output: &mut CostOutput,
+        spheres: &Tensor,
+    ) -> Result<(), CostError> {
+        let shape = spheres.shape();
+        if shape.len() != 4 || shape[3] != 4 {
+            return Err(CostError::Shape {
+                what: "self_collision spheres",
+                expected: vec![shape[0], shape[1], shape[2], 4],
+                found: shape.to_vec(),
+            });
+        }
+        require_finite("self_collision spheres", spheres)?;
+        self.query.forward(spheres)?;
+        let distance = self.query.distance();
+        let gradient = self.query.gradient();
+        if output.value.shape() != distance.shape()
+            || output
+                .gradient
+                .spheres
+                .as_ref()
+                .is_none_or(|value| value.shape() != gradient.shape())
+        {
+            return Err(CostError::Shape {
+                what: "self_collision output",
+                expected: distance.shape().to_vec(),
+                found: output.value.shape().to_vec(),
+            });
+        }
+        output.value.data_mut().copy_from_slice(distance.data());
+        output
+            .gradient
+            .spheres
+            .as_mut()
+            .expect("the output shape check installed a sphere gradient")
+            .data_mut()
+            .copy_from_slice(gradient.data());
+        if self.cfg.base.convert_to_binary {
+            for slot in output.value.data_mut() {
+                *slot = slot.min(1.0);
+                if *slot > 0.0 {
+                    *slot += 1.0;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

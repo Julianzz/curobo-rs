@@ -6,17 +6,18 @@
 use curobo_collision::Scene;
 use curobo_core::{Mat3, Quat, Vec3};
 use curobo_cost::{SceneCollisionCost, SelfCollisionCost};
-use curobo_kinematics::KinematicsState;
 use curobo_model::{CuroboJointType, KinematicsModel};
 use curobo_optim::{Objective, OptimError};
 use curobo_types::Tensor;
 
 use crate::geometry::angular_gradient;
 use crate::residual::PoseContext;
+use crate::solver::PoseWorkspace;
 
-struct Frame {
-    rotation: Mat3,
-    translation: Vec3,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Frame {
+    pub(crate) rotation: Mat3,
+    pub(crate) translation: Vec3,
 }
 
 /// Pose plus joint-limit plus scene/self collision objective of one problem.
@@ -30,6 +31,7 @@ pub(crate) struct CollisionAwareObjective<'a, 'b> {
     pub(crate) scene_collision: Option<&'b mut SceneCollisionCost>,
     pub(crate) self_collision: Option<&'b mut SelfCollisionCost>,
     pub(crate) sphere_columns: &'a [Vec<(usize, usize)>],
+    pub(crate) workspace: &'b mut PoseWorkspace,
 }
 
 impl Objective for CollisionAwareObjective<'_, '_> {
@@ -47,50 +49,57 @@ impl Objective for CollisionAwareObjective<'_, '_> {
             });
         }
         gradient.fill(0.0);
-        let state = self.pose.forward(position)?;
-        let mut cost = self.add_pose(&state, gradient)?;
+        self.pose.evaluate(self.workspace, position, self.problem)?;
+        let mut cost = self.add_pose(gradient)?;
         cost += self.add_joint_limits(position, gradient);
 
         let has_scene = self.scene.is_some() && self.scene_collision.is_some();
         let has_self = self.self_collision.is_some();
         if has_scene || has_self {
             let model = self.pose.kinematics.model();
-            let frames = link_frames(state.link_poses(), model.links().len())?;
+            let state = &self.workspace.state;
+            link_frames_into(
+                state.link_poses(),
+                model.links().len(),
+                &mut self.workspace.frames,
+            )?;
+            let frames = &self.workspace.frames;
             let spheres = state.robot_spheres();
             if let (Some(scene), Some(scene_collision)) =
                 (self.scene, self.scene_collision.as_deref_mut())
             {
-                let output = scene_collision.forward(scene, spheres, None).map_err(|_| {
-                    OptimError::Numerical {
+                scene_collision
+                    .forward_into(&mut self.workspace.scene_output, scene, spheres, None)
+                    .map_err(|_| OptimError::Numerical {
                         what: "ik scene collision query failed",
-                    }
-                })?;
+                    })?;
+                let output = &self.workspace.scene_output;
                 cost += output.value.data()[0];
                 if let Some(spheres_gradient) = output.gradient.spheres.as_ref() {
                     chain_spheres(
                         gradient,
                         spheres,
                         spheres_gradient,
-                        &frames,
+                        frames,
                         model,
                         self.sphere_columns,
                     )?;
                 }
             }
             if let Some(self_collision) = self.self_collision.as_deref_mut() {
-                let output =
-                    self_collision
-                        .forward(spheres)
-                        .map_err(|_| OptimError::Numerical {
-                            what: "ik self-collision query failed",
-                        })?;
+                self_collision
+                    .forward_into(&mut self.workspace.self_output, spheres)
+                    .map_err(|_| OptimError::Numerical {
+                        what: "ik self-collision query failed",
+                    })?;
+                let output = &self.workspace.self_output;
                 cost += output.value.data()[0];
                 if let Some(spheres_gradient) = output.gradient.spheres.as_ref() {
                     chain_spheres(
                         gradient,
                         spheres,
                         spheres_gradient,
-                        &frames,
+                        frames,
                         model,
                         self.sphere_columns,
                     )?;
@@ -109,15 +118,10 @@ impl Objective for CollisionAwareObjective<'_, '_> {
 }
 
 impl CollisionAwareObjective<'_, '_> {
-    fn add_pose(&self, state: &KinematicsState, gradient: &mut [f32]) -> Result<f32, OptimError> {
+    fn add_pose(&self, gradient: &mut [f32]) -> Result<f32, OptimError> {
         let dim = gradient.len();
-        let output = self
-            .pose
-            .cost
-            .forward(state.tool_poses(), self.pose.goals, &[self.problem], None)
-            .map_err(|_| OptimError::Numerical {
-                what: "ik pose cost rejected a forward-kinematics state",
-            })?;
+        let output = &self.workspace.tool_output;
+        let state = &self.workspace.state;
         let gradient_position =
             output
                 .output
@@ -189,7 +193,11 @@ impl CollisionAwareObjective<'_, '_> {
     }
 }
 
-fn link_frames(poses: &curobo_types::Pose, links: usize) -> Result<Vec<Frame>, OptimError> {
+fn link_frames_into(
+    poses: &curobo_types::Pose,
+    links: usize,
+    frames: &mut [Frame],
+) -> Result<(), OptimError> {
     let position = poses.position().data();
     let quaternion = poses.quaternion().data();
     if position.len() < links * 3 || quaternion.len() < links * 4 {
@@ -199,7 +207,13 @@ fn link_frames(poses: &curobo_types::Pose, links: usize) -> Result<Vec<Frame>, O
             found: position.len(),
         });
     }
-    let mut frames = Vec::with_capacity(links);
+    if frames.len() < links {
+        return Err(OptimError::Shape {
+            what: "ik link frame scratch",
+            expected: links,
+            found: frames.len(),
+        });
+    }
     for link in 0..links {
         let rotation = Quat::from_array([
             quaternion[link * 4],
@@ -219,12 +233,12 @@ fn link_frames(poses: &curobo_types::Pose, links: usize) -> Result<Vec<Frame>, O
         .map_err(|_| OptimError::Numerical {
             what: "ik link translation is not finite",
         })?;
-        frames.push(Frame {
+        frames[link] = Frame {
             rotation,
             translation,
-        });
+        };
     }
-    Ok(frames)
+    Ok(())
 }
 
 fn chain_spheres(
@@ -291,9 +305,14 @@ fn axis_and_kind(kind: CuroboJointType) -> (usize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::PoseWorkspace;
     use crate::test_support::{goal, two_link_kinematics};
     use curobo_collision::Cuboid;
-    use curobo_cost::{SceneCollisionCostCfg, ToolPoseCostCfg, ToolPoseCriteria};
+    use curobo_cost::{
+        CostOutput, SceneCollisionCostCfg, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput,
+    };
+    use curobo_kinematics::KinematicsWorkspace;
+    use curobo_types::JointState;
 
     #[test]
     fn ik_golden_collision_gradient_matches_finite_difference() {
@@ -331,6 +350,31 @@ mod tests {
             upper: &upper,
             joint_limit_weight: 0.0,
         };
+        let dof = kinematics.dof();
+        let links = kinematics.tool_frames().len();
+        let spheres = kinematics.num_spheres();
+        let mut workspace = PoseWorkspace {
+            joint_state: JointState::zeros(&[1, 1, dof], None).expect("the joint state builds"),
+            state: kinematics
+                .allocate_state(1, 1)
+                .expect("the FK state builds"),
+            kinematics: KinematicsWorkspace::new(&kinematics),
+            tool_output: ToolPoseOutput::zeros(1, 1, links).expect("the tool output builds"),
+            scene_output: CostOutput::zeros(&[1, 1], &[1, 1, spheres, 4])
+                .expect("the collision output builds"),
+            self_output: CostOutput::zeros(&[1, 1], &[1, 1, spheres, 4])
+                .expect("the collision output builds"),
+            targets: vec![0.0; links * 7],
+            steps: vec![1],
+            idxs_goal: vec![0],
+            frames: vec![
+                Frame {
+                    rotation: Mat3::IDENTITY,
+                    translation: Vec3::ZERO,
+                };
+                kinematics.model().links().len()
+            ],
+        };
         let mut objective = CollisionAwareObjective {
             pose: context,
             problem: 0,
@@ -341,6 +385,7 @@ mod tests {
             scene_collision: Some(&mut scene_collision),
             self_collision: None,
             sphere_columns: &sphere_columns,
+            workspace: &mut workspace,
         };
         let position = [0.6f32, -1.2];
         let mut gradient = vec![0.0f32; position.len()];

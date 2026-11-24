@@ -102,14 +102,17 @@ pub use error::OptimError;
 pub use evolution_strategies::EvolutionStrategies;
 pub use goal::{GoalBuffer, GoalInputs, GoalManager, GoalState, SolveSpec};
 pub use gradient_descent::{GradientDescent, GradientDescentConfig, GradientDescentResult};
-pub use lbfgs::{Lbfgs, LbfgsConfig, LbfgsHistory, LbfgsResult, LbfgsStep, MAX_HISTORY};
+pub use lbfgs::{
+    Lbfgs, LbfgsConfig, LbfgsHistory, LbfgsResult, LbfgsStep, LbfgsWorkspace, MAX_HISTORY,
+};
 pub use line_search::{
-    BacktrackingTestDouble, LineSearch, LineSearchConfig, LineSearchContext, LineSearchStatus,
-    LineSearchStep, LineSearchStrategy, LineSearchType, MAX_BACKTRACK_ROUNDS, Objective,
+    BacktrackingTestDouble, LineSearch, LineSearchConfig, LineSearchContext, LineSearchOutcome,
+    LineSearchStatus, LineSearchStep, LineSearchStrategy, LineSearchType, LineSearchWorkspace,
+    MAX_BACKTRACK_ROUNDS, Objective,
 };
 pub use lm::{
     LeastSquaresObjective, LevenbergMarquardt, LmCandidate, LmConfig, LmDecision, LmResult,
-    NormalEquations,
+    LmWorkspace, NormalEquations,
 };
 pub use mppi::Mppi;
 pub use multi_stage::{

@@ -50,6 +50,8 @@ pub use mpc::{
 };
 pub use result::IkResult;
 pub use solver::IkSolver;
-pub use trajopt::{SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptSolver};
+pub use trajopt::{
+    SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
+};
 
 pub use curobo_optim::{SeedInput, SeedWindow};

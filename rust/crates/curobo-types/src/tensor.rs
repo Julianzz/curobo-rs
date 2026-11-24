@@ -101,6 +101,20 @@ impl Tensor {
         &mut self.data
     }
 
+    /// Change the shape in place, filling new elements with `value`.
+    ///
+    /// Existing storage is reused when its capacity is sufficient.
+    pub fn resize(&mut self, shape: &[usize], value: f32) -> Result<(), ShapeError> {
+        let elements = element_count(shape).ok_or_else(|| ShapeError::Overflow {
+            what: "tensor resize",
+            shape: shape.to_vec(),
+        })?;
+        self.shape.clear();
+        self.shape.extend_from_slice(shape);
+        self.data.resize(elements, value);
+        Ok(())
+    }
+
     /// Consume the tensor and return its element buffer.
     pub fn into_data(self) -> Vec<f32> {
         self.data

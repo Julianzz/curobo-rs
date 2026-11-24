@@ -362,6 +362,69 @@ struct Probe {
     strong_wolfe: bool,
 }
 
+/// Reusable probe storage of one line search.
+#[derive(Debug)]
+pub struct LineSearchWorkspace {
+    probes: Vec<Probe>,
+    candidate: Vec<f32>,
+}
+
+impl LineSearchWorkspace {
+    /// Allocate scratch for `dim`-dimensional probes.
+    pub fn new(dim: usize, budget: usize) -> Result<Self, OptimError> {
+        if dim == 0 || budget == 0 {
+            return Err(OptimError::Shape {
+                what: "line search workspace",
+                expected: 1,
+                found: dim.min(budget),
+            });
+        }
+        Ok(Self {
+            probes: (0..budget)
+                .map(|_| Probe {
+                    alpha: 0.0,
+                    cost: 0.0,
+                    gradient: vec![0.0; dim],
+                    armijo: false,
+                    weak_wolfe: false,
+                    strong_wolfe: false,
+                })
+                .collect(),
+            candidate: vec![0.0; dim],
+        })
+    }
+
+    fn ensure(&mut self, dim: usize, budget: usize) {
+        if self.candidate.len() != dim {
+            self.candidate.resize(dim, 0.0);
+        }
+        if self.probes.len() < budget {
+            self.probes.resize_with(budget, || Probe {
+                alpha: 0.0,
+                cost: 0.0,
+                gradient: vec![0.0; dim],
+                armijo: false,
+                weak_wolfe: false,
+                strong_wolfe: false,
+            });
+        }
+        for probe in &mut self.probes {
+            probe.gradient.resize(dim, 0.0);
+        }
+    }
+}
+
+/// Result of a line search that writes its gradient into caller storage.
+#[derive(Debug, Clone, Copy)]
+pub struct LineSearchOutcome {
+    /// Accepted step length.
+    pub alpha: f32,
+    /// Cost at the accepted step.
+    pub cost: f32,
+    /// Acceptance status.
+    pub status: LineSearchStatus,
+}
+
 /// Production line-search strategy over a bounded positive probe fan.
 ///
 /// Probes are evaluated round by round: the configured scales in the first
@@ -445,6 +508,105 @@ impl LineSearchStrategy {
         Ok(probes)
     }
 
+    fn evaluate_probes_into(
+        &self,
+        objective: &mut dyn Objective,
+        context: LineSearchContext<'_>,
+        workspace: &mut LineSearchWorkspace,
+    ) -> Result<usize, OptimError> {
+        let dim = context.position.len();
+        let budget = self.probe_budget();
+        workspace.ensure(dim, budget);
+        let LineSearchWorkspace { probes, candidate } = &mut *workspace;
+        let mut used = 0;
+        let mut round_scale = 1.0f32;
+        for _round in 0..=self.config.backtrack_rounds {
+            for &scale in &self.config.scales {
+                let alpha = scale * round_scale;
+                for (value, (position, direction)) in candidate
+                    .iter_mut()
+                    .zip(context.position.iter().zip(context.direction.iter()))
+                {
+                    *value = position + alpha * direction;
+                }
+                let probe = &mut probes[used];
+                let cost = objective.value_and_gradient(candidate, &mut probe.gradient)?;
+                if !cost.is_finite() {
+                    return Err(OptimError::NonFinite {
+                        field: "line search candidate cost",
+                        value: cost,
+                    });
+                }
+                if let Some(&value) = probe.gradient.iter().find(|value| !value.is_finite()) {
+                    return Err(OptimError::NonFinite {
+                        field: "line search candidate gradient",
+                        value,
+                    });
+                }
+                let directional = probe
+                    .gradient
+                    .iter()
+                    .zip(context.direction.iter())
+                    .map(|(value, direction)| value * direction)
+                    .sum::<f32>();
+                probe.alpha = alpha;
+                probe.cost = cost;
+                probe.armijo = cost < context.cost
+                    && cost <= context.cost + self.config.c_1 * alpha * context.slope;
+                probe.weak_wolfe = directional >= self.config.c_2 * context.slope;
+                probe.strong_wolfe = directional.abs() <= self.config.c_2 * context.slope.abs();
+                used += 1;
+            }
+            round_scale *= self.config.backtrack_factor;
+        }
+        Ok(used)
+    }
+
+    fn largest_index_where(probes: &[Probe], predicate: impl Fn(&Probe) -> bool) -> Option<usize> {
+        probes
+            .iter()
+            .enumerate()
+            .filter(|(_, probe)| predicate(probe))
+            .max_by(|left, right| left.1.alpha.total_cmp(&right.1.alpha))
+            .map(|(index, _)| index)
+    }
+
+    fn cheapest_index(probes: &[Probe], baseline_cost: f32) -> Option<usize> {
+        probes
+            .iter()
+            .enumerate()
+            .filter(|(_, probe)| probe.cost < baseline_cost)
+            .min_by(|left, right| left.1.cost.total_cmp(&right.1.cost))
+            .map(|(index, _)| index)
+    }
+
+    fn select_index(&self, probes: &[Probe], context: LineSearchContext<'_>) -> Option<usize> {
+        let wolfe = |probe: &Probe| probe.armijo && probe.weak_wolfe;
+        let strong_wolfe = |probe: &Probe| probe.armijo && probe.strong_wolfe;
+        let armijo = |probe: &Probe| probe.armijo;
+        let approximate = || {
+            Self::largest_index_where(probes, wolfe)
+                .or_else(|| Self::largest_index_where(probes, armijo))
+        };
+        match self.config.strategy {
+            LineSearchType::Greedy => Self::cheapest_index(probes, context.cost),
+            LineSearchType::Armijo => Self::largest_index_where(probes, armijo),
+            LineSearchType::Wolfe => approximate(),
+            LineSearchType::StrongWolfe => Self::largest_index_where(probes, strong_wolfe),
+            LineSearchType::ApproxWolfe => approximate(),
+            LineSearchType::ApproxStrongWolfe => Self::largest_index_where(probes, strong_wolfe)
+                .or_else(|| Self::largest_index_where(probes, armijo)),
+        }
+    }
+
+    fn fallback_index(&self, probes: &[Probe], baseline_cost: f32) -> Option<usize> {
+        let index = self.config.scales.len().min(2).saturating_sub(1);
+        probes
+            .get(index)
+            .filter(|probe| probe.cost < baseline_cost)
+            .map(|_| index)
+    }
+
     fn largest_where(probes: &[Probe], predicate: impl Fn(&Probe) -> bool) -> Option<Probe> {
         probes
             .iter()
@@ -484,6 +646,65 @@ impl LineSearchStrategy {
             .get(index)
             .filter(|probe| probe.cost < baseline_cost)
             .cloned()
+    }
+
+    /// Search into reusable probe storage and write the selected gradient out.
+    pub fn search_into(
+        &mut self,
+        objective: &mut dyn Objective,
+        context: LineSearchContext<'_>,
+        workspace: &mut LineSearchWorkspace,
+        out_gradient: &mut [f32],
+    ) -> Result<LineSearchOutcome, OptimError> {
+        let dim = context.position.len();
+        if context.direction.len() != dim || out_gradient.len() != dim {
+            return Err(OptimError::Shape {
+                what: "line search buffers",
+                expected: dim,
+                found: context.direction.len().max(out_gradient.len()),
+            });
+        }
+        if !context.cost.is_finite() {
+            return Err(OptimError::NonFinite {
+                field: "line search cost",
+                value: context.cost,
+            });
+        }
+        if !context.slope.is_finite() {
+            return Err(OptimError::NonFinite {
+                field: "line search slope",
+                value: context.slope,
+            });
+        }
+        if context.slope >= 0.0 {
+            return Err(OptimError::Numerical {
+                what: "line search requires a descent direction",
+            });
+        }
+        let used = self.evaluate_probes_into(objective, context, workspace)?;
+        let probes = &workspace.probes[..used];
+        let selected = self
+            .select_index(probes, context)
+            .or_else(|| match self.config.strategy {
+                LineSearchType::ApproxWolfe | LineSearchType::ApproxStrongWolfe => {
+                    self.fallback_index(probes, context.cost)
+                }
+                _ => None,
+            });
+        match selected {
+            Some(index) => {
+                let probe = &probes[index];
+                out_gradient.copy_from_slice(&probe.gradient);
+                Ok(LineSearchOutcome {
+                    alpha: probe.alpha,
+                    cost: probe.cost,
+                    status: LineSearchStatus::Accepted,
+                })
+            }
+            None => Err(OptimError::LineSearch {
+                what: "line search exhausted its probe budget without an acceptable step",
+            }),
+        }
     }
 }
 

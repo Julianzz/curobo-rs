@@ -50,7 +50,7 @@ mod state_ops;
 
 pub use curobo_types::TypeError;
 pub use dynamics::{Dynamics, DynamicsError, InverseDynamicsGradients, LinkInertia};
-pub use kinematics::{Kinematics, KinematicsState};
+pub use kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
 pub use reducer::{JointReduction, ReducerError, reduce_dof};
 pub use spatial::{
     Matrix6, SpatialForce, SpatialMotion, accumulate_transformed_inertia, force_cross,

@@ -536,6 +536,59 @@ impl SeedManager {
         Ok(seeds)
     }
 
+    /// Prepare seeds into caller-owned buffers without allocating.
+    ///
+    /// The output is `[batch, num_seeds, action_dim]`. `provided`, when present,
+    /// holds one current-state seed per batch row and occupies the first seed
+    /// column; the remainder comes from the deterministic sampler window. The
+    /// returned value is that window's start index.
+    pub fn prepare_action_seeds_into(
+        &mut self,
+        out: &mut [f32],
+        scratch: &mut [f32],
+        batch_size: usize,
+        num_seeds: usize,
+        provided: Option<&[f32]>,
+    ) -> Result<usize, OptimError> {
+        if batch_size == 0 || num_seeds == 0 {
+            return Err(OptimError::Shape {
+                what: "seed request",
+                expected: 1,
+                found: batch_size.min(num_seeds),
+            });
+        }
+        if out.len() != batch_size * num_seeds * self.action_dim || scratch.len() < self.action_dim
+        {
+            return Err(OptimError::Shape {
+                what: "seed output",
+                expected: batch_size * num_seeds * self.action_dim,
+                found: out.len(),
+            });
+        }
+        let provided_count = usize::from(provided.is_some()).min(num_seeds);
+        let generated = num_seeds - provided_count;
+        let start = self.start_window(batch_size * generated)?;
+        for batch_index in 0..batch_size {
+            if let Some(values) = provided {
+                let base = (batch_index * num_seeds) * self.action_dim;
+                out[base..base + self.action_dim].copy_from_slice(
+                    &values[batch_index * self.action_dim..(batch_index + 1) * self.action_dim],
+                );
+            }
+            for seed_index in 0..generated {
+                self.sampler
+                    .uniform_into(start + batch_index * generated + seed_index, scratch);
+                let base =
+                    (batch_index * num_seeds + provided_count + seed_index) * self.action_dim;
+                for (joint, value) in scratch.iter().enumerate().take(self.action_dim) {
+                    out[base + joint] =
+                        self.lows[joint] + value * (self.highs[joint] - self.lows[joint]);
+                }
+            }
+        }
+        Ok(start)
+    }
+
     /// Consumes the next window of `num_seeds` generated seeds per batch item.
     ///
     /// Each planning retry calls this once; the window index and start are

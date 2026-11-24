@@ -132,9 +132,24 @@ impl Pose {
         &self.position
     }
 
+    /// Mutable position tensor `[..., 3]`.
+    pub fn position_mut(&mut self) -> &mut Tensor {
+        &mut self.position
+    }
+
     /// Quaternion tensor `[..., 4]` in `wxyz` order.
     pub fn quaternion(&self) -> &Tensor {
         &self.quaternion
+    }
+
+    /// Mutable quaternion tensor `[..., 4]` in `wxyz` order.
+    pub fn quaternion_mut(&mut self) -> &mut Tensor {
+        &mut self.quaternion
+    }
+
+    /// Mutable position and quaternion buffers of one pose batch.
+    pub fn data_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (self.position.data_mut(), self.quaternion.data_mut())
     }
 
     /// Batch dimensions, excluding the trailing `3`/`4` component dimension.

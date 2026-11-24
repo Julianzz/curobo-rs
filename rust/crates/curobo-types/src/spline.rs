@@ -45,6 +45,11 @@ impl UniformTiming {
         &self.knot_dt
     }
 
+    /// Mutable interval vector `[B]` in seconds.
+    pub fn knot_dt_mut(&mut self) -> &mut Tensor {
+        &mut self.knot_dt
+    }
+
     /// Number of trajectories `B`.
     pub fn batch_size(&self) -> usize {
         self.knot_dt.shape()[0]
@@ -278,6 +283,11 @@ impl SplineTrajectory {
         &self.control_points
     }
 
+    /// Mutable control points `[B, C, D]`.
+    pub fn control_points_mut(&mut self) -> &mut Tensor {
+        &mut self.control_points
+    }
+
     /// Joint names in control-coordinate order.
     pub fn joint_names(&self) -> &[String] {
         &self.joint_names
@@ -286,6 +296,11 @@ impl SplineTrajectory {
     /// Physical timing law.
     pub fn timing(&self) -> &TrajectoryTiming {
         &self.timing
+    }
+
+    /// Mutable physical timing law.
+    pub fn timing_mut(&mut self) -> &mut TrajectoryTiming {
+        &mut self.timing
     }
 
     /// Spatial degree; always [`CUBIC_DEGREE`].

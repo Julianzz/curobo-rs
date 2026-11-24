@@ -24,7 +24,10 @@
 //! the cost.
 
 use crate::error::OptimError;
-use crate::line_search::{LineSearch, LineSearchContext, LineSearchStatus, Objective};
+use crate::line_search::{
+    LineSearch, LineSearchContext, LineSearchOutcome, LineSearchStatus, LineSearchStrategy,
+    LineSearchWorkspace, Objective,
+};
 
 /// Largest history the Python and CUDA L-BFGS configurations accept.
 pub const MAX_HISTORY: usize = 128;
@@ -522,6 +525,62 @@ impl LbfgsHistory {
         r.iter().map(|value| -value).collect()
     }
 
+    /// Two-loop direction written into caller-owned buffers.
+    pub fn direction_two_loop_into(
+        &self,
+        gradient: &[f32],
+        out: &mut [f32],
+        q: &mut [f32],
+        r: &mut [f32],
+        alpha: &mut [f32],
+    ) -> Result<(), OptimError> {
+        if gradient.len() != self.dim
+            || out.len() != self.dim
+            || q.len() != self.dim
+            || r.len() != self.dim
+        {
+            return Err(OptimError::Shape {
+                what: "lbfgs direction buffers",
+                expected: self.dim,
+                found: gradient.len().max(out.len()).max(q.len()).max(r.len()),
+            });
+        }
+        let m = self.count.min(alpha.len());
+        q.copy_from_slice(gradient);
+        alpha[..m].fill(0.0);
+        for k in 0..m {
+            let logical = m - 1 - k;
+            let (s, y) = self.pair(logical);
+            let value = self.rho[self.slot(logical)] * dot(q, s);
+            alpha[logical] = value;
+            for j in 0..self.dim {
+                q[j] -= value * y[j];
+            }
+        }
+        let gamma = self.gamma();
+        for j in 0..self.dim {
+            r[j] = gamma * q[j];
+        }
+        for (index, &value) in alpha.iter().enumerate().take(m) {
+            let (s, y) = self.pair(index);
+            let beta = self.rho[self.slot(index)] * dot(r, y);
+            let coefficient = value - beta;
+            for j in 0..self.dim {
+                r[j] += coefficient * s[j];
+            }
+        }
+        for j in 0..self.dim {
+            out[j] = -r[j];
+        }
+        if out.iter().any(|value| !value.is_finite()) {
+            return Err(OptimError::NonFinite {
+                field: "direction",
+                value: f32::NAN,
+            });
+        }
+        Ok(())
+    }
+
     fn slot(&self, logical: usize) -> usize {
         let oldest = (self.head + self.capacity - self.count) % self.capacity;
         (oldest + logical) % self.capacity
@@ -558,6 +617,40 @@ pub struct LbfgsResult {
 pub struct Lbfgs {
     config: LbfgsConfig,
     history: LbfgsHistory,
+}
+
+/// Reusable buffers of one L-BFGS minimization.
+#[derive(Debug)]
+pub struct LbfgsWorkspace {
+    gradient: Vec<f32>,
+    direction: Vec<f32>,
+    displacement: Vec<f32>,
+    gradient_change: Vec<f32>,
+    q: Vec<f32>,
+    r: Vec<f32>,
+    alpha: Vec<f32>,
+    line_search: LineSearchWorkspace,
+}
+
+impl LbfgsWorkspace {
+    /// Allocate scratch for `dim` variables and the configured probe budget.
+    pub fn new(
+        dim: usize,
+        history: usize,
+        probe_dim: usize,
+        probe_budget: usize,
+    ) -> Result<Self, OptimError> {
+        Ok(Self {
+            gradient: vec![0.0; dim],
+            direction: vec![0.0; dim],
+            displacement: vec![0.0; dim],
+            gradient_change: vec![0.0; dim],
+            q: vec![0.0; dim],
+            r: vec![0.0; dim],
+            alpha: vec![0.0; history.max(1)],
+            line_search: LineSearchWorkspace::new(probe_dim, probe_budget)?,
+        })
+    }
 }
 
 impl Lbfgs {
@@ -627,6 +720,156 @@ impl Lbfgs {
                 .collect());
         }
         self.history.direction_with(self.config.step, gradient)
+    }
+
+    /// Compute a search direction into a caller-owned buffer.
+    pub fn direction_into(
+        &self,
+        position: &[f32],
+        gradient: &[f32],
+        out: &mut [f32],
+        q: &mut [f32],
+        r: &mut [f32],
+        alpha: &mut [f32],
+    ) -> Result<(), OptimError> {
+        let dim = self.dim();
+        if position.len() != dim
+            || gradient.len() != dim
+            || out.len() != dim
+            || q.len() != dim
+            || r.len() != dim
+        {
+            return Err(OptimError::Shape {
+                what: "lbfgs direction buffers",
+                expected: dim,
+                found: gradient.len().max(out.len()),
+            });
+        }
+        if self.history.is_empty() {
+            if let Some(&value) = gradient.iter().find(|value| !value.is_finite()) {
+                return Err(OptimError::NonFinite {
+                    field: "gradient",
+                    value,
+                });
+            }
+            for (slot, &value) in out.iter_mut().zip(gradient) {
+                *slot = -self.config.initial_step_scale * value;
+            }
+            return Ok(());
+        }
+        match self.config.step {
+            LbfgsStep::TwoLoop => self
+                .history
+                .direction_two_loop_into(gradient, out, q, r, alpha),
+            _ => {
+                let direction = self.history.direction_with(self.config.step, gradient)?;
+                out.copy_from_slice(&direction);
+                Ok(())
+            }
+        }
+    }
+
+    /// Minimize with caller-owned buffers; no heap allocation after warmup.
+    pub fn minimize_with_workspace(
+        &mut self,
+        objective: &mut dyn Objective,
+        position: &mut [f32],
+        line_search: &mut LineSearchStrategy,
+        workspace: &mut LbfgsWorkspace,
+    ) -> Result<LbfgsResult, OptimError> {
+        let dim = self.dim();
+        if position.len() != dim {
+            return Err(OptimError::Shape {
+                what: "position",
+                expected: dim,
+                found: position.len(),
+            });
+        }
+        self.history.clear();
+        let LbfgsWorkspace {
+            gradient,
+            direction,
+            displacement,
+            gradient_change,
+            q,
+            r,
+            alpha,
+            line_search: search_workspace,
+        } = &mut *workspace;
+        let mut cost = objective.value_and_gradient(position, gradient)?;
+        check_finite_cost(cost)?;
+        check_finite_gradient(gradient)?;
+        let mut iterations = 0;
+        let mut converged = false;
+        let mut rejected_steps = 0;
+        while iterations < self.config.max_iters {
+            if infinity_norm(gradient) <= self.config.gradient_tolerance {
+                converged = true;
+                break;
+            }
+            self.direction_into(position, gradient, direction, q, r, alpha)?;
+            let mut slope = dot(gradient, direction);
+            if !slope.is_finite() || slope >= 0.0 {
+                self.history.clear();
+                self.direction_into(position, gradient, direction, q, r, alpha)?;
+                slope = dot(gradient, direction);
+            }
+            if !slope.is_finite() || slope >= 0.0 {
+                return Err(OptimError::Numerical {
+                    what: "lbfgs search direction is not a descent direction",
+                });
+            }
+            q.copy_from_slice(gradient);
+            let step: LineSearchOutcome = line_search.search_into(
+                objective,
+                LineSearchContext {
+                    position,
+                    direction,
+                    cost,
+                    slope,
+                },
+                search_workspace,
+                gradient,
+            )?;
+            check_finite_cost(step.cost)?;
+            check_finite_gradient(gradient)?;
+            if !step.alpha.is_finite() || step.alpha <= 0.0 || step.cost >= cost {
+                self.history.clear();
+                rejected_steps += 1;
+                if rejected_steps > 2 {
+                    return Err(OptimError::LineSearch {
+                        what: "no step improved the cost within the line search budget",
+                    });
+                }
+                continue;
+            }
+            rejected_steps = 0;
+            for (value, direction_value) in displacement.iter_mut().zip(direction.iter()) {
+                *value = step.alpha * direction_value;
+            }
+            for (value, displacement_value) in position.iter_mut().zip(displacement.iter()) {
+                *value += displacement_value;
+            }
+            for index in 0..dim {
+                gradient_change[index] = gradient[index] - q[index];
+            }
+            self.history.push_pair(displacement, gradient_change)?;
+            let previous_cost = cost;
+            cost = step.cost;
+            iterations += 1;
+            if self.config.relative_cost_tolerance > 0.0
+                && previous_cost - cost <= self.config.relative_cost_tolerance * previous_cost.abs()
+            {
+                converged = true;
+                break;
+            }
+        }
+        Ok(LbfgsResult {
+            iterations,
+            cost,
+            gradient_norm: infinity_norm(gradient),
+            converged,
+        })
     }
 
     /// Minimizes `objective` from `position`, which is updated in place.

@@ -18,16 +18,16 @@ enum Runtime {
     Fk(Kinematics),
     Ik {
         goal_kinematics: Kinematics,
-        solver: IkSolver,
+        solver: Box<IkSolver>,
     },
     Collision {
         kinematics: Kinematics,
-        scene: Scene,
-        query: SceneCollision,
+        scene: Box<Scene>,
+        query: Box<SceneCollision>,
     },
-    TrajOpt(TrajOptSolver),
-    Planning(MotionPlanner),
-    Mpc(MpcController),
+    TrajOpt(Box<TrajOptSolver>),
+    Planning(Box<MotionPlanner>),
+    Mpc(Box<MpcController>),
 }
 
 /// Constructed state for one arm adapter.
@@ -57,8 +57,10 @@ impl ArmRuntime {
                 };
                 Runtime::Ik {
                     goal_kinematics: Kinematics::new(env.model().clone()),
-                    solver: IkSolver::new(Kinematics::new(env.model().clone()), cfg)
-                        .map_err(|error| BenchmarkError::adapter("ik", "setup", error))?,
+                    solver: Box::new(
+                        IkSolver::new(Kinematics::new(env.model().clone()), cfg)
+                            .map_err(|error| BenchmarkError::adapter("ik", "setup", error))?,
+                    ),
                 }
             }
             Adapter::Collision => {
@@ -78,9 +80,12 @@ impl ArmRuntime {
                     .map_err(|error| BenchmarkError::adapter("collision", "setup", error))?;
                 Runtime::Collision {
                     kinematics: Kinematics::new(env.model().clone()),
-                    scene,
-                    query: SceneCollision::new(SceneCollisionCfg::default())
-                        .map_err(|error| BenchmarkError::adapter("collision", "setup", error))?,
+                    scene: Box::new(scene),
+                    query: Box::new(
+                        SceneCollision::new(SceneCollisionCfg::default()).map_err(|error| {
+                            BenchmarkError::adapter("collision", "setup", error)
+                        })?,
+                    ),
                 }
             }
             Adapter::TrajOpt => {
@@ -90,10 +95,10 @@ impl ArmRuntime {
                     outer_iterations: 1,
                     ..TrajOptConfig::default()
                 };
-                Runtime::TrajOpt(
+                Runtime::TrajOpt(Box::new(
                     TrajOptSolver::new(Kinematics::new(env.model().clone()), cfg)
                         .map_err(|error| BenchmarkError::adapter("trajopt", "setup", error))?,
-                )
+                ))
             }
             Adapter::Planning => {
                 let cfg = MotionPlannerConfig {
@@ -105,10 +110,10 @@ impl ArmRuntime {
                     },
                     ..MotionPlannerConfig::default()
                 };
-                Runtime::Planning(
+                Runtime::Planning(Box::new(
                     MotionPlanner::new(Kinematics::new(env.model().clone()), cfg)
                         .map_err(|error| BenchmarkError::adapter("planning", "setup", error))?,
-                )
+                ))
             }
             Adapter::Mpc => {
                 let cfg = MpcConfig {
@@ -121,10 +126,10 @@ impl ArmRuntime {
                     acceleration_weight: 0.001,
                     cost_limit: f32::INFINITY,
                 };
-                Runtime::Mpc(
+                Runtime::Mpc(Box::new(
                     MpcController::setup(Kinematics::new(env.model().clone()), cfg)
                         .map_err(|error| BenchmarkError::adapter("mpc", "setup", error))?,
-                )
+                ))
             }
             Adapter::Mapping => {
                 return Err(BenchmarkError::Corpus {

@@ -140,6 +140,48 @@ impl JointStateBuffer {
         self.dt.as_mut()
     }
 
+    /// Resize all buffers in place, reusing their existing capacity.
+    pub fn resize(
+        &mut self,
+        batch_shape: &[usize],
+        dof: usize,
+        with_dt: bool,
+    ) -> Result<(), TrajectoryError> {
+        if batch_shape.len() != 2 || batch_shape[0] == 0 || batch_shape[1] == 0 || dof == 0 {
+            return Err(TrajectoryError::Type(TypeError::value(
+                "joint_state_buffer",
+                "a dense buffer needs nonzero batch, horizon, and joint dimensions",
+            )));
+        }
+        let shape = [batch_shape[0], batch_shape[1], dof];
+        self.position
+            .resize(&shape, 0.0)
+            .map_err(TrajectoryError::shape)?;
+        self.velocity
+            .resize(&shape, 0.0)
+            .map_err(TrajectoryError::shape)?;
+        self.acceleration
+            .resize(&shape, 0.0)
+            .map_err(TrajectoryError::shape)?;
+        self.jerk
+            .resize(&shape, 0.0)
+            .map_err(TrajectoryError::shape)?;
+        match (&mut self.dt, with_dt) {
+            (Some(dt), true) => dt
+                .resize(&[batch_shape.first().copied().unwrap_or(1)], 0.0)
+                .map_err(TrajectoryError::shape)?,
+            (Some(_), false) => self.dt = None,
+            (None, true) => {
+                self.dt = Some(
+                    Tensor::filled(&[batch_shape.first().copied().unwrap_or(1)], 0.0)
+                        .map_err(TrajectoryError::shape)?,
+                )
+            }
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
     /// Copy into a [`JointState`] that owns independent tensors.
     ///
     /// Use this when the buffer must stay reusable; [`JointStateBuffer::into_joint_state`]

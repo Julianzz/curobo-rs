@@ -6,28 +6,30 @@
 use std::path::Path;
 
 use curobo_collision::Scene;
+use curobo_core::{Mat3, Vec3};
 use curobo_cost::{
-    SceneCollisionCost, SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg,
-    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria,
+    CostOutput, SceneCollisionCost, SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg,
+    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput,
 };
-use curobo_kinematics::{Kinematics, KinematicsState, append_joints_to_state};
+use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace, append_joints_to_state};
 use curobo_model::{CuroboJointType, KinematicsModel};
 use curobo_optim::{
-    Lbfgs, LbfgsConfig, LevenbergMarquardt, LineSearchConfig, LineSearchStrategy, LmConfig,
-    OptimError, SeedInput, SeedManager, SeedWindow,
+    Lbfgs, LbfgsConfig, LbfgsWorkspace, LevenbergMarquardt, LineSearchConfig, LineSearchStrategy,
+    LmConfig, LmWorkspace, OptimError, SeedInput, SeedManager, SeedWindow,
 };
 use curobo_types::{GoalToolPose, JointState, Tensor};
 
 use crate::config::IkSolverCfg;
 use crate::error::IkError;
 use crate::objective::CollisionAwareObjective;
+use crate::objective::Frame;
 use crate::residual::{PoseContext, PoseResidual};
 use crate::result::IkResult;
 
 const RANK_PENALTY: f32 = 1.0e16;
 const POSE_TOLERANCE_DEADBAND: f32 = 1.0e-8;
 
-struct CandidateMetrics {
+pub(crate) struct CandidateMetrics {
     position_error: f32,
     rotation_error: f32,
     collision_cost: f32,
@@ -35,6 +37,40 @@ struct CandidateMetrics {
     feasible: bool,
     success: bool,
     rank: f32,
+}
+
+impl CandidateMetrics {
+    fn empty(links: usize) -> Self {
+        Self {
+            position_error: 0.0,
+            rotation_error: 0.0,
+            collision_cost: 0.0,
+            goalset_index: vec![0; links],
+            feasible: false,
+            success: false,
+            rank: f32::INFINITY,
+        }
+    }
+}
+
+pub(crate) struct PoseWorkspace {
+    pub(crate) joint_state: JointState,
+    pub(crate) state: KinematicsState,
+    pub(crate) kinematics: KinematicsWorkspace,
+    pub(crate) tool_output: ToolPoseOutput,
+    pub(crate) scene_output: CostOutput,
+    pub(crate) self_output: CostOutput,
+    pub(crate) targets: Vec<f32>,
+    pub(crate) steps: Vec<usize>,
+    pub(crate) idxs_goal: Vec<usize>,
+    pub(crate) frames: Vec<Frame>,
+}
+
+pub(crate) struct IkWorkspace {
+    pub(crate) pose: PoseWorkspace,
+    pub(crate) seed_scratch: Vec<f32>,
+    pub(crate) candidates: Vec<f32>,
+    pub(crate) metrics: Vec<CandidateMetrics>,
 }
 
 struct ResultLayout<'a> {
@@ -90,6 +126,11 @@ pub struct IkSolver {
     self_collision: Option<SelfCollisionCost>,
     sphere_columns: Vec<Vec<(usize, usize)>>,
     last_result: Option<IkResult>,
+    workspace: IkWorkspace,
+    lm_workspace: LmWorkspace,
+    lbfgs_workspace: LbfgsWorkspace,
+    current: Vec<f32>,
+    position: Vec<f32>,
 }
 
 impl IkSolver {
@@ -103,6 +144,8 @@ impl IkSolver {
     pub fn new(kinematics: Kinematics, cfg: IkSolverCfg) -> Result<Self, IkError> {
         cfg.validate()?;
         let dof = kinematics.dof();
+        let link_count = kinematics.tool_frames().len();
+        let sphere_count = kinematics.num_spheres();
         if dof == 0 {
             return Err(IkError::input(
                 "robot model",
@@ -181,6 +224,40 @@ impl IkSolver {
             ..LineSearchConfig::default()
         })?;
         let sphere_columns = sphere_joint_columns(model);
+        let probe_budget = line_search.probe_budget();
+        let workspace = IkWorkspace {
+            pose: PoseWorkspace {
+                joint_state: JointState::zeros(&[1, 1, dof], None)?,
+                state: kinematics.allocate_state(1, 1)?,
+                kinematics: KinematicsWorkspace::new(&kinematics),
+                tool_output: ToolPoseOutput::zeros(1, 1, link_count)?,
+                scene_output: CostOutput::zeros(&[1, 1], &[1, 1, sphere_count, 4])?,
+                self_output: CostOutput::zeros(&[1, 1], &[1, 1, sphere_count, 4])?,
+                targets: vec![0.0; link_count * 7],
+                steps: vec![1],
+                idxs_goal: vec![0],
+                frames: vec![
+                    Frame {
+                        rotation: Mat3::IDENTITY,
+                        translation: Vec3::ZERO,
+                    };
+                    kinematics.model().links().len()
+                ],
+            },
+            seed_scratch: vec![0.0; dof],
+            candidates: vec![0.0; dof * cfg.num_seeds],
+            metrics: (0..cfg.num_seeds)
+                .map(|_| CandidateMetrics {
+                    position_error: 0.0,
+                    rotation_error: 0.0,
+                    collision_cost: 0.0,
+                    goalset_index: vec![0; link_count],
+                    feasible: false,
+                    success: false,
+                    rank: f32::INFINITY,
+                })
+                .collect(),
+        };
         Ok(Self {
             cfg,
             kinematics,
@@ -200,6 +277,11 @@ impl IkSolver {
             self_collision,
             sphere_columns,
             last_result: None,
+            workspace,
+            lm_workspace: LmWorkspace::new(dof, 6 * link_count + dof)?,
+            lbfgs_workspace: LbfgsWorkspace::new(dof, 8, dof, probe_budget)?,
+            current: vec![0.0; dof],
+            position: vec![0.0; dof],
         })
     }
 
@@ -313,7 +395,9 @@ impl IkSolver {
         let provided = seed_config.or(owned_seeds.as_ref());
         let (mut candidates, seed_window) = self.prepare_seeds(batch, num_seeds, provided)?;
 
-        let mut metrics = Vec::with_capacity(batch * num_seeds);
+        let mut metrics: Vec<CandidateMetrics> = (0..batch * num_seeds)
+            .map(|_| CandidateMetrics::empty(self.kinematics.tool_frames().len()))
+            .collect();
         let mut lbfgs_candidates = 0usize;
         {
             let mut context = SolveContext {
@@ -332,8 +416,20 @@ impl IkSolver {
                 scene_collision: &mut self.scene_collision,
                 self_collision: self.self_collision.as_mut(),
             };
-            context.run_seed_stage(&mut self.lm, &mut candidates, batch, num_seeds)?;
-            context.collect_metrics(&candidates, batch, num_seeds, &mut metrics)?;
+            context.run_seed_stage(
+                &mut self.workspace.pose,
+                &mut self.lm_workspace,
+                &mut self.position,
+                &mut self.lm,
+                &mut candidates,
+            )?;
+            context.collect_metrics(
+                &mut self.workspace.pose,
+                &candidates,
+                batch,
+                num_seeds,
+                &mut metrics,
+            )?;
             let solved = (0..batch)
                 .filter(|problem| {
                     (0..num_seeds).any(|seed| metrics[problem * num_seeds + seed].success)
@@ -343,14 +439,20 @@ impl IkSolver {
                 && solved as f32 / batch as f32 >= self.cfg.exit_early_batch_success_threshold;
             if !exit_early {
                 lbfgs_candidates = context.run_collision_stage(
+                    &mut self.workspace.pose,
+                    &mut self.lbfgs_workspace,
+                    &mut self.position,
                     &mut self.lbfgs,
                     &mut self.line_search,
                     &mut candidates,
+                )?;
+                context.collect_metrics(
+                    &mut self.workspace.pose,
+                    &candidates,
                     batch,
                     num_seeds,
+                    &mut metrics,
                 )?;
-                metrics.clear();
-                context.collect_metrics(&candidates, batch, num_seeds, &mut metrics)?;
             }
         }
 
@@ -368,6 +470,130 @@ impl IkSolver {
         let result = build_result(&layout, &candidates, &metrics, &selection)?;
         self.last_result = Some(result.clone());
         Ok(result)
+    }
+
+    /// Solve one ordered tool-pose goal into a caller-owned configuration.
+    ///
+    /// The goal must use the model's tool-frame order, have batch/horizon one,
+    /// and `out` must hold exactly one joint configuration. The solver reuses
+    /// its own buffers; a goal needing frame reordering takes the allocating
+    /// [`IkSolver::solve_pose`] path instead. The returned flag is the success
+    /// of the selected seed.
+    pub fn solve_pose_values(
+        &mut self,
+        goal: &GoalToolPose,
+        current: Option<&JointState>,
+        out: &mut [f32],
+    ) -> Result<bool, IkError> {
+        let dof = self.kinematics.dof();
+        if out.len() != dof {
+            return Err(IkError::input(
+                "solution output",
+                format!("needs {dof} joints, found {}", out.len()),
+            ));
+        }
+        let goal_shape = goal.position().shape();
+        let ordered = goal.tool_frames() == self.kinematics.tool_frames()
+            && goal_shape.len() == 5
+            && goal_shape[0] == 1
+            && goal_shape[1] == 1;
+        let current_state = match current {
+            Some(state)
+                if state
+                    .joint_names()
+                    .is_none_or(|names| names == self.kinematics.joint_names())
+                    && state.position().data().len() == dof =>
+            {
+                Some(state)
+            }
+            _ => None,
+        };
+        if !ordered || (current.is_some() && current_state.is_none()) {
+            let result = self.solve_pose(goal, current, None, 1)?;
+            let success = result.success().first().copied().unwrap_or(false);
+            if success {
+                out.copy_from_slice(&result.solution().data()[..dof]);
+            }
+            return Ok(success);
+        }
+        if let Some(state) = current_state {
+            self.current.copy_from_slice(state.position().data());
+        }
+        let num_seeds = self.cfg.num_seeds.max(1);
+        {
+            let IkWorkspace {
+                seed_scratch,
+                candidates,
+                ..
+            } = &mut self.workspace;
+            let provided = current_state.map(|_| self.current.as_slice());
+            self.seed_manager.prepare_action_seeds_into(
+                candidates,
+                seed_scratch,
+                1,
+                num_seeds,
+                provided,
+            )?;
+        }
+        let current_slice = current_state.map(|_| self.current.as_slice());
+        {
+            let mut context = SolveContext {
+                kinematics: &self.kinematics,
+                pose_cost: &self.pose_cost,
+                seed_pose_cost: &self.seed_pose_cost,
+                goals: goal,
+                cfg: &self.cfg,
+                lower: &self.lower,
+                upper: &self.upper,
+                seed_lower: &self.seed_lower,
+                seed_upper: &self.seed_upper,
+                current: current_slice,
+                scene: self.scene.as_ref(),
+                sphere_columns: &self.sphere_columns,
+                scene_collision: &mut self.scene_collision,
+                self_collision: self.self_collision.as_mut(),
+            };
+            context.run_seed_stage(
+                &mut self.workspace.pose,
+                &mut self.lm_workspace,
+                &mut self.position,
+                &mut self.lm,
+                &mut self.workspace.candidates,
+            )?;
+            let exit_early = false;
+            if !exit_early {
+                context.run_collision_stage(
+                    &mut self.workspace.pose,
+                    &mut self.lbfgs_workspace,
+                    &mut self.position,
+                    &mut self.lbfgs,
+                    &mut self.line_search,
+                    &mut self.workspace.candidates,
+                )?;
+            }
+            context.collect_metrics(
+                &mut self.workspace.pose,
+                &self.workspace.candidates,
+                1,
+                num_seeds,
+                &mut self.workspace.metrics,
+            )?;
+        }
+        let mut best_rank = f32::INFINITY;
+        let mut best_seed = None;
+        for seed in 0..num_seeds {
+            let metric = &self.workspace.metrics[seed];
+            if metric.success && metric.rank < best_rank {
+                best_rank = metric.rank;
+                best_seed = Some(seed);
+            }
+        }
+        let Some(seed) = best_seed else {
+            return Ok(false);
+        };
+        let base = seed * dof;
+        out.copy_from_slice(&self.workspace.candidates[base..base + dof]);
+        Ok(true)
     }
 
     /// Goal-set entry point; identical to [`IkSolver::solve_pose`].
@@ -557,21 +783,25 @@ impl<'a, 'b> SolveContext<'a, 'b> {
 
     fn run_seed_stage(
         &self,
+        workspace: &mut PoseWorkspace,
+        lm_workspace: &mut LmWorkspace,
+        position: &mut [f32],
         lm: &mut LevenbergMarquardt,
         candidates: &mut [f32],
-        batch: usize,
-        num_seeds: usize,
     ) -> Result<(), IkError> {
         let dim = self.kinematics.dof();
-        let mut position = vec![0.0f32; dim];
+        let num_seeds = self.cfg.num_seeds.max(1);
+        let rows = candidates.len() / dim;
+        let batch = rows / num_seeds;
+        debug_assert_eq!(rows, batch * num_seeds);
         let pose = self.seed_pose();
         for problem in 0..batch {
             for seed in 0..num_seeds {
                 let index = (problem * num_seeds + seed) * dim;
                 position.copy_from_slice(&candidates[index..index + dim]);
-                let mut objective = PoseResidual::new(pose, problem);
+                let mut objective = PoseResidual::new(pose, problem, workspace);
                 lm.reset();
-                match lm.minimize(&mut objective, &mut position) {
+                match lm.minimize_with_workspace(&mut objective, position, lm_workspace) {
                     Ok(_)
                     | Err(OptimError::Numerical { .. })
                     | Err(OptimError::LineSearch { .. }) => {}
@@ -583,7 +813,7 @@ impl<'a, 'b> SolveContext<'a, 'b> {
                 {
                     *value = value.clamp(*low, *high);
                 }
-                candidates[index..index + dim].copy_from_slice(&position);
+                candidates[index..index + dim].copy_from_slice(position);
             }
         }
         Ok(())
@@ -591,14 +821,18 @@ impl<'a, 'b> SolveContext<'a, 'b> {
 
     fn run_collision_stage(
         &mut self,
+        workspace: &mut PoseWorkspace,
+        lbfgs_workspace: &mut LbfgsWorkspace,
+        position: &mut [f32],
         lbfgs: &mut Lbfgs,
         line_search: &mut LineSearchStrategy,
         candidates: &mut [f32],
-        batch: usize,
-        num_seeds: usize,
     ) -> Result<usize, IkError> {
         let dim = self.kinematics.dof();
-        let mut position = vec![0.0f32; dim];
+        let num_seeds = self.cfg.num_seeds.max(1);
+        let rows = candidates.len() / dim;
+        let batch = rows / num_seeds;
+        debug_assert_eq!(rows, batch * num_seeds);
         for problem in 0..batch {
             for seed in 0..num_seeds {
                 let index = (problem * num_seeds + seed) * dim;
@@ -615,8 +849,14 @@ impl<'a, 'b> SolveContext<'a, 'b> {
                         scene_collision: Some(&mut *self.scene_collision),
                         self_collision: self.self_collision.as_deref_mut(),
                         sphere_columns: self.sphere_columns,
+                        workspace,
                     };
-                    match lbfgs.minimize(&mut objective, &mut position, line_search) {
+                    match lbfgs.minimize_with_workspace(
+                        &mut objective,
+                        position,
+                        line_search,
+                        lbfgs_workspace,
+                    ) {
                         Ok(_)
                         | Err(OptimError::Numerical { .. })
                         | Err(OptimError::LineSearch { .. }) => {}
@@ -629,7 +869,7 @@ impl<'a, 'b> SolveContext<'a, 'b> {
                 {
                     *value = value.clamp(*low, *high);
                 }
-                candidates[index..index + dim].copy_from_slice(&position);
+                candidates[index..index + dim].copy_from_slice(position);
             }
         }
         Ok(batch * num_seeds)
@@ -637,26 +877,54 @@ impl<'a, 'b> SolveContext<'a, 'b> {
 
     fn collect_metrics(
         &mut self,
+        workspace: &mut PoseWorkspace,
         candidates: &[f32],
         batch: usize,
         num_seeds: usize,
-        metrics: &mut Vec<CandidateMetrics>,
+        metrics: &mut [CandidateMetrics],
     ) -> Result<(), IkError> {
         let dim = self.kinematics.dof();
         for problem in 0..batch {
             for seed in 0..num_seeds {
                 let index = (problem * num_seeds + seed) * dim;
-                metrics.push(self.evaluate(problem, &candidates[index..index + dim])?);
+                self.evaluate_into(
+                    problem,
+                    &candidates[index..index + dim],
+                    workspace,
+                    &mut metrics[problem * num_seeds + seed],
+                )?;
             }
         }
         Ok(())
     }
 
-    fn evaluate(&mut self, problem: usize, position: &[f32]) -> Result<CandidateMetrics, IkError> {
-        let state = self.forward(position)?;
-        let output = self
-            .pose_cost
-            .forward(state.tool_poses(), self.goals, &[problem], None)?;
+    fn evaluate_into(
+        &mut self,
+        problem: usize,
+        position: &[f32],
+        workspace: &mut PoseWorkspace,
+        metric: &mut CandidateMetrics,
+    ) -> Result<(), IkError> {
+        workspace
+            .joint_state
+            .position_mut()
+            .data_mut()
+            .copy_from_slice(position);
+        self.kinematics.forward_into(
+            &mut workspace.state,
+            &mut workspace.kinematics,
+            &workspace.joint_state,
+        )?;
+        workspace.idxs_goal[0] = problem;
+        self.pose_cost.forward_into(
+            &mut workspace.tool_output,
+            workspace.state.tool_poses(),
+            self.goals,
+            &workspace.idxs_goal,
+            &workspace.steps,
+        )?;
+        let links = self.kinematics.tool_frames().len();
+        let output = &workspace.tool_output;
         let position_error = output
             .position_distance
             .data()
@@ -667,21 +935,27 @@ impl<'a, 'b> SolveContext<'a, 'b> {
             .data()
             .iter()
             .fold(0.0f32, |maximum, value| maximum.max(*value));
-        let goalset_index: Vec<i32> = output
+        for (slot, value) in metric
             .goalset_index
-            .iter()
-            .map(|value| *value as i32)
-            .collect();
+            .iter_mut()
+            .zip(output.goalset_index.iter().take(links))
+        {
+            *slot = *value as i32;
+        }
         let mut collision_cost = 0.0f32;
         if let Some(scene) = self.scene {
-            let output = self
-                .scene_collision
-                .forward(scene, state.robot_spheres(), None)?;
-            collision_cost += output.value.data()[0];
+            self.scene_collision.forward_into(
+                &mut workspace.scene_output,
+                scene,
+                workspace.state.robot_spheres(),
+                None,
+            )?;
+            collision_cost += workspace.scene_output.value.data()[0];
         }
         if let Some(self_collision) = self.self_collision.as_deref_mut() {
-            let output = self_collision.forward(state.robot_spheres())?;
-            collision_cost += output.value.data()[0];
+            self_collision
+                .forward_into(&mut workspace.self_output, workspace.state.robot_spheres())?;
+            collision_cost += workspace.self_output.value.data()[0];
         }
         let inside_limits = position
             .iter()
@@ -708,22 +982,13 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         if !success {
             rank += RANK_PENALTY;
         }
-        Ok(CandidateMetrics {
-            position_error,
-            rotation_error,
-            collision_cost,
-            goalset_index,
-            feasible,
-            success,
-            rank,
-        })
-    }
-
-    fn forward(&self, position: &[f32]) -> Result<KinematicsState, IkError> {
-        let dof = self.kinematics.dof();
-        let tensor = Tensor::new(&[1, 1, dof], position.to_vec())?;
-        let state = JointState::from_position(tensor, None)?;
-        Ok(self.kinematics.forward(&state)?)
+        metric.position_error = position_error;
+        metric.rotation_error = rotation_error;
+        metric.collision_cost = collision_cost;
+        metric.feasible = feasible;
+        metric.success = success;
+        metric.rank = rank;
+        Ok(())
     }
 }
 

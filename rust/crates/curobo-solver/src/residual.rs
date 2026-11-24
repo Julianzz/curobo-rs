@@ -4,11 +4,12 @@
 //! Pose-only least-squares residual used by the seed stage.
 
 use curobo_cost::ToolPoseCost;
-use curobo_kinematics::{Kinematics, KinematicsState};
+use curobo_kinematics::Kinematics;
 use curobo_optim::{LeastSquaresObjective, OptimError};
-use curobo_types::{GoalToolPose, JointState, Tensor};
+use curobo_types::GoalToolPose;
 
 use crate::geometry::rotation_residual;
+use crate::solver::PoseWorkspace;
 
 const POSE_RESIDUALS: usize = 6;
 
@@ -23,7 +24,12 @@ pub(crate) struct PoseContext<'a> {
 }
 
 impl PoseContext<'_> {
-    pub(crate) fn forward(&self, position: &[f32]) -> Result<KinematicsState, OptimError> {
+    pub(crate) fn evaluate(
+        &self,
+        workspace: &mut PoseWorkspace,
+        position: &[f32],
+        problem: usize,
+    ) -> Result<(), OptimError> {
         let dof = self.kinematics.dof();
         if position.len() != dof {
             return Err(OptimError::Shape {
@@ -32,58 +38,81 @@ impl PoseContext<'_> {
                 found: position.len(),
             });
         }
-        let tensor =
-            Tensor::new(&[1, 1, dof], position.to_vec()).map_err(|_| OptimError::Numerical {
-                what: "ik joint position layout was rejected",
-            })?;
-        let state = JointState::from_position(tensor, Some(self.kinematics.joint_names().to_vec()))
-            .map_err(|_| OptimError::Numerical {
-                what: "ik joint state was rejected",
-            })?;
+        workspace
+            .joint_state
+            .position_mut()
+            .data_mut()
+            .copy_from_slice(position);
         self.kinematics
-            .forward(&state)
+            .forward_into(
+                &mut workspace.state,
+                &mut workspace.kinematics,
+                &workspace.joint_state,
+            )
             .map_err(|_| OptimError::Numerical {
                 what: "ik forward kinematics rejected a bounded joint position",
-            })
-    }
-
-    pub(crate) fn pose_cost(
-        &self,
-        state: &KinematicsState,
-        problem: usize,
-    ) -> Result<Vec<f32>, OptimError> {
-        let goalset = self.goals.num_goalset();
-        let links = self.kinematics.tool_frames().len();
-        let output = self
-            .cost
-            .forward(state.tool_poses(), self.goals, &[problem], None)
-            .map_err(|_| OptimError::Numerical {
-                what: "ik pose cost rejected a forward-kinematics state",
             })?;
-        let mut flat = Vec::with_capacity(links * 3);
-        for link in 0..links {
-            let goal = output.goalset_index[link] as usize;
-            let cell = (problem * links + link) * goalset + goal;
-            flat.extend_from_slice(&self.goals.position().data()[cell * 3..cell * 3 + 3]);
-            flat.extend_from_slice(&self.goals.quaternion().data()[cell * 4..cell * 4 + 4]);
+        let links = self.kinematics.tool_frames().len();
+        let goalset = self.goals.num_goalset();
+        {
+            let PoseWorkspace {
+                state,
+                tool_output,
+                idxs_goal,
+                steps,
+                targets,
+                ..
+            } = &mut *workspace;
+            idxs_goal[0] = problem;
+            self.cost
+                .forward_into(
+                    tool_output,
+                    state.tool_poses(),
+                    self.goals,
+                    idxs_goal,
+                    steps,
+                )
+                .map_err(|_| OptimError::Numerical {
+                    what: "ik pose cost rejected a forward-kinematics state",
+                })?;
+            let selected = &tool_output.goalset_index;
+            let goal_position = self.goals.position().data();
+            let goal_quaternion = self.goals.quaternion().data();
+            for (link, &selected_goal) in selected.iter().enumerate().take(links) {
+                let goal = selected_goal as usize;
+                let cell = (problem * links + link) * goalset + goal;
+                let base = link * 7;
+                targets[base..base + 3].copy_from_slice(&goal_position[cell * 3..cell * 3 + 3]);
+                targets[base + 3..base + 7]
+                    .copy_from_slice(&goal_quaternion[cell * 4..cell * 4 + 4]);
+            }
         }
-        Ok(flat)
+        Ok(())
     }
 }
 
 /// Least-squares pose and joint-limit residual of one problem.
-pub(crate) struct PoseResidual<'a> {
+pub(crate) struct PoseResidual<'a, 'b> {
     context: PoseContext<'a>,
     problem: usize,
+    workspace: &'b mut PoseWorkspace,
 }
 
-impl<'a> PoseResidual<'a> {
-    pub(crate) fn new(context: PoseContext<'a>, problem: usize) -> Self {
-        Self { context, problem }
+impl<'a, 'b> PoseResidual<'a, 'b> {
+    pub(crate) fn new(
+        context: PoseContext<'a>,
+        problem: usize,
+        workspace: &'b mut PoseWorkspace,
+    ) -> Self {
+        Self {
+            context,
+            problem,
+            workspace,
+        }
     }
 }
 
-impl LeastSquaresObjective for PoseResidual<'_> {
+impl LeastSquaresObjective for PoseResidual<'_, '_> {
     fn residual_count(&self, dim: usize) -> usize {
         POSE_RESIDUALS * self.context.kinematics.tool_frames().len() + dim
     }
@@ -105,8 +134,10 @@ impl LeastSquaresObjective for PoseResidual<'_> {
             });
         }
 
-        let state = self.context.forward(position)?;
-        let targets = self.context.pose_cost(&state, self.problem)?;
+        self.context
+            .evaluate(self.workspace, position, self.problem)?;
+        let state = &self.workspace.state;
+        let targets = &self.workspace.targets;
         let weights = &self.context.cost.cfg().base.weight;
         let position_scale = weights[0].sqrt();
         let rotation_scale = (2.0 * weights[1]).sqrt();
@@ -189,8 +220,14 @@ impl LeastSquaresObjective for PoseResidual<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objective::Frame;
+    use crate::solver::PoseWorkspace;
     use crate::test_support::{goal, two_link_kinematics};
-    use curobo_cost::{ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria};
+    use curobo_cost::{
+        CostOutput, ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput,
+    };
+    use curobo_kinematics::KinematicsWorkspace;
+    use curobo_types::{JointState, Tensor};
 
     fn seed_cost(kinematics: &Kinematics) -> ToolPoseCost {
         ToolPoseCost::new(
@@ -219,7 +256,32 @@ mod tests {
             upper: &upper,
             joint_limit_weight: 0.25,
         };
-        let mut objective = PoseResidual::new(context, 0);
+        let dof = kinematics.dof();
+        let links = kinematics.tool_frames().len();
+        let spheres = kinematics.num_spheres();
+        let mut workspace = PoseWorkspace {
+            joint_state: JointState::zeros(&[1, 1, dof], None).expect("the joint state builds"),
+            state: kinematics
+                .allocate_state(1, 1)
+                .expect("the FK state builds"),
+            kinematics: KinematicsWorkspace::new(&kinematics),
+            tool_output: ToolPoseOutput::zeros(1, 1, links).expect("the tool output builds"),
+            scene_output: CostOutput::zeros(&[1, 1], &[1, 1, spheres, 4])
+                .expect("the collision output builds"),
+            self_output: CostOutput::zeros(&[1, 1], &[1, 1, spheres, 4])
+                .expect("the collision output builds"),
+            targets: vec![0.0; links * 7],
+            steps: vec![1],
+            idxs_goal: vec![0],
+            frames: vec![
+                Frame {
+                    rotation: curobo_core::Mat3::IDENTITY,
+                    translation: curobo_core::Vec3::ZERO,
+                };
+                kinematics.model().links().len()
+            ],
+        };
+        let mut objective = PoseResidual::new(context, 0, &mut workspace);
         let position = [0.2f32, -0.5];
         let dim = position.len();
         let count = objective.residual_count(dim);

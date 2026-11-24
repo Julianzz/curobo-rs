@@ -324,6 +324,40 @@ impl<'a> PositionCSpaceInputs<'a> {
     }
 }
 
+/// Reusable default arguments of one position c-space evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionCSpaceWorkspace {
+    zero_torque: Tensor,
+    zero_target: Tensor,
+    zero_current: Tensor,
+    zero_indices: Vec<usize>,
+    zero_dt: Vec<f32>,
+}
+
+impl PositionCSpaceWorkspace {
+    /// Allocate the default inputs for `[batch, horizon, dof]` positions.
+    pub fn new(batch: usize, horizon: usize, dof: usize) -> Result<Self, CostError> {
+        Ok(Self {
+            zero_torque: Tensor::zeros(&[batch, horizon, dof])?,
+            zero_target: Tensor::zeros(&[1, dof])?,
+            zero_current: Tensor::zeros(&[1, dof])?,
+            zero_indices: vec![0; batch],
+            zero_dt: vec![0.0; 1],
+        })
+    }
+
+    /// Resize the reusable defaults, keeping their allocated capacity.
+    pub fn resize(&mut self, batch: usize, horizon: usize, dof: usize) -> Result<(), CostError> {
+        self.zero_torque.resize(&[batch, horizon, dof], 0.0)?;
+        self.zero_target.resize(&[1, dof], 0.0)?;
+        self.zero_current.resize(&[1, dof], 0.0)?;
+        if self.zero_indices.len() != batch {
+            self.zero_indices.resize(batch, 0);
+        }
+        Ok(())
+    }
+}
+
 /// Position and effort bound cost with target attraction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PositionCSpaceCost {
@@ -361,6 +395,24 @@ impl PositionCSpaceCost {
     /// for a non-finite input, and [`CostError::Invalid`] for an out-of-range
     /// index.
     pub fn forward(&self, inputs: &PositionCSpaceInputs<'_>) -> Result<CostOutput, CostError> {
+        let shape = inputs.position.shape();
+        let workspace = PositionCSpaceWorkspace::new(
+            shape.first().copied().unwrap_or(1),
+            shape.get(1).copied().unwrap_or(1),
+            shape.last().copied().unwrap_or(1),
+        )?;
+        let mut output = CostOutput::zeros_position(&[shape[0], shape[1], shape[2]])?;
+        self.forward_into(&mut output, inputs, &workspace)?;
+        Ok(output)
+    }
+
+    /// Evaluate into a preallocated output using reusable default arguments.
+    pub fn forward_into(
+        &self,
+        output: &mut CostOutput,
+        inputs: &PositionCSpaceInputs<'_>,
+        workspace: &PositionCSpaceWorkspace,
+    ) -> Result<(), CostError> {
         let cfg = &self.cfg;
         let shape = inputs.position.shape();
         if shape.len() != 3 {
@@ -381,13 +433,11 @@ impl PositionCSpaceCost {
         check_shape("cspace position", inputs.position, &[batch, horizon, dof])?;
         require_finite("cspace position", inputs.position)?;
 
-        let zero_torque = zeros(shape)?;
-        let torque = inputs.joint_torque.unwrap_or(&zero_torque);
+        let torque = inputs.joint_torque.unwrap_or(&workspace.zero_torque);
         check_shape("cspace joint_torque", torque, shape)?;
         require_finite("cspace joint_torque", torque)?;
 
-        let zero_target = zeros(&[1, dof])?;
-        let target = inputs.target_position.unwrap_or(&zero_target);
+        let target = inputs.target_position.unwrap_or(&workspace.zero_target);
         if target.shape().len() != 2 || target.shape()[1] != dof {
             return Err(CostError::Shape {
                 what: "cspace target_position",
@@ -397,13 +447,11 @@ impl PositionCSpaceCost {
         }
         require_finite("cspace target_position", target)?;
         let target_rows = target.shape()[0];
-        let zero_indices = vec![0usize; batch];
-        let idxs_target = inputs.idxs_target.unwrap_or(&zero_indices);
+        let idxs_target = inputs.idxs_target.unwrap_or(&workspace.zero_indices);
         check_indices("cspace idxs_target", idxs_target, batch, target_rows)?;
 
-        let zero_current = zeros(&[1, dof])?;
-        let current = inputs.current_position.unwrap_or(&zero_current);
-        let current_velocity = inputs.current_velocity.unwrap_or(&zero_current);
+        let current = inputs.current_position.unwrap_or(&workspace.zero_current);
+        let current_velocity = inputs.current_velocity.unwrap_or(&workspace.zero_current);
         check_shape(
             "cspace current_position",
             current,
@@ -417,10 +465,9 @@ impl PositionCSpaceCost {
         require_finite("cspace current_position", current)?;
         require_finite("cspace current_velocity", current_velocity)?;
         let current_rows = current.shape()[0];
-        let idxs_current = inputs.idxs_current.unwrap_or(&zero_indices);
+        let idxs_current = inputs.idxs_current.unwrap_or(&workspace.zero_indices);
         check_indices("cspace idxs_current", idxs_current, batch, current_rows)?;
-        let zero_dt = vec![0.0f32; current_rows];
-        let state_dt = inputs.state_dt.unwrap_or(&zero_dt);
+        let state_dt = inputs.state_dt.unwrap_or(&workspace.zero_dt);
         if state_dt.len() < current_rows {
             return Err(CostError::Shape {
                 what: "cspace state_dt",
@@ -433,6 +480,40 @@ impl PositionCSpaceCost {
                 what: "cspace state_dt",
             });
         }
+        if output.value.shape() != [batch, horizon]
+            || output
+                .gradient
+                .position
+                .as_ref()
+                .is_none_or(|value| value.shape() != shape)
+            || output
+                .gradient
+                .torque
+                .as_ref()
+                .is_none_or(|value| value.shape() != shape)
+        {
+            return Err(CostError::Shape {
+                what: "cspace output",
+                expected: shape.to_vec(),
+                found: output.value.shape().to_vec(),
+            });
+        }
+        let value = output.value.data_mut();
+        let grad_position = output
+            .gradient
+            .position
+            .as_mut()
+            .expect("the output shape check installed a position gradient")
+            .data_mut();
+        let grad_torque = output
+            .gradient
+            .torque
+            .as_mut()
+            .expect("the output shape check installed a torque gradient")
+            .data_mut();
+        value.fill(0.0);
+        grad_position.fill(0.0);
+        grad_torque.fill(0.0);
 
         let position = inputs.position.data();
         let torque_data = torque.data();
@@ -443,10 +524,6 @@ impl PositionCSpaceCost {
         let weight = &cfg.base.weight;
         let activation = &cfg.activation_distance;
         let smoothness = &cfg.squared_l2_regularization_weight;
-
-        let mut value = vec![0.0f32; batch * horizon];
-        let mut grad_position = vec![0.0f32; batch * horizon * dof];
-        let mut grad_torque = vec![0.0f32; batch * horizon * dof];
 
         for b in 0..batch {
             let current_row = idxs_current[b];
@@ -536,14 +613,7 @@ impl PositionCSpaceCost {
             }
         }
 
-        Ok(CostOutput::new(
-            from_vec(&[batch, horizon], value)?,
-            CostGradient {
-                position: Some(from_vec(&[batch, horizon, dof], grad_position)?),
-                torque: Some(from_vec(&[batch, horizon, dof], grad_torque)?),
-                ..CostGradient::default()
-            },
-        ))
+        Ok(())
     }
 }
 

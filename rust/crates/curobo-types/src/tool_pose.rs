@@ -77,9 +77,24 @@ impl ToolPose {
         &self.position
     }
 
+    /// Mutable position tensor `[B, H, L, 3]`.
+    pub fn position_mut(&mut self) -> &mut Tensor {
+        &mut self.position
+    }
+
     /// Quaternion tensor `[B, H, L, 4]` in `wxyz` order.
     pub fn quaternion(&self) -> &Tensor {
         &self.quaternion
+    }
+
+    /// Mutable quaternion tensor `[B, H, L, 4]` in `wxyz` order.
+    pub fn quaternion_mut(&mut self) -> &mut Tensor {
+        &mut self.quaternion
+    }
+
+    /// Mutable position and quaternion buffers of one tool-pose batch.
+    pub fn data_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (self.position.data_mut(), self.quaternion.data_mut())
     }
 
     /// `[B, H, L]` shape prefix.

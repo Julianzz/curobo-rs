@@ -95,8 +95,48 @@ impl NormalEquations {
             });
         }
 
-        let mut jtj = vec![0.0f32; dim * dim];
-        let mut gradient = vec![0.0f32; dim];
+        let mut system = Self {
+            dim,
+            residual_count: residual.len(),
+            jtj: vec![0.0f32; dim * dim],
+            gradient: vec![0.0f32; dim],
+        };
+        system.form_into(jacobian, residual, dim)?;
+        Ok(system)
+    }
+
+    /// Form `JtJ` and `J^T r` into reusable buffers.
+    pub fn form_into(
+        &mut self,
+        jacobian: &[f32],
+        residual: &[f32],
+        dim: usize,
+    ) -> Result<(), OptimError> {
+        if dim == 0 || residual.is_empty() || jacobian.len() != residual.len() * dim {
+            return Err(OptimError::Shape {
+                what: "lm normal equations",
+                expected: residual.len() * dim,
+                found: jacobian.len(),
+            });
+        }
+        if residual
+            .iter()
+            .chain(jacobian)
+            .any(|value| !value.is_finite())
+        {
+            return Err(OptimError::NonFinite {
+                field: "lm linearization",
+                value: f32::NAN,
+            });
+        }
+        self.dim = dim;
+        self.residual_count = residual.len();
+        self.jtj.resize(dim * dim, 0.0);
+        self.gradient.resize(dim, 0.0);
+        let jtj = &mut self.jtj;
+        let gradient = &mut self.gradient;
+        jtj.fill(0.0);
+        gradient.fill(0.0);
         for row in 0..residual.len() {
             let jacobian_row = &jacobian[row * dim..(row + 1) * dim];
             for column in 0..dim {
@@ -114,12 +154,7 @@ impl NormalEquations {
                 jtj[right * dim + left] = jtj[left * dim + right];
             }
         }
-        Ok(Self {
-            dim,
-            residual_count: residual.len(),
-            jtj,
-            gradient,
-        })
+        Ok(())
     }
 
     /// Number of variables.
@@ -151,6 +186,22 @@ impl NormalEquations {
     /// positive, a Cholesky pivot falls below `1e-12`, or the solution is not
     /// finite.
     pub fn solve(&self, damping: f32) -> Result<Vec<f32>, OptimError> {
+        let dim = self.dim;
+        let mut cholesky = vec![0.0f32; dim * dim];
+        let mut intermediate = vec![0.0f32; dim];
+        let mut delta = vec![0.0f32; dim];
+        self.solve_into(damping, &mut cholesky, &mut intermediate, &mut delta)?;
+        Ok(delta)
+    }
+
+    /// Solve the damped system into caller-owned scratch buffers.
+    pub fn solve_into(
+        &self,
+        damping: f32,
+        cholesky: &mut [f32],
+        intermediate: &mut [f32],
+        delta: &mut [f32],
+    ) -> Result<(), OptimError> {
         if !damping.is_finite() || damping <= 0.0 {
             return Err(OptimError::Config {
                 field: "lm damping",
@@ -158,6 +209,15 @@ impl NormalEquations {
                 value: damping,
             });
         }
+        let dim = self.dim;
+        if cholesky.len() != dim * dim || intermediate.len() != dim || delta.len() != dim {
+            return Err(OptimError::Shape {
+                what: "lm solve buffers",
+                expected: dim * dim + 2 * dim,
+                found: cholesky.len() + intermediate.len() + delta.len(),
+            });
+        }
+        cholesky.fill(0.0);
         for index in 0..self.dim {
             let diagonal = self.jtj[index * self.dim + index];
             if !diagonal.is_finite() || diagonal <= 0.0 {
@@ -167,8 +227,6 @@ impl NormalEquations {
             }
         }
 
-        let dim = self.dim;
-        let mut cholesky = vec![0.0f32; dim * dim];
         for row in 0..dim {
             for column in 0..=row {
                 let mut sum = self.jtj[row * dim + column];
@@ -197,7 +255,6 @@ impl NormalEquations {
             }
         }
 
-        let mut intermediate = vec![0.0f32; dim];
         for row in 0..dim {
             let mut sum = -self.gradient[row];
             for index in 0..row {
@@ -205,7 +262,6 @@ impl NormalEquations {
             }
             intermediate[row] = sum / cholesky[row * dim + row];
         }
-        let mut delta = vec![0.0f32; dim];
         for row in (0..dim).rev() {
             let mut sum = intermediate[row];
             for index in (row + 1)..dim {
@@ -218,7 +274,65 @@ impl NormalEquations {
                 });
             }
         }
-        Ok(delta)
+        Ok(())
+    }
+}
+
+/// Reusable buffers of one Levenberg-Marquardt solve.
+#[derive(Debug)]
+pub struct LmWorkspace {
+    system: NormalEquations,
+    cholesky: Vec<f32>,
+    intermediate: Vec<f32>,
+    delta: Vec<f32>,
+    residual: Vec<f32>,
+    jacobian: Vec<f32>,
+    trial: Vec<f32>,
+    trial_residual: Vec<f32>,
+    trial_jacobian: Vec<f32>,
+}
+
+impl LmWorkspace {
+    /// Allocate scratch for `dim` variables and `residual_count` residuals.
+    pub fn new(dim: usize, residual_count: usize) -> Result<Self, OptimError> {
+        if dim == 0 || residual_count == 0 {
+            return Err(OptimError::Shape {
+                what: "lm workspace",
+                expected: 1,
+                found: dim.min(residual_count),
+            });
+        }
+        Ok(Self {
+            system: NormalEquations {
+                dim,
+                residual_count,
+                jtj: vec![0.0f32; dim * dim],
+                gradient: vec![0.0f32; dim],
+            },
+            cholesky: vec![0.0f32; dim * dim],
+            intermediate: vec![0.0f32; dim],
+            delta: vec![0.0f32; dim],
+            residual: vec![0.0f32; residual_count],
+            jacobian: vec![0.0f32; residual_count * dim],
+            trial: vec![0.0f32; dim],
+            trial_residual: vec![0.0f32; residual_count],
+            trial_jacobian: vec![0.0f32; residual_count * dim],
+        })
+    }
+
+    fn resize(&mut self, dim: usize, residual_count: usize) {
+        self.system.dim = dim;
+        self.system.residual_count = residual_count;
+        self.system.jtj.resize(dim * dim, 0.0);
+        self.system.gradient.resize(dim, 0.0);
+        self.cholesky.resize(dim * dim, 0.0);
+        self.intermediate.resize(dim, 0.0);
+        self.delta.resize(dim, 0.0);
+        self.residual.resize(residual_count, 0.0);
+        self.jacobian.resize(residual_count * dim, 0.0);
+        self.trial.resize(dim, 0.0);
+        self.trial_residual.resize(residual_count, 0.0);
+        self.trial_jacobian.resize(residual_count * dim, 0.0);
     }
 }
 
@@ -498,6 +612,110 @@ impl LevenbergMarquardt {
         Ok(LmDecision {
             accepted,
             trust_ratio,
+            damping: self.damping,
+        })
+    }
+
+    /// Minimize with caller-owned buffers; no heap allocation after warmup.
+    pub fn minimize_with_workspace(
+        &mut self,
+        objective: &mut dyn LeastSquaresObjective,
+        position: &mut [f32],
+        workspace: &mut LmWorkspace,
+    ) -> Result<LmResult, OptimError> {
+        let dim = position.len();
+        if dim == 0 {
+            return Err(OptimError::Shape {
+                what: "lm dimension",
+                expected: 1,
+                found: 0,
+            });
+        }
+        let residual_count = objective.residual_count(dim);
+        if residual_count == 0 {
+            return Err(OptimError::Shape {
+                what: "lm residual count",
+                expected: 1,
+                found: 0,
+            });
+        }
+        workspace.resize(dim, residual_count);
+        let LmWorkspace {
+            system,
+            cholesky,
+            intermediate,
+            delta,
+            residual,
+            jacobian,
+            trial,
+            trial_residual,
+            trial_jacobian,
+        } = &mut *workspace;
+        let mut cost = objective.residual_and_jacobian(position, residual, jacobian)?;
+        check_finite(cost, residual, jacobian)?;
+        let mut converged = infinity_norm(residual) <= self.config.residual_tolerance;
+        let mut iterations = 0;
+        while iterations < self.config.max_iters && !converged {
+            system.form_into(jacobian, residual, dim)?;
+            let mut damping_attempts = 0u32;
+            let predicted_reduction = loop {
+                match system.solve_into(self.damping, cholesky, intermediate, delta) {
+                    Ok(()) => {
+                        let reduction = delta
+                            .iter()
+                            .zip(system.gradient())
+                            .map(|(&step, &gradient)| step * (self.damping * step - gradient))
+                            .sum::<f32>();
+                        let predicted = 0.5 * reduction;
+                        if !predicted.is_finite() {
+                            return Err(OptimError::Numerical {
+                                what: "levenberg-marquardt predicted reduction is not finite",
+                            });
+                        }
+                        break predicted;
+                    }
+                    Err(error @ OptimError::Numerical { .. }) => {
+                        if damping_attempts >= self.config.max_damping_retries {
+                            return Err(error);
+                        }
+                        damping_attempts += 1;
+                        let escalated =
+                            (self.damping * self.config.lambda_factor).min(self.config.lambda_max);
+                        if escalated <= self.damping {
+                            return Err(error);
+                        }
+                        self.damping = escalated;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            for (value, (position_value, step)) in
+                trial.iter_mut().zip(position.iter().zip(delta.iter()))
+            {
+                *value = position_value + step;
+            }
+            let trial_cost =
+                objective.residual_and_jacobian(trial, trial_residual, trial_jacobian)?;
+            check_finite(trial_cost, trial_residual, trial_jacobian)?;
+            let decision = self.decide(cost, trial_cost, predicted_reduction)?;
+            iterations += 1;
+            if decision.accepted {
+                position.copy_from_slice(trial);
+                residual.copy_from_slice(trial_residual);
+                jacobian.copy_from_slice(trial_jacobian);
+                cost = trial_cost;
+                converged = infinity_norm(residual) <= self.config.residual_tolerance;
+            } else if self.damping >= self.config.lambda_max {
+                break;
+            }
+        }
+        Ok(LmResult {
+            iterations,
+            accepted_steps: self.accepted_steps,
+            rejected_steps: self.rejected_steps,
+            cost,
+            residual_norm: infinity_norm(residual),
+            converged,
             damping: self.damping,
         })
     }

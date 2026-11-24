@@ -16,7 +16,7 @@ use crate::pose_metric::{
     Matrix3, quadratic_metric, quadratic_position_metric, quadratic_rotation_metric, quat_mul,
     quat_to_matrix, quaternion_cotangent,
 };
-use crate::tensor_util::{from_vec, require_finite};
+use crate::tensor_util::require_finite;
 
 /// Coordinate frame in which pose residuals and their projectors are expressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,6 +336,33 @@ pub struct ToolPoseOutput {
     pub goalset_index: Vec<u32>,
 }
 
+impl ToolPoseOutput {
+    /// Allocate a zero-filled tool-pose output for a fixed grid.
+    pub fn zeros(batch: usize, horizon: usize, links: usize) -> Result<Self, CostError> {
+        Ok(Self {
+            output: CostOutput::new(
+                Tensor::zeros(&[batch, horizon])?,
+                CostGradient {
+                    tool_position: Some(Tensor::zeros(&[batch, horizon, links, 3])?),
+                    tool_quaternion: Some(Tensor::zeros(&[batch, horizon, links, 4])?),
+                    ..CostGradient::default()
+                },
+            ),
+            position_distance: Tensor::zeros(&[batch, horizon, links])?,
+            rotation_distance: Tensor::zeros(&[batch, horizon, links])?,
+            goalset_index: vec![0; batch * horizon * links],
+        })
+    }
+}
+
+struct ToolPoseParams {
+    links: usize,
+    batch: usize,
+    horizon: usize,
+    goal_horizon: usize,
+    goalset: usize,
+}
+
 /// Absolute multi-link tool-pose cost.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolPoseCost {
@@ -407,6 +434,42 @@ impl ToolPoseCost {
         idxs_goal: &[usize],
         valid_steps: Option<&[usize]>,
     ) -> Result<ToolPoseOutput, CostError> {
+        let params = self.validate(current, goal, idxs_goal)?;
+        let steps = self.resolve_valid_steps(params.batch, params.horizon, valid_steps)?;
+        let mut output = ToolPoseOutput::zeros(params.batch, params.horizon, params.links)?;
+        self.evaluate_into(&mut output, &params, current, goal, idxs_goal, &steps)?;
+        Ok(output)
+    }
+
+    /// Evaluate into a preallocated output with caller-owned valid steps.
+    ///
+    /// `steps` must have one entry per batch row; no heap allocation happens
+    /// when the output has the expected shapes.
+    pub fn forward_into(
+        &self,
+        output: &mut ToolPoseOutput,
+        current: &ToolPose,
+        goal: &GoalToolPose,
+        idxs_goal: &[usize],
+        steps: &[usize],
+    ) -> Result<(), CostError> {
+        let params = self.validate(current, goal, idxs_goal)?;
+        if steps.len() != params.batch {
+            return Err(CostError::Shape {
+                what: "tool_pose valid_steps",
+                expected: vec![params.batch],
+                found: vec![steps.len()],
+            });
+        }
+        self.evaluate_into(output, &params, current, goal, idxs_goal, steps)
+    }
+
+    fn validate(
+        &self,
+        current: &ToolPose,
+        goal: &GoalToolPose,
+        idxs_goal: &[usize],
+    ) -> Result<ToolPoseParams, CostError> {
         self.check_frames(current.tool_frames())?;
         self.check_frames(goal.tool_frames())?;
         let links = self.cfg.tool_frames.len();
@@ -452,7 +515,73 @@ impl ToolPoseCost {
                 detail: format!("index {index} is outside {goal_batch} goal rows"),
             });
         }
-        let steps = self.resolve_valid_steps(batch, horizon, valid_steps)?;
+        Ok(ToolPoseParams {
+            links,
+            batch,
+            horizon,
+            goal_horizon,
+            goalset,
+        })
+    }
+
+    fn evaluate_into(
+        &self,
+        output: &mut ToolPoseOutput,
+        params: &ToolPoseParams,
+        current: &ToolPose,
+        goal: &GoalToolPose,
+        idxs_goal: &[usize],
+        steps: &[usize],
+    ) -> Result<(), CostError> {
+        let ToolPoseParams {
+            links,
+            batch,
+            horizon,
+            goal_horizon,
+            goalset,
+            ..
+        } = *params;
+        if output.output.value.shape() != [batch, horizon]
+            || output.position_distance.shape() != [batch, horizon, links]
+            || output.rotation_distance.shape() != [batch, horizon, links]
+            || output.goalset_index.len() != batch * horizon * links
+        {
+            return Err(CostError::Shape {
+                what: "tool_pose output",
+                expected: vec![batch, horizon, links],
+                found: output.position_distance.shape().to_vec(),
+            });
+        }
+        let value = output.output.value.data_mut();
+        let gradient_position = output
+            .output
+            .gradient
+            .tool_position
+            .as_mut()
+            .ok_or_else(|| CostError::Invalid {
+                what: "tool_pose output gradient",
+                detail: "missing tool position gradient".to_owned(),
+            })?
+            .data_mut();
+        let gradient_quaternion = output
+            .output
+            .gradient
+            .tool_quaternion
+            .as_mut()
+            .ok_or_else(|| CostError::Invalid {
+                what: "tool_pose output gradient",
+                detail: "missing tool quaternion gradient".to_owned(),
+            })?
+            .data_mut();
+        let position_distance = output.position_distance.data_mut();
+        let rotation_distance = output.rotation_distance.data_mut();
+        let goalset_index = &mut output.goalset_index;
+        value.fill(0.0);
+        gradient_position.fill(0.0);
+        gradient_quaternion.fill(0.0);
+        position_distance.fill(0.0);
+        rotation_distance.fill(0.0);
+        goalset_index.fill(0);
 
         let position_weight = self.cfg.base.weight[0];
         let rotation_weight = self.cfg.base.weight[1];
@@ -460,13 +589,6 @@ impl ToolPoseCost {
         let current_quaternion = current.quaternion().data();
         let goal_position = goal.position().data();
         let goal_quaternion = goal.quaternion().data();
-
-        let mut value = vec![0.0f32; batch * horizon];
-        let mut gradient_position = vec![0.0f32; batch * horizon * links * 3];
-        let mut gradient_quaternion = vec![0.0f32; batch * horizon * links * 4];
-        let mut position_distance = vec![0.0f32; batch * horizon * links];
-        let mut rotation_distance = vec![0.0f32; batch * horizon * links];
-        let mut goalset_index = vec![0u32; batch * horizon * links];
 
         for b in 0..batch {
             for h in 0..horizon {
@@ -601,23 +723,7 @@ impl ToolPoseCost {
                 }
             }
         }
-
-        Ok(ToolPoseOutput {
-            output: CostOutput::new(
-                from_vec(&[batch, horizon], value)?,
-                CostGradient {
-                    tool_position: Some(from_vec(&[batch, horizon, links, 3], gradient_position)?),
-                    tool_quaternion: Some(from_vec(
-                        &[batch, horizon, links, 4],
-                        gradient_quaternion,
-                    )?),
-                    ..CostGradient::default()
-                },
-            ),
-            position_distance: from_vec(&[batch, horizon, links], position_distance)?,
-            rotation_distance: from_vec(&[batch, horizon, links], rotation_distance)?,
-            goalset_index,
-        })
+        Ok(())
     }
 
     /// Feasibility of the terminal and path tolerances, `[batch, horizon]` as `0`/`1`.

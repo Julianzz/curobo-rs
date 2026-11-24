@@ -14,19 +14,40 @@
 
 use curobo_collision::Scene;
 use curobo_cost::{
-    Bounds, CSpaceCostCfg, CSpaceCostType, JointLimits, PositionCSpaceCost, PositionCSpaceInputs,
-    SceneCollisionCost, SceneCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria,
+    Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostOutput, JointLimits, PositionCSpaceCost,
+    PositionCSpaceInputs, PositionCSpaceWorkspace, SceneCollisionCost, SceneCollisionCostCfg,
+    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria,
 };
-use curobo_kinematics::Kinematics;
+use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_trajectory::{
-    InterpolationPlan, InterpolationRequest, InterpolationWorkspace, interpolate_into,
+    InterpolationPlan, InterpolationRequest, InterpolationWorkspace, JointStateBuffer,
+    interpolate_into,
 };
 use curobo_types::{
-    GoalToolPose, JointState, Pose, SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming,
+    GoalToolPose, JointState, Pose, ShapeError, SplineTrajectory, Tensor, TrajectoryTiming,
+    TypeError, UniformTiming,
 };
 use std::sync::Arc;
 
 use crate::{IkSolver, IkSolverCfg};
+
+impl From<ShapeError> for TrajOptError {
+    fn from(error: ShapeError) -> Self {
+        Self::Trajectory(format!("{error:?}"))
+    }
+}
+
+impl From<TypeError> for TrajOptError {
+    fn from(error: TypeError) -> Self {
+        Self::Kinematics(format!("{error:?}"))
+    }
+}
+
+impl From<CostError> for TrajOptError {
+    fn from(error: CostError) -> Self {
+        Self::Cost(format!("{error:?}"))
+    }
+}
 
 /// Typed failures of trajectory optimization and result consumption.
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +300,31 @@ impl TrajOptResult {
     }
 }
 
+/// Caller-owned scalar outputs of one in-place trajectory solve.
+pub struct TrajOptScratch<'a> {
+    /// Dense sample interval in seconds.
+    pub dt: &'a mut f32,
+    /// Final trajectory cost.
+    pub cost: &'a mut f32,
+    /// Physical trajectory duration in seconds.
+    pub duration: &'a mut f32,
+    /// Number of descent iterations performed.
+    pub iterations: &'a mut usize,
+}
+
+struct TrajOptWorkspace {
+    controls: Tensor,
+    buffer: JointStateBuffer,
+    dense_state: JointState,
+    fk_state: KinematicsState,
+    fk_workspace: KinematicsWorkspace,
+    spline: SplineTrajectory,
+    interpolation: InterpolationWorkspace,
+    cspace: CostOutput,
+    scene: CostOutput,
+    cspace_defaults: PositionCSpaceWorkspace,
+}
+
 /// Reusable joint-space and Cartesian trajectory optimizer.
 pub struct TrajOptSolver {
     kinematics: Kinematics,
@@ -290,6 +336,7 @@ pub struct TrajOptSolver {
     lower: Vec<f32>,
     upper: Vec<f32>,
     ik: IkSolver,
+    workspace: TrajOptWorkspace,
 }
 
 impl TrajOptSolver {
@@ -377,6 +424,42 @@ impl TrajOptSolver {
         .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
         let ik = IkSolver::new(kinematics.clone(), IkSolverCfg::default())
             .map_err(|error| TrajOptError::Ik(format!("{error:?}")))?;
+        let dof = lower.len();
+        let controls = cfg.trajectory_steps + 1;
+        let spans = controls.saturating_sub(3);
+        let duration = cfg.knot_dt * spans as f32;
+        let samples = (duration / cfg.max_dt).ceil() as usize + 1;
+        let sphere_count = kinematics.num_spheres();
+        let joint_names = kinematics.joint_names().to_vec();
+        let spline = SplineTrajectory::new(
+            Tensor::zeros(&[1, controls, dof])?,
+            joint_names,
+            TrajectoryTiming::Uniform(
+                UniformTiming::new(Tensor::filled(&[1], cfg.knot_dt)?)
+                    .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            ),
+        )
+        .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let workspace = TrajOptWorkspace {
+            controls: Tensor::zeros(&[1, controls, dof])?,
+            buffer: JointStateBuffer::zeros(&[1, samples], dof, true)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            dense_state: JointState::zeros(&[1, samples, dof], None)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            fk_state: kinematics
+                .allocate_state(1, samples)
+                .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?,
+            fk_workspace: KinematicsWorkspace::new(&kinematics),
+            spline,
+            interpolation: InterpolationWorkspace::new(dof)
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
+            cspace: CostOutput::zeros_position(&[1, samples, dof])
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            scene: CostOutput::zeros(&[1, samples], &[1, samples, sphere_count, 4])
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+            cspace_defaults: PositionCSpaceWorkspace::new(1, samples, dof)
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?,
+        };
         Ok(Self {
             kinematics,
             cfg,
@@ -387,6 +470,7 @@ impl TrajOptSolver {
             lower,
             upper,
             ik,
+            workspace,
         })
     }
 
@@ -516,6 +600,184 @@ impl TrajOptSolver {
             control_points: Some(controls),
             reason: None,
         })
+    }
+
+    /// Optimize a joint-space path into caller-owned buffers.
+    ///
+    /// The solver reuses its spline, interpolation, and cost buffers. A warmed
+    /// call performs no heap allocation as long as `positions` has enough
+    /// capacity for the dense trajectory.
+    pub fn solve_cspace_values(
+        &mut self,
+        start: &[f32],
+        goal: &[f32],
+        positions: &mut Vec<f32>,
+        scratch: &mut TrajOptScratch<'_>,
+    ) -> Result<bool, TrajOptError> {
+        let TrajOptScratch {
+            dt,
+            cost,
+            duration,
+            iterations,
+        } = &mut *scratch;
+        let dof = self.kinematics.dof();
+        if start.len() != dof || goal.len() != dof {
+            return Err(TrajOptError::InvalidInput(
+                "start and goal must be one state in joint order",
+            ));
+        }
+        if !start.iter().chain(goal).all(|value| value.is_finite()) {
+            return Err(TrajOptError::InvalidInput("joint states must be finite"));
+        }
+        for (joint, &value) in goal.iter().enumerate() {
+            if value < self.lower[joint] || value > self.upper[joint] {
+                return Ok(false);
+            }
+        }
+        self.linear_controls_into(start, goal);
+        let mut best_cost = f32::INFINITY;
+        let mut steps_run = 0usize;
+        'stages: for _ in 0..self.cfg.outer_iterations {
+            for budget in [self.cfg.initial_max_iters, self.cfg.finetune_max_iters] {
+                for _ in 0..budget {
+                    steps_run += 1;
+                    self.dense_scratch()?;
+                    let (next, feasible, _collision) = self.path_cost_scratch()?;
+                    if (best_cost - next).abs() <= self.cfg.cost_tolerance || !feasible {
+                        best_cost = next;
+                        break 'stages;
+                    }
+                    best_cost = next;
+                    self.relax_controls_into(goal);
+                }
+            }
+        }
+        if !best_cost.is_finite() {
+            return Ok(false);
+        }
+        let (_, feasible, collision) = self.path_cost_scratch()?;
+        if !feasible || collision > 0.0 {
+            return Ok(false);
+        }
+        let samples = self.dense_scratch()?;
+        let actual_dt = self
+            .workspace
+            .buffer
+            .dt()
+            .and_then(|tensor| tensor.data().first().copied())
+            .ok_or_else(|| {
+                TrajOptError::Trajectory("the dense plan has no uniform time step".to_owned())
+            })?;
+        positions.resize(samples * dof, 0.0);
+        positions.copy_from_slice(self.workspace.buffer.position().data());
+        **dt = actual_dt;
+        **cost = best_cost;
+        **duration = (samples.saturating_sub(1)) as f32 * actual_dt;
+        **iterations = steps_run;
+        Ok(true)
+    }
+
+    fn linear_controls_into(&mut self, start: &[f32], goal: &[f32]) {
+        let controls = self.workspace.controls.data_mut();
+        let count = self.cfg.trajectory_steps + 1;
+        let dof = goal.len();
+        for step in 0..count {
+            let alpha = step as f32 / (count - 1) as f32;
+            for joint in 0..dof {
+                controls[step * dof + joint] = start[joint] + alpha * (goal[joint] - start[joint]);
+            }
+        }
+    }
+
+    fn relax_controls_into(&mut self, goal: &[f32]) {
+        let controls = self.workspace.controls.data_mut();
+        let horizon = self.cfg.trajectory_steps + 1;
+        let dof = goal.len();
+        for step in 1..horizon.saturating_sub(1) {
+            let alpha = 0.1 * (step as f32 / horizon as f32);
+            for (joint, &target) in goal.iter().enumerate().take(dof) {
+                let index = step * dof + joint;
+                controls[index] += alpha * (target - controls[index]);
+            }
+        }
+    }
+
+    fn dense_scratch(&mut self) -> Result<usize, TrajOptError> {
+        let TrajOptWorkspace {
+            buffer,
+            spline,
+            interpolation,
+            ..
+        } = &mut self.workspace;
+        let plan = InterpolationPlan::new(spline, InterpolationRequest::new(self.cfg.max_dt))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        buffer
+            .resize(&[1, plan.samples()], plan.dof(), plan.dt().is_some())
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        interpolate_into(spline, plan, buffer, interpolation)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        Ok(plan.samples())
+    }
+
+    fn path_cost_scratch(&mut self) -> Result<(f32, bool, f32), TrajOptError> {
+        let dof = self.kinematics.dof();
+        let spheres = self.kinematics.num_spheres();
+        let TrajOptWorkspace {
+            buffer,
+            dense_state,
+            fk_state,
+            fk_workspace,
+            cspace,
+            scene,
+            cspace_defaults,
+            ..
+        } = &mut self.workspace;
+        let samples = buffer.position().shape()[1];
+        cspace.value.resize(&[1, samples], 0.0)?;
+        cspace
+            .gradient
+            .position
+            .as_mut()
+            .expect("the c-space output owns a position gradient")
+            .resize(&[1, samples, dof], 0.0)?;
+        cspace
+            .gradient
+            .torque
+            .as_mut()
+            .expect("the c-space output owns a torque gradient")
+            .resize(&[1, samples, dof], 0.0)?;
+        cspace_defaults.resize(1, samples, dof)?;
+        dense_state.position_mut().resize(&[1, samples, dof], 0.0)?;
+        dense_state
+            .position_mut()
+            .data_mut()
+            .copy_from_slice(buffer.position().data());
+        fk_state.resize(1, samples)?;
+        self.kinematics
+            .forward_into(fk_state, fk_workspace, dense_state)
+            .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+        let inputs = PositionCSpaceInputs::new(buffer.position());
+        self.cspace.forward_into(cspace, &inputs, cspace_defaults)?;
+        let mut total = cspace.value.data().iter().copied().sum::<f32>();
+        let mut collision_cost = 0.0f32;
+        if let Some(world) = self.scene.as_deref() {
+            scene.value.resize(&[1, samples], 0.0)?;
+            scene
+                .gradient
+                .spheres
+                .as_mut()
+                .expect("the scene output owns a sphere gradient")
+                .resize(&[1, samples, spheres, 4], 0.0)?;
+            self.scene_collision
+                .forward_into(scene, world, fk_state.robot_spheres(), None)?;
+            collision_cost = scene.value.data()[0];
+            total += collision_cost;
+        }
+        Ok((
+            total,
+            collision_cost <= 0.0 && total.is_finite(),
+            collision_cost,
+        ))
     }
 
     /// Optimize a Cartesian path by seeding the endpoint with the owned IK solver.

@@ -150,6 +150,29 @@ impl CostOutput {
         Self { value, gradient }
     }
 
+    /// Allocate a zero-filled value tensor and sphere gradient.
+    pub fn zeros(value_shape: &[usize], spheres_shape: &[usize]) -> Result<Self, CostError> {
+        Ok(Self {
+            value: Tensor::zeros(value_shape)?,
+            gradient: CostGradient {
+                spheres: Some(Tensor::zeros(spheres_shape)?),
+                ..CostGradient::default()
+            },
+        })
+    }
+
+    /// Allocate a zero-filled c-space value and its joint derivatives.
+    pub fn zeros_position(shape: &[usize]) -> Result<Self, CostError> {
+        Ok(Self {
+            value: Tensor::zeros(&shape[..2])?,
+            gradient: CostGradient {
+                position: Some(Tensor::zeros(shape)?),
+                torque: Some(Tensor::zeros(shape)?),
+                ..CostGradient::default()
+            },
+        })
+    }
+
     /// Apply cuRobo's binary collision encoding to the value.
     ///
     /// Collision terms clamp to one and then add one to every positive entry,

@@ -12,9 +12,10 @@
 use curobo_collision::{LinkInertial, Scene};
 use curobo_cost::ToolPoseCriteria;
 use curobo_graph::{BidirectionalRrt, EdgeValidator, GraphPlannerConfig};
-use curobo_solver::{TrajOptConfig, TrajOptResult, TrajOptSolver};
+use curobo_solver::{TrajOptConfig, TrajOptResult, TrajOptScratch, TrajOptSolver};
 use curobo_types::{GoalToolPose, JointState, Tensor, Vec3};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Typed failures of motion-planner configuration and requests.
@@ -51,6 +52,8 @@ pub enum AttemptKind {
     /// Graph-seeded trajectory optimization.
     Graph,
 }
+
+const REUSABLE_RESULT_SLOTS: usize = 1024;
 
 /// Final status of one planning request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,9 +191,8 @@ pub struct PlannerTelemetry {
     pub reused_calls: usize,
 }
 
-/// One planning outcome with per-problem success flags.
-#[derive(Clone, Debug)]
-pub struct MotionPlannerResult {
+#[derive(Debug)]
+struct ResultSlot {
     positions: Tensor,
     joint_names: Vec<String>,
     success: Vec<bool>,
@@ -200,6 +202,37 @@ pub struct MotionPlannerResult {
     attempts: Vec<AttemptKind>,
 }
 
+impl ResultSlot {
+    fn new(
+        dof: usize,
+        joint_names: &[String],
+        max_steps: usize,
+        max_attempts: usize,
+    ) -> Result<Self, MotionPlannerError> {
+        Ok(Self {
+            positions: Tensor::zeros(&[1, max_steps, dof])
+                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?,
+            joint_names: joint_names.to_vec(),
+            success: vec![false],
+            status: MotionPlannerStatus::NoSolution,
+            cost: f32::INFINITY,
+            duration: 0.0,
+            attempts: Vec::with_capacity(max_attempts.max(1)),
+        })
+    }
+}
+
+/// One planning outcome with per-problem success flags.
+#[derive(Clone, Debug)]
+pub struct MotionPlannerResult {
+    slot: Arc<ResultSlot>,
+}
+
+struct PlannerScratch {
+    endpoint_values: Vec<f32>,
+    positions: Vec<f32>,
+}
+
 impl MotionPlannerResult {
     fn no_solution(
         dof: usize,
@@ -207,79 +240,92 @@ impl MotionPlannerResult {
         status: MotionPlannerStatus,
         attempts: Vec<AttemptKind>,
     ) -> Result<Self, MotionPlannerError> {
-        let positions = Tensor::zeros(&[1, 1, dof])
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let max_steps = 1;
+        let mut slot = ResultSlot::new(dof, &joint_names, max_steps, attempts.len())?;
+        slot.status = status;
+        slot.attempts = attempts;
         Ok(Self {
-            positions,
-            joint_names,
-            success: vec![false],
-            status,
-            cost: f32::INFINITY,
-            duration: 0.0,
-            attempts,
+            slot: Arc::new(slot),
         })
     }
 
-    fn from_trajopt(result: &TrajOptResult, attempts: Vec<AttemptKind>) -> Self {
+    fn from_trajopt(
+        result: &TrajOptResult,
+        attempts: Vec<AttemptKind>,
+    ) -> Result<Self, MotionPlannerError> {
         let status = if result.is_success() {
             MotionPlannerStatus::Success
         } else {
             MotionPlannerStatus::NoSolution
         };
-        let positions = result.positions().cloned().unwrap_or_else(|| {
-            Tensor::zeros(&[1, 1, result.joint_names().len()])
-                .expect("zero tensor with validated shape")
-        });
-        Self {
-            positions,
-            joint_names: result.joint_names().to_vec(),
-            success: vec![result.is_success()],
-            status,
-            cost: result.cost(),
-            duration: result.duration(),
-            attempts,
+        let dof = result.joint_names().len();
+        let steps = result
+            .positions()
+            .and_then(|positions| positions.shape().get(1).copied())
+            .unwrap_or(1);
+        let mut slot = ResultSlot::new(dof, result.joint_names(), steps, attempts.len())?;
+        slot.positions
+            .resize(&[1, steps, dof], 0.0)
+            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        if let Some(positions) = result.positions() {
+            slot.positions.data_mut().copy_from_slice(positions.data());
+        }
+        slot.success[0] = result.is_success();
+        slot.status = status;
+        slot.cost = result.cost();
+        slot.duration = result.duration();
+        slot.attempts = attempts;
+        Ok(Self {
+            slot: Arc::new(slot),
+        })
+    }
+
+    fn set_attempts(&mut self, attempts: &[AttemptKind]) {
+        if let Some(slot) = Arc::get_mut(&mut self.slot) {
+            slot.attempts.clear();
+            slot.attempts.extend_from_slice(attempts);
         }
     }
 
     /// Per-problem success flags.
     pub fn success(&self) -> &[bool] {
-        &self.success
+        &self.slot.success
     }
 
     /// Whether any problem succeeded.
     #[must_use]
     pub fn any_success(&self) -> bool {
-        self.success.iter().any(|flag| *flag)
+        self.success().iter().any(|flag| *flag)
     }
 
     /// Dense joint positions `[batch, horizon, dof]`.
     pub fn positions(&self) -> &Tensor {
-        &self.positions
+        &self.slot.positions
     }
 
     /// Joint names in the order of the last tensor axis.
     pub fn joint_names(&self) -> &[String] {
-        &self.joint_names
+        &self.slot.joint_names
     }
 
     /// Terminal status after all attempts.
-    pub const fn status(&self) -> MotionPlannerStatus {
-        self.status
+    pub fn status(&self) -> MotionPlannerStatus {
+        self.slot.status
     }
 
     /// Selected trajectory cost.
-    pub const fn cost(&self) -> f32 {
-        self.cost
+    pub fn cost(&self) -> f32 {
+        self.slot.cost
     }
 
     /// Selected trajectory duration in seconds.
-    pub const fn duration(&self) -> f32 {
-        self.duration
+    pub fn duration(&self) -> f32 {
+        self.slot.duration
     }
 
     /// Attempts run in request order.
     pub fn attempts(&self) -> &[AttemptKind] {
-        &self.attempts
+        &self.slot.attempts
     }
 }
 
@@ -449,6 +495,9 @@ pub struct MotionPlanner {
     enabled_links: HashSet<String>,
     sphere_owners: Vec<String>,
     link_inertials: HashMap<String, LinkInertial>,
+    result_slots: Vec<Arc<ResultSlot>>,
+    scratch: PlannerScratch,
+    max_steps: usize,
 }
 
 impl MotionPlanner {
@@ -506,6 +555,24 @@ impl MotionPlanner {
             .iter()
             .map(|sphere| links[sphere.link].name.clone())
             .collect::<Vec<_>>();
+        let names = trajopt.joint_names().to_vec();
+        let controls = cfg.trajopt.trajectory_steps + 1;
+        let spans = controls.saturating_sub(3);
+        let duration = cfg.trajopt.knot_dt * spans as f32;
+        let max_steps = (duration / cfg.trajopt.max_dt).ceil() as usize + 1;
+        let scratch = PlannerScratch {
+            endpoint_values: vec![0.0; dof],
+            positions: vec![0.0; max_steps * dof],
+        };
+        let mut result_slots = Vec::with_capacity(REUSABLE_RESULT_SLOTS);
+        for _ in 0..REUSABLE_RESULT_SLOTS {
+            result_slots.push(Arc::new(ResultSlot::new(
+                dof,
+                &names,
+                max_steps,
+                cfg.max_attempts,
+            )?));
+        }
         Ok(Self {
             trajopt,
             cfg,
@@ -521,6 +588,9 @@ impl MotionPlanner {
             enabled_links,
             sphere_owners,
             link_inertials: HashMap::new(),
+            result_slots,
+            scratch,
+            max_steps,
         })
     }
 
@@ -530,6 +600,23 @@ impl MotionPlanner {
         } else {
             Ok(())
         }
+    }
+
+    fn prepare_result_slot<'a>(
+        slots: &'a mut Vec<Arc<ResultSlot>>,
+        dof: usize,
+        joint_names: &[String],
+        max_steps: usize,
+        max_attempts: usize,
+    ) -> &'a mut Arc<ResultSlot> {
+        if let Some(index) = slots.iter().position(|slot| Arc::strong_count(slot) == 1) {
+            return &mut slots[index];
+        }
+        slots.push(Arc::new(
+            ResultSlot::new(dof, joint_names, max_steps, max_attempts)
+                .expect("the slot layout was validated at construction"),
+        ));
+        slots.last_mut().expect("a slot was just pushed")
     }
 
     /// Planner telemetry accumulated so far.
@@ -678,14 +765,15 @@ impl MotionPlanner {
         let steps = positions.len() / dof;
         let tensor = Tensor::new(&[1, steps, dof], positions)
             .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let mut slot = ResultSlot::new(dof, self.joint_names(), steps, 1)?;
+        slot.positions.data_mut().copy_from_slice(tensor.data());
+        slot.success[0] = true;
+        slot.status = MotionPlannerStatus::Success;
+        slot.cost = cost;
+        slot.duration = duration;
+        slot.attempts.push(AttemptKind::Graph);
         Ok(Some(MotionPlannerResult {
-            positions: tensor,
-            joint_names: self.joint_names().to_vec(),
-            success: vec![true],
-            status: MotionPlannerStatus::Success,
-            cost,
-            duration,
-            attempts: vec![AttemptKind::Graph],
+            slot: Arc::new(slot),
         }))
     }
 
@@ -695,6 +783,115 @@ impl MotionPlanner {
         } else {
             AttemptKind::Graph
         }
+    }
+
+    fn can_use_scratch(
+        &self,
+        goal: &GoalToolPose,
+        start: &JointState,
+        max_attempts: usize,
+    ) -> bool {
+        let shape = goal.position().shape();
+        max_attempts.max(1) == 1
+            && self.attempt_kind(0) == AttemptKind::Direct
+            && goal.tool_frames() == self.trajopt.kinematics().tool_frames()
+            && shape.len() == 5
+            && shape[0] == 1
+            && shape[1] == 1
+            && start
+                .joint_names()
+                .is_none_or(|names| names == self.joint_names())
+            && start.position().data().len() == self.lower.len()
+    }
+
+    fn plan_pose_scratch(
+        &mut self,
+        goal: &GoalToolPose,
+        start: &JointState,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        let dof = self.lower.len();
+        let start_values = start.position().data();
+        self.telemetry.attempts += 1;
+        self.telemetry.direct_attempts += 1;
+        let endpoint = {
+            let PlannerScratch {
+                endpoint_values, ..
+            } = &mut self.scratch;
+            self.trajopt
+                .ik_mut()
+                .solve_pose_values(goal, Some(start), endpoint_values)
+                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?
+        };
+        let mut dt = 0.0;
+        let mut cost = f32::INFINITY;
+        let mut duration = 0.0;
+        let mut iterations = 0usize;
+        let solved = if endpoint {
+            let mut output = TrajOptScratch {
+                dt: &mut dt,
+                cost: &mut cost,
+                duration: &mut duration,
+                iterations: &mut iterations,
+            };
+            let PlannerScratch {
+                endpoint_values,
+                positions,
+            } = &mut self.scratch;
+            self.trajopt
+                .solve_cspace_values(start_values, endpoint_values, positions, &mut output)
+                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?
+        } else {
+            false
+        };
+        let _ = (dt, iterations);
+        let success = endpoint && solved;
+        let status = if success {
+            MotionPlannerStatus::Success
+        } else if endpoint {
+            MotionPlannerStatus::NoSolution
+        } else {
+            MotionPlannerStatus::Unreachable
+        };
+        let direct = [AttemptKind::Direct];
+        let attempts: &[AttemptKind] = if endpoint { &direct } else { &[] };
+        self.telemetry.calls += 1;
+        self.telemetry.reused_calls += 1;
+        if success {
+            self.telemetry.successes += 1;
+        } else {
+            self.telemetry.failures += 1;
+        }
+        let steps = if success {
+            self.scratch.positions.len() / dof
+        } else {
+            1
+        };
+        let dof = self.lower.len();
+        let slot = Self::prepare_result_slot(
+            &mut self.result_slots,
+            dof,
+            self.trajopt.joint_names(),
+            self.max_steps,
+            self.cfg.max_attempts,
+        );
+        let result = Arc::get_mut(slot).expect("a free result slot is unique");
+        result
+            .positions
+            .resize(&[1, steps, dof], 0.0)
+            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        if success {
+            result
+                .positions
+                .data_mut()
+                .copy_from_slice(&self.scratch.positions);
+        }
+        result.success[0] = success;
+        result.status = status;
+        result.cost = if success { cost } else { f32::INFINITY };
+        result.duration = if success { duration } else { 0.0 };
+        result.attempts.clear();
+        result.attempts.extend_from_slice(attempts);
+        Ok(MotionPlannerResult { slot: slot.clone() })
     }
 
     fn plan_joint_goal(
@@ -718,7 +915,7 @@ impl MotionPlanner {
                 AttemptKind::Direct => {
                     self.telemetry.direct_attempts += 1;
                     let result = self.direct_attempt(&start, &goal);
-                    MotionPlannerResult::from_trajopt(&result, attempts.clone())
+                    MotionPlannerResult::from_trajopt(&result, attempts.clone())?
                 }
                 AttemptKind::Graph => {
                     self.telemetry.graph_attempts += 1;
@@ -749,7 +946,7 @@ impl MotionPlanner {
             self.telemetry.reused_calls += 1;
         }
         if let Some(ref mut result) = best {
-            result.attempts = attempts.clone();
+            result.set_attempts(&attempts);
         }
         let result = match best {
             Some(result) => {
@@ -788,6 +985,9 @@ impl MotionPlanner {
         max_attempts: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
         self.ensure_active()?;
+        if self.can_use_scratch(goal, start, max_attempts) {
+            return self.plan_pose_scratch(goal, start);
+        }
         let start = self.reorder_state(start)?;
         let dof = self.joint_names().len();
         let names = self.joint_names().to_vec();
@@ -857,14 +1057,15 @@ impl MotionPlanner {
         let steps = combined.len() / dof;
         let tensor = Tensor::new(&[1, steps, dof], combined)
             .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let mut slot = ResultSlot::new(dof, &names, steps, attempts.len())?;
+        slot.positions.data_mut().copy_from_slice(tensor.data());
+        slot.success[0] = true;
+        slot.status = MotionPlannerStatus::Success;
+        slot.cost = cost;
+        slot.duration = duration;
+        slot.attempts = attempts;
         Ok(MotionPlannerResult {
-            positions: tensor,
-            joint_names: names,
-            success: vec![true],
-            status: MotionPlannerStatus::Success,
-            cost,
-            duration,
-            attempts,
+            slot: Arc::new(slot),
         })
     }
 
