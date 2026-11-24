@@ -3,6 +3,8 @@
 
 //! Capability vocabulary and the typed capability failure.
 
+use std::fmt::{Display, Formatter};
+
 use thiserror::Error;
 
 use crate::backend::{BackendKind, BackendPolicy};
@@ -28,10 +30,16 @@ pub enum Capability {
     SharedMemory,
     /// Warp or subgroup shuffle; absent on CubeCL-CPU (`plane = 1..1`).
     WarpShuffle,
+    /// Native CUDA graph conditional node for data-dependent waypoint branches.
+    ///
+    /// The C++ runtime uses `cudaGraphConditionalHandle` and a conditional
+    /// node; no Rust backend exposes that node, so the v1 host loop stays the
+    /// correctness path (T59).
+    CudaGraphConditionalNode,
 }
 
 impl Capability {
-    const ALL: [Capability; 9] = [
+    const ALL: [Capability; 10] = [
         Capability::KernelLaunch,
         Capability::HostTransfer,
         Capability::DispatchGraph,
@@ -41,6 +49,7 @@ impl Capability {
         Capability::F16Storage,
         Capability::SharedMemory,
         Capability::WarpShuffle,
+        Capability::CudaGraphConditionalNode,
     ];
 
     const fn bit(self) -> u32 {
@@ -159,4 +168,91 @@ pub enum CapabilityError {
         /// Adapter limit in bytes.
         limit: usize,
     },
+}
+
+/// Speedup over the T46 host loop required before building a CUDA conditional-node path.
+pub const WAYPOINT_CONDITIONAL_SPEEDUP_GATE: f32 = 1.5;
+
+/// Capabilities available for the T59 waypoint conditional-node path.
+///
+/// No Rust backend exposes a native graph branch: CubeCL has no conditional
+/// node, so portable backends keep the T46 host loop and a CUDA path is only
+/// justified after the 1.5x gate is measured on a CUDA host.
+pub fn conditional_graph_capabilities(_kind: BackendKind) -> CapabilitySet {
+    CapabilitySet::EMPTY
+}
+
+/// Refuses a conditional-node path unless the backend provides a native branch.
+pub fn require_conditional_graph_capability(backend: BackendKind) -> Result<(), CapabilityError> {
+    let required = CapabilitySet::of(&[Capability::CudaGraphConditionalNode]);
+    if let Some(capability) = conditional_graph_capabilities(backend).missing(required) {
+        return Err(CapabilityError::Missing {
+            backend,
+            capability,
+        });
+    }
+    Ok(())
+}
+
+/// Host-loop work observed across graph replays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLoopMeasurement {
+    /// Number of host decisions made between replays.
+    pub steps: u32,
+    /// Number of replay dispatches issued.
+    pub replays: u64,
+}
+
+/// Status of the T59 conditional-node comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConditionalGraphStatus {
+    /// The host loop stays the correctness path; the CUDA comparison is blocked.
+    G3Blocked,
+}
+
+/// Capability and gate report for waypoint graph branching.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConditionalGraphReport {
+    /// Backend the report describes.
+    pub backend: BackendKind,
+    /// Comparison status.
+    pub status: ConditionalGraphStatus,
+    /// Structural host-loop measurement, when one was taken.
+    pub host_loop: Option<HostLoopMeasurement>,
+    /// Speedup gate that remains in force.
+    pub speedup_gate: f32,
+    /// Whether a CUDA conditional path was timed; false until G3 runs on a CUDA host.
+    pub conditional_path_measured: bool,
+}
+
+impl Display for ConditionalGraphReport {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "backend={:?} status={:?} speedup_gate={} conditional_path_measured={}",
+            self.backend, self.status, self.speedup_gate, self.conditional_path_measured
+        )?;
+        match self.host_loop {
+            Some(measurement) => write!(
+                formatter,
+                " host_loop_steps={} host_loop_replays={}",
+                measurement.steps, measurement.replays
+            ),
+            None => formatter.write_str(" host_loop=not_measured"),
+        }
+    }
+}
+
+/// Builds a report without claiming any unmeasured conditional-node result.
+pub fn conditional_graph_gate_report(
+    backend: BackendKind,
+    host_loop: Option<HostLoopMeasurement>,
+) -> ConditionalGraphReport {
+    ConditionalGraphReport {
+        backend,
+        status: ConditionalGraphStatus::G3Blocked,
+        host_loop,
+        speedup_gate: WAYPOINT_CONDITIONAL_SPEEDUP_GATE,
+        conditional_path_measured: false,
+    }
 }

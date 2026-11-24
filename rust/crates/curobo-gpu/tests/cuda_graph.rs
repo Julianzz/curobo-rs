@@ -21,8 +21,9 @@ use cubecl_runtime::logging::{LaunchObservation, LaunchObserver};
 use cubecl_runtime::runtime::Runtime;
 use curobo_gpu::{
     BackendKind, Capability, CapabilityError, CapabilitySet, CaptureDevice, CaptureDeviceId,
-    CapturedGraph, GpuError, GraphConfig, GraphError, GraphOp, GraphStage, KernelKey,
-    graph_capabilities,
+    CapturedGraph, ConditionalGraphStatus, GpuError, GraphConfig, GraphError, GraphOp, GraphStage,
+    HostLoopMeasurement, KernelKey, WAYPOINT_CONDITIONAL_SPEEDUP_GATE,
+    conditional_graph_gate_report, graph_capabilities, require_conditional_graph_capability,
 };
 
 static GPU: Mutex<()> = Mutex::new(());
@@ -678,4 +679,66 @@ fn cuda_graph_conditional_loop_replays_until_the_host_branch_finishes() {
         .expect("conditional loop");
     assert_eq!(none, 0);
     assert_eq!(graph.replays(), 8);
+}
+
+#[test]
+fn conditional_graph_gate_reports_typed_unsupported_capability() {
+    for backend in [
+        BackendKind::CubeClWgpu,
+        BackendKind::CubeClMetal,
+        BackendKind::CubeClCpu,
+        BackendKind::NativeCpu,
+        BackendKind::CubeClCuda,
+    ] {
+        match require_conditional_graph_capability(backend) {
+            Err(CapabilityError::Missing {
+                backend: reported,
+                capability,
+            }) => {
+                assert_eq!(reported, backend);
+                assert_eq!(capability, Capability::CudaGraphConditionalNode);
+            }
+            other => panic!("{backend:?} must refuse a native branch: {other:?}"),
+        }
+    }
+
+    let report = conditional_graph_gate_report(BackendKind::CubeClCuda, None);
+    assert_eq!(report.status, ConditionalGraphStatus::G3Blocked);
+    assert!(!report.conditional_path_measured);
+    assert_eq!(report.speedup_gate, WAYPOINT_CONDITIONAL_SPEEDUP_GATE);
+    assert_eq!(WAYPOINT_CONDITIONAL_SPEEDUP_GATE, 1.5);
+    assert!(format!("{report}").contains("speedup_gate=1.5"));
+}
+
+#[test]
+fn conditional_graph_gate_measures_host_loop_without_a_conditional_path() {
+    let device = FakeDevice::new();
+    let graph =
+        CapturedGraph::capture(&device, config(2, 4), |_| Ok(()), |_| Ok(())).expect("capture");
+
+    let started = std::time::Instant::now();
+    let steps = graph
+        .replay_until(&device, &config(2, 4), 10, |_, step| Ok(step == 3))
+        .expect("host-loop replay");
+    let elapsed = started.elapsed();
+    let measurement = HostLoopMeasurement {
+        steps,
+        replays: graph.replays(),
+    };
+    let report = conditional_graph_gate_report(device.kind(), Some(measurement));
+
+    assert_eq!(
+        measurement,
+        HostLoopMeasurement {
+            steps: 3,
+            replays: 3
+        }
+    );
+    assert_eq!(report.host_loop, Some(measurement));
+    assert_eq!(report.status, ConditionalGraphStatus::G3Blocked);
+    assert!(!report.conditional_path_measured);
+    println!(
+        "conditional_graph_gate_capability_report: {report}; elapsed_ns={}",
+        elapsed.as_nanos()
+    );
 }

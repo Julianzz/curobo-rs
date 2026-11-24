@@ -67,7 +67,11 @@ pub use backend::{
     BackendRole, BackendSelection, StreamId, select_backend,
 };
 pub use buffer::{BufferId, BufferLayout, DType};
-pub use capability::{Capability, CapabilityError, CapabilitySet};
+pub use capability::{
+    Capability, CapabilityError, CapabilitySet, ConditionalGraphReport, ConditionalGraphStatus,
+    HostLoopMeasurement, WAYPOINT_CONDITIONAL_SPEEDUP_GATE, conditional_graph_capabilities,
+    conditional_graph_gate_report, require_conditional_graph_capability,
+};
 pub use cpu::CpuBackend;
 pub use device::DeviceProperties;
 pub use dispatch::{DispatchGraph, DispatchOp};
