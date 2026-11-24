@@ -524,21 +524,4 @@ impl<'a> Node<'a> {
     }
 }
 
-/// A dependency-free copy of a YAML value.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConfigValue {
-    /// YAML null.
-    Null,
-    /// Boolean scalar.
-    Bool(bool),
-    /// Integer scalar.
-    Integer(i64),
-    /// Float scalar.
-    Float(f32),
-    /// String scalar.
-    String(String),
-    /// Sequence of values.
-    List(Vec<ConfigValue>),
-    /// Mapping in document order.
-    Map(Vec<(String, ConfigValue)>),
-}
+pub use curobo_core::ConfigValue;
