@@ -10,3 +10,7 @@ license.workspace = true
 
 [dependencies]
 curobo-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
