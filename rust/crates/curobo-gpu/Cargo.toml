@@ -22,3 +22,9 @@ default = []
 cuda = ["dep:cubecl-cuda", "dep:cudarc"]
 wgpu = ["dep:cubecl-wgpu"]
 metal = ["dep:cubecl-metal"]
+
+[dev-dependencies]
+# The portable capture path is `cubecl-wgpu` (software graph); the spike that
+# measured it is `rust/spikes/cubecl-feasibility`.
+cubecl-runtime.workspace = true
+cubecl-wgpu.workspace = true

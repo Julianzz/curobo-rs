@@ -8,6 +8,7 @@ use thiserror::Error;
 use crate::backend::{BackendId, BackendKind, BackendPolicy};
 use crate::buffer::BufferId;
 use crate::capability::CapabilityError;
+use crate::graph::{CaptureDeviceId, GraphConfig, GraphError};
 use crate::kernel::{Access, KernelKey};
 
 /// A backend contract violation.
@@ -168,4 +169,21 @@ pub enum GpuError {
         /// Backend that captured the graph.
         owner: BackendId,
     },
+    /// A driver graph captured for a different schedule or shape.
+    #[error("the graph was captured for {captured} but replay requested {requested}")]
+    GraphStale {
+        /// Schedule pinned at capture.
+        captured: GraphConfig,
+        /// Schedule the replay asked for.
+        requested: GraphConfig,
+    },
+    /// A driver graph was replayed through a different capture device.
+    #[error("the graph belongs to {owner}")]
+    ForeignCaptureGraph {
+        /// Device that captured the graph.
+        owner: CaptureDeviceId,
+    },
+    /// A driver graph capture or replay step was refused.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
 }

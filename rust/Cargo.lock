@@ -1429,6 +1429,7 @@ dependencies = [
  "cubecl",
  "cubecl-cuda",
  "cubecl-metal",
+ "cubecl-runtime",
  "cubecl-wgpu",
  "cudarc",
  "thiserror 2.0.21",

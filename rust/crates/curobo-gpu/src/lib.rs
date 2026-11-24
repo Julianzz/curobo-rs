@@ -16,6 +16,12 @@
 //! [`Capability::DispatchGraph`]. A missing capability is an error; no path
 //! silently falls back to a slower backend or a host implementation.
 //!
+//! [`CapturedGraph`] records a fixed-shape solver loop into the backend's
+//! driver graph: wgpu (software graph), CUDA, and HIP can record, while
+//! [`BackendKind::CubeClMetal`] and the CPU backends return a typed
+//! [`CapabilityError`] instead. A shape or schedule change is a re-capture, and
+//! data-dependent control flow stays a host loop across replays.
+//!
 //! [`CpuBackend`] is the native Rust reference: it executes registered
 //! reference kernels serially on the host and is the backend that portable
 //! adapters are compared against. CubeCL-CPU is conformance-only:
@@ -44,6 +50,7 @@ mod cpu;
 mod device;
 mod dispatch;
 mod error;
+mod graph;
 mod kernel;
 
 pub use backend::{
@@ -56,6 +63,10 @@ pub use cpu::CpuBackend;
 pub use device::DeviceProperties;
 pub use dispatch::{DispatchGraph, DispatchOp};
 pub use error::GpuError;
+pub use graph::{
+    CaptureDevice, CaptureDeviceId, CapturedGraph, GraphConfig, GraphError, GraphOp, GraphStage,
+    graph_capabilities,
+};
 pub use kernel::{
     Access, BindingSpec, KernelContext, KernelHandle, KernelKey, KernelSpec, ReferenceKernel,
     WorkShape,
