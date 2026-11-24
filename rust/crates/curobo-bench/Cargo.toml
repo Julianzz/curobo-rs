@@ -9,8 +9,35 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+curobo-collision.workspace = true
+curobo-core.workspace = true
+curobo-gpu.workspace = true
+curobo-io.workspace = true
+curobo-kernels.workspace = true
+curobo-kinematics.workspace = true
+curobo-model.workspace = true
 curobo-motion.workspace = true
+curobo-perception.workspace = true
+curobo-solver.workspace = true
 curobo-types.workspace = true
+criterion.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+yaml-rust2.workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "fetch-robometrics"
+path = "src/bin/fetch_robometrics.rs"
+bench = false
 
 [dev-dependencies]
-criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "adapter_bench"
+harness = false

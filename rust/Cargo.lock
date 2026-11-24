@@ -1361,8 +1361,23 @@ name = "curobo-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "curobo-collision",
+ "curobo-core",
+ "curobo-gpu",
+ "curobo-io",
+ "curobo-kernels",
+ "curobo-kinematics",
+ "curobo-model",
  "curobo-motion",
+ "curobo-perception",
+ "curobo-solver",
  "curobo-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "yaml-rust2",
 ]
 
 [[package]]

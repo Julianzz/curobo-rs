@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "source": "local-deterministic-fixtures",
+  "corpus_count": null,
+  "subset_size": 20,
+  "selection": "stable index-derived deltas; replace with robometrics subset after fetch",
+  "problems": [
+    {
+      "id": "local-fixture-00",
+      "seed": 1000,
+      "delta": [
+        -0.08,
+        -0.05,
+        -0.02,
+        0.01,
+        0.04,
+        0.07,
+        -0.07
+      ],
+      "input_checksum": "64b00533f931996fc1957d7a1cd0adbc5cec6525cda2dae5074927938be7eac6"
+    },
+    {
+      "id": "local-fixture-01",
+      "seed": 1001,
+      "delta": [
+        -0.03,
+        0,
+        0.03,
+        0.06,
+        -0.08,
+        -0.05,
+        -0.02
+      ],
+      "input_checksum": "845e556d3a6f02c7a573306bcd6a895328143c7f3b855d6d61aeb4c088a7983b"
+    },
+    {
+      "id": "local-fixture-02",
+      "seed": 1002,
+      "delta": [
+        0.02,
+        0.05,
+        0.08,
+        -0.06,
+        -0.03,
+        0,
+        0.03
+      ],
+      "input_checksum": "5838aef40c30faff4e00ea00ebe2228ddc473cdb7e548b218c72bcfa68df0904"
+    },
+    {
+      "id": "local-fixture-03",
+      "seed": 1003,
+      "delta": [
+        0.07,
+        -0.07,
+        -0.04,
+        -0.01,
+        0.02,
+        0.05,
+        0.08
+      ],
+      "input_checksum": "b5b1bdb66ef4f0ada43c4bb84e995c66a1d8b189dd16d439c0123dd7fde9880d"
+    },
+    {
+      "id": "local-fixture-04",
+      "seed": 1004,
+      "delta": [
+        -0.05,
+        -0.02,
+        0.01,
+        0.04,
+        0.07,
+        -0.07,
+        -0.04
+      ],
+      "input_checksum": "d8f5d9a090fea6ecefdef07606961df82eadfe61c8cdf506d435cac2d0a0fd81"
+    },
+    {
+      "id": "local-fixture-05",
+      "seed": 1005,
+      "delta": [
+        0,
+        0.03,
+        0.06,
+        -0.08,
+        -0.05,
+        -0.02,
+        0.01
+      ],
+      "input_checksum": "0fb9382047ab400d40ea4b10d39d04d00e90b4a78e8f6183be8fbc6e882ff1af"
+    },
+    {
+      "id": "local-fixture-06",
+      "seed": 1006,
+      "delta": [
+        0.05,
+        0.08,
+        -0.06,
+        -0.03,
+        0,
+        0.03,
+        0.06
+      ],
+      "input_checksum": "937db0f58983719f949c94ec7b4370fd014ceac0d3bf22dbbc63d8cc79730664"
+    },
+    {
+      "id": "local-fixture-07",
+      "seed": 1007,
+      "delta": [
+        -0.07,
+        -0.04,
+        -0.01,
+        0.02,
+        0.05,
+        0.08,
+        -0.06
+      ],
+      "input_checksum": "2739005af8a64f50072bc041c3c4af1f796ee97aace9a840796785ccc5349e53"
+    },
+    {
+      "id": "local-fixture-08",
+      "seed": 1008,
+      "delta": [
+        -0.02,
+        0.01,
+        0.04,
+        0.07,
+        -0.07,
+        -0.04,
+        -0.01
+      ],
+      "input_checksum": "4aa35fea6bda5943d8783a0a3ba98948460df5d276fa4c7d3609c59cab3eac1c"
+    },
+    {
+      "id": "local-fixture-09",
+      "seed": 1009,
+      "delta": [
+        0.03,
+        0.06,
+        -0.08,
+        -0.05,
+        -0.02,
+        0.01,
+        0.04
+      ],
+      "input_checksum": "fbbbb652bba6cb6a78cb21ee9ef215da9e9037ce884b192557eed7a7a7d1ed9f"
+    },
+    {
+      "id": "local-fixture-10",
+      "seed": 1010,
+      "delta": [
+        0.08,
+        -0.06,
+        -0.03,
+        0,
+        0.03,
+        0.06,
+        -0.08
+      ],
+      "input_checksum": "57159860721c2fe624e29d9a215af34be7e01607f0a3fdfb0bf72d7d3e48cc20"
+    },
+    {
+      "id": "local-fixture-11",
+      "seed": 1011,
+      "delta": [
+        -0.04,
+        -0.01,
+        0.02,
+        0.05,
+        0.08,
+        -0.06,
+        -0.03
+      ],
+      "input_checksum": "e179482e6226eb991703526cbf1da59547ccc487bd706535a1b5800632f26214"
+    },
+    {
+      "id": "local-fixture-12",
+      "seed": 1012,
+      "delta": [
+        0.01,
+        0.04,
+        0.07,
+        -0.07,
+        -0.04,
+        -0.01,
+        0.02
+      ],
+      "input_checksum": "039239138ee9b20e052a5fce64c0847afc627c25af81ae0f3d4918bcc7dadc43"
+    },
+    {
+      "id": "local-fixture-13",
+      "seed": 1013,
+      "delta": [
+        0.06,
+        -0.08,
+        -0.05,
+        -0.02,
+        0.01,
+        0.04,
+        0.07
+      ],
+      "input_checksum": "3e89bedf51b5345b93f35549b92dca19849c8becac1e9a485d46f0fb606ad063"
+    },
+    {
+      "id": "local-fixture-14",
+      "seed": 1014,
+      "delta": [
+        -0.06,
+        -0.03,
+        0,
+        0.03,
+        0.06,
+        -0.08,
+        -0.05
+      ],
+      "input_checksum": "64baeda8464def5b42ff5e7ddc80ecd3ce04771e350d57718e1729e1d3911cff"
+    },
+    {
+      "id": "local-fixture-15",
+      "seed": 1015,
+      "delta": [
+        -0.01,
+        0.02,
+        0.05,
+        0.08,
+        -0.06,
+        -0.03,
+        0
+      ],
+      "input_checksum": "1ad0e1015a07d5a6258b5e6bacd49cfc2528d85464031abac17f9d1f5dc967d4"
+    },
+    {
+      "id": "local-fixture-16",
+      "seed": 1016,
+      "delta": [
+        0.04,
+        0.07,
+        -0.07,
+        -0.04,
+        -0.01,
+        0.02,
+        0.05
+      ],
+      "input_checksum": "996dc269719cada316f33b2d5a742860e1e6644e41311178e12395b2a362e4c6"
+    },
+    {
+      "id": "local-fixture-17",
+      "seed": 1017,
+      "delta": [
+        -0.08,
+        -0.05,
+        -0.02,
+        0.01,
+        0.04,
+        0.07,
+        -0.07
+      ],
+      "input_checksum": "62145f36e55c2cd3b16910d29eb1df67273758bec68c0c79652d87073e5d2ff6"
+    },
+    {
+      "id": "local-fixture-18",
+      "seed": 1018,
+      "delta": [
+        -0.03,
+        0,
+        0.03,
+        0.06,
+        -0.08,
+        -0.05,
+        -0.02
+      ],
+      "input_checksum": "b953c1629e8e9e9d52cb8383c78c15b17b760edf554f2d12c6c3e369ddb92ee7"
+    },
+    {
+      "id": "local-fixture-19",
+      "seed": 1019,
+      "delta": [
+        0.02,
+        0.05,
+        0.08,
+        -0.06,
+        -0.03,
+        0,
+        0.03
+      ],
+      "input_checksum": "1b4475099d059b9de9b33a1973acc65f2feb0350398d433453cb26dd5452e4d1"
+    }
+  ]
+}

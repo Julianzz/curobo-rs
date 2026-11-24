@@ -60,7 +60,7 @@ pub use catalog::{
     COMPACT_CAPACITY, CoreKernel, KernelParams, Subsystem, Support, UncoveredKernel,
     capability_matrix, uncovered_kernels,
 };
-pub use cpu::{KernelTiming, Outputs, run_reference, time_reference};
+pub use cpu::{KernelTiming, Outputs, PreparedReference, run_reference, time_reference};
 pub use device::{KernelClient, client_for};
 pub use fixtures::{CoreShape, Fixture, FixtureBuffer, PARAM_COUNT, fixtures};
 pub use gpu::KernelError;

@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use curobo_gpu::{
-    Backend, BufferId, BufferLayout, Capability, CapabilitySet, CpuBackend, GpuError,
+    Backend, BufferId, BufferLayout, Capability, CapabilitySet, CpuBackend, GpuError, KernelHandle,
+    StreamId,
 };
 
 use crate::catalog::CoreKernel;
@@ -79,6 +80,57 @@ pub fn run_reference(fixture: &Fixture) -> Result<Outputs, GpuError> {
         values.push(out);
     }
     Ok(Outputs { values })
+}
+
+/// Backend, stream, kernel, and buffers allocated once for repeated reference runs.
+pub struct PreparedReference {
+    backend: CpuBackend,
+    stream: StreamId,
+    kernel: KernelHandle,
+    buffers: Vec<BufferId>,
+    outputs: Vec<usize>,
+}
+
+impl PreparedReference {
+    /// Allocates and uploads every binding of one fixed-shape fixture.
+    pub fn new(fixture: &Fixture) -> Result<Self, GpuError> {
+        let mut backend = oracle_backend();
+        let stream = backend.create_stream()?;
+        let kernel = backend.register_kernel(fixture.spec())?;
+        let mut buffers = Vec::with_capacity(fixture.buffers().len());
+        for binding in fixture.buffers() {
+            let id = backend.allocate(BufferLayout::flat_f32(binding.count())?)?;
+            if let Some(values) = binding.data() {
+                backend.upload(stream, id, values)?;
+            }
+            buffers.push(id);
+        }
+        let outputs = write_bindings(fixture)
+            .map(|(slot, _)| slot)
+            .collect::<Vec<_>>();
+        Ok(Self {
+            backend,
+            stream,
+            kernel,
+            buffers,
+            outputs,
+        })
+    }
+
+    /// Launches the reference kernel and downloads its write bindings.
+    pub fn run(&mut self) -> Result<Outputs, GpuError> {
+        self.backend
+            .launch(self.stream, self.kernel, &self.buffers)?;
+        let mut values = Vec::with_capacity(self.outputs.len());
+        for slot in &self.outputs {
+            let count = self.backend.buffer_layout(self.buffers[*slot])?.count();
+            let mut output = vec![0.0_f32; count];
+            self.backend
+                .download(self.stream, self.buffers[*slot], &mut output)?;
+            values.push(output);
+        }
+        Ok(Outputs::from_values(values))
+    }
 }
 
 fn write_bindings(fixture: &Fixture) -> impl Iterator<Item = (usize, usize)> + '_ {
