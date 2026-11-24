@@ -34,6 +34,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
+description = "GPU-accelerated robot motion planning, kinematics and control (Rust port of cuRobo)"
+repository = "https://github.com/NVIDIA/curobo"
+homepage = "https://github.com/NVIDIA/curobo"
+documentation = "https://github.com/NVIDIA/curobo/tree/main/rust"
+keywords = ["robotics", "motion-planning", "gpu", "cuda"]
+categories = ["science", "algorithms"]
 
 # CubeCL is pinned to an exact release: the port targets 0.11.4 semantics and the
 # 0.12 line is still pre-release.

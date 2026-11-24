@@ -1,0 +1,360 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Rust port CI. CPU/static checks run on every pull request; GPU jobs are gated
+# by repository variables and record an explicit blocked artifact when no
+# matching runner is configured. A missing runner never looks like a pass.
+
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  static:
+    name: Static checks (CPU only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.0
+
+      - name: License audit
+        run: cargo deny check licenses
+
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Documentation build
+        run: cargo doc --workspace --no-deps
+
+      - name: Benchmark smoke
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts
+          set +e
+          cargo bench -p curobo-bench -- --test > artifacts/bench-smoke.log 2>&1
+          code=$?
+          set -e
+          cat artifacts/bench-smoke.log
+          if [ "$code" -eq 0 ]; then
+            echo 'benchmark_smoke=pass' >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$code" -eq 2 ] \
+            && grep -q 'Testing ' artifacts/bench-smoke.log \
+            && grep -q 'baseline_present: Blocked' artifacts/bench-smoke.log \
+            && grep -q 'cuda_1_5x: Blocked' artifacts/bench-smoke.log; then
+            echo 'BENCHMARK_HARDWARE_GATES_BLOCKED' | tee -a "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' '{"status":"blocked","token":"BENCHMARK_HARDWARE_GATES_BLOCKED"}' > artifacts/bench-blocked.json
+          else
+            echo "benchmark smoke failed with exit $code" >&2
+            exit "$code"
+          fi
+
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-bench-smoke
+          path: |
+            rust/artifacts/bench-smoke.log
+            rust/artifacts/bench-blocked.json
+          if-no-files-found: warn
+
+      - name: Verify package contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cargo package --list --allow-dirty -p curobo-gpu > artifacts/package-list.txt
+          grep -qx 'Cargo.toml' artifacts/package-list.txt
+          grep -qx 'src/lib.rs' artifacts/package-list.txt
+          if grep -E '(^|/)(target|\.git|__pycache__)/' artifacts/package-list.txt; then
+            echo 'build or cache files must not be packaged' >&2
+            exit 1
+          fi
+          unexpected=$(grep -vE '^(\.cargo_vcs_info\.json|Cargo\.lock|Cargo\.toml|Cargo\.toml\.orig|examples/.*|src/.*|tests/.*)$' artifacts/package-list.txt || true)
+          if [ -n "$unexpected" ]; then
+            echo "unexpected packaged files: $unexpected" >&2
+            exit 1
+          fi
+          cat artifacts/package-list.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload package list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-package-list
+          path: rust/artifacts/package-list.txt
+          if-no-files-found: warn
+
+  linux-wgpu:
+    name: Linux CPU + cubecl-wgpu (Vulkan lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Install lavapipe
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Verify software Vulkan adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          vulkaninfo --summary | tee artifacts/vulkaninfo.txt
+          if ! grep -Eqi 'lavapipe|llvmpipe' artifacts/vulkaninfo.txt; then
+            echo 'LAVAPIPE_UNAVAILABLE' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: WGPU capability tests and adapter limits
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p curobo-gpu wgpu_capabilities -- --nocapture 2>&1 | tee artifacts/wgpu-adapter-limits.txt
+          grep 'capability report:' artifacts/wgpu-adapter-limits.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload adapter limits
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-linux-adapter-limits
+          path: |
+            rust/artifacts/vulkaninfo.txt
+            rust/artifacts/wgpu-adapter-limits.txt
+          if-no-files-found: warn
+
+  metal-runner-gate:
+    name: Metal runner gate (blocked by default)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Decide whether a Metal runner is configured
+        id: gate
+        shell: bash
+        env:
+          METAL_RUNNER_ENABLED: ${{ vars.METAL_RUNNER_ENABLED }}
+          METAL_RUNNER_LABELS: ${{ vars.METAL_RUNNER_LABELS }}
+        run: |
+          set -euo pipefail
+          if [ "$METAL_RUNNER_ENABLED" != 'true' ] || [ -z "$METAL_RUNNER_LABELS" ]; then
+            {
+              echo 'METAL_RUNNER_UNAVAILABLE'
+              echo 'status: blocked'
+              echo 'reason: no macOS arm64 Metal runner label configured'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            mkdir -p blocked
+            printf '%s\n' '{"status":"blocked","token":"METAL_RUNNER_UNAVAILABLE","backend":"cubecl-metal + cubecl-wgpu/Metal"}' > blocked/metal.json
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload blocked evidence
+        if: steps.gate.outputs.enabled == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-metal-blocked
+          path: blocked/metal.json
+
+  metal:
+    name: macOS arm64 Metal (cubecl-metal + wgpu)
+    needs: metal-runner-gate
+    if: needs.metal-runner-gate.outputs.enabled == 'true'
+    # Configure METAL_RUNNER_LABELS as ["self-hosted","macos","arm64","metal"].
+    runs-on: ${{ fromJSON(vars.METAL_RUNNER_LABELS) }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Probe Metal support
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi 'Metal Support'; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'METAL_RUNNER_UNAVAILABLE' | tee -a "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' '{"status":"blocked","token":"METAL_RUNNER_UNAVAILABLE","backend":"cubecl-metal + cubecl-wgpu/Metal"}' > artifacts/metal-blocked.json
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload runtime blocked evidence
+        if: steps.probe.outputs.available == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-metal-blocked-runtime
+          path: rust/artifacts/metal-blocked.json
+
+      - name: Both Metal routes and adapter limits
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p curobo-gpu wgpu_capabilities -- --nocapture 2>&1 | tee artifacts/metal-adapter-limits.txt
+          grep 'capability report:' artifacts/metal-adapter-limits.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Metal adapter limits
+        if: steps.probe.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-metal-adapter-limits
+          path: rust/artifacts/metal-adapter-limits.txt
+          if-no-files-found: warn
+
+  cuda-runner-gate:
+    name: CUDA runner gate (blocked by default)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Decide whether an NVIDIA runner is configured
+        id: gate
+        shell: bash
+        env:
+          CUDA_RUNNER_ENABLED: ${{ vars.CUDA_RUNNER_ENABLED }}
+          CUDA_RUNNER_LABELS: ${{ vars.CUDA_RUNNER_LABELS }}
+        run: |
+          set -euo pipefail
+          if [ "$CUDA_RUNNER_ENABLED" != 'true' ] || [ -z "$CUDA_RUNNER_LABELS" ]; then
+            {
+              echo 'CUDA_RUNNER_UNAVAILABLE'
+              echo 'status: blocked'
+              echo 'reason: no NVIDIA CUDA runner label configured'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            mkdir -p blocked
+            printf '%s\n' '{"status":"blocked","token":"CUDA_RUNNER_UNAVAILABLE","backend":"cubecl-cuda"}' > blocked/cuda.json
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload blocked evidence
+        if: steps.gate.outputs.enabled == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-cuda-blocked
+          path: blocked/cuda.json
+
+  cuda:
+    name: CUDA graph tests (gated)
+    needs: cuda-runner-gate
+    if: needs.cuda-runner-gate.outputs.enabled == 'true'
+    # Configure CUDA_RUNNER_LABELS as ["self-hosted","linux","cuda","nvidia"].
+    runs-on: ${{ fromJSON(vars.CUDA_RUNNER_LABELS) }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Probe NVIDIA GPU
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader | grep -q .; then
+            nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | tee artifacts/nvidia-smi.txt
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'CUDA_RUNNER_UNAVAILABLE' | tee -a "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' '{"status":"blocked","token":"CUDA_RUNNER_UNAVAILABLE","backend":"cubecl-cuda"}' > artifacts/cuda-blocked.json
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload runtime blocked evidence
+        if: steps.probe.outputs.available == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-cuda-blocked-runtime
+          path: rust/artifacts/cuda-blocked.json
+
+      - name: CUDA graph tests
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p curobo-gpu --features cuda cuda_graph -- --nocapture 2>&1 | tee artifacts/cuda-graph.txt
+
+      - name: Upload CUDA results
+        if: steps.probe.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-cuda-results
+          path: |
+            rust/artifacts/nvidia-smi.txt
+            rust/artifacts/cuda-graph.txt
+          if-no-files-found: warn

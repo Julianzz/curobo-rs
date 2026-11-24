@@ -72,5 +72,21 @@ The viewer deliverable is a data and USDA contract in `curobo-viewer`. It writes
 - Hardware graph capture is unavailable on native CPU and `cubecl-metal`; those requests are refused with `CapabilityError`. The conditional CUDA graph path tracked by T59 is not shipped. Waypoint planning keeps the host loop across replays.
 - Only the committed Franka fixture is supported by these examples. Other artifacts need a matching model and example configuration.
 - Mapping uses a synthetic depth image in memory. Collision uses a synthetic cuboid. No camera, simulator, or hardware I/O is included.
-- Benchmarks, CI packaging, and the optional PyO3 layer are separate tasks and are not claimed here.
+- The optional PyO3 layer is not part of the shipped examples.
 - The migration guide is `docs/guides/rust_migration.rst`. Build the docs with `make -C docs html`.
+
+## CI and release packaging
+
+`.github/workflows/rust-ci.yml` runs format, license, clippy, workspace tests,
+docs, a benchmark smoke, and a package-content check on every pull request on
+CPU-only runners. Linux exercises `cubecl-wgpu` through the lavapipe Vulkan ICD
+and uploads the adapter limits. Metal and CUDA jobs are gated by repository
+variables (`METAL_RUNNER_*`, `CUDA_RUNNER_*`); without a configured runner they
+write `METAL_RUNNER_UNAVAILABLE` / `CUDA_RUNNER_UNAVAILABLE` blocked evidence
+instead of reporting a pass. See [release notes](RELEASE_NOTES.md) for backend
+support and remaining gaps.
+
+```bash
+cargo deny check licenses
+cargo package --list --allow-dirty -p curobo-gpu
+```

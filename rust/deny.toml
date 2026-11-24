@@ -8,6 +8,14 @@ all-features = false
 version = 2
 confidence-threshold = 0.9
 # Permissive licenses only. Copyleft (for example MPL-2.0) needs an explicit review.
+# CI runs `cargo deny check licenses`: a GPL-3.0-only fixture must be rejected
+# with its license name, never silently allowed by an OSI/FSF broad rule.
+# buildid 1.1.0 is a transitive dependency of cubecl-runtime 0.11.4. Its MPL-2.0
+# file-level copyleft was reviewed for this workspace only; no copyleft source is
+# vendored into the workspace crates.
+exceptions = [
+  { name = "buildid", version = "=1.1.0", allow = ["MPL-2.0"] },
+]
 allow = [
   "0BSD",
   "Apache-2.0",
