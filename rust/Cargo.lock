@@ -1378,8 +1378,17 @@ dependencies = [
 name = "curobo-cli"
 version = "0.1.0"
 dependencies = [
+ "curobo-collision",
+ "curobo-core",
+ "curobo-gpu",
+ "curobo-io",
+ "curobo-kinematics",
+ "curobo-model",
  "curobo-motion",
+ "curobo-perception",
+ "curobo-solver",
  "curobo-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

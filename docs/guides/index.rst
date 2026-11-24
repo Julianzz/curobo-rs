@@ -23,3 +23,11 @@ C++ Deployment
 
    export_cpp_runtime
 
+Rust Migration
+--------------
+
+.. toctree::
+   :maxdepth: 1
+
+   rust_migration
+

@@ -13,5 +13,14 @@ name = "curobo-cli"
 path = "src/main.rs"
 
 [dependencies]
+curobo-collision.workspace = true
+curobo-core.workspace = true
+curobo-gpu.workspace = true
+curobo-io.workspace = true
+curobo-kinematics.workspace = true
+curobo-model.workspace = true
 curobo-motion.workspace = true
+curobo-perception.workspace = true
+curobo-solver.workspace = true
 curobo-types.workspace = true
+thiserror.workspace = true
