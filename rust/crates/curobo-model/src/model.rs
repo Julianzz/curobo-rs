@@ -243,6 +243,19 @@ impl KinematicsModel {
     pub fn self_collision_pairs(&self) -> &[[u32; 2]] {
         &self.self_collision_pairs
     }
+
+    /// Links of the built tree, for in-place value copies by the authoring layer.
+    ///
+    /// Layout-changing edits stay behind [`crate::LiveModel`]; this view only
+    /// lets a compatible model write numeric fields into the existing buffers.
+    pub(crate) fn links_mut(&mut self) -> &mut [LinkNode] {
+        &mut self.links
+    }
+
+    /// Locked joints, for in-place value copies by the authoring layer.
+    pub(crate) fn locked_joints_mut(&mut self) -> &mut [LockedJoint] {
+        &mut self.locked_joints
+    }
 }
 
 /// Link parameters as the loader builds them, before the tree is indexed.

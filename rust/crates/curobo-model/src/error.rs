@@ -272,6 +272,36 @@ pub enum ModelError {
         /// Unresolved joint name.
         joint: String,
     },
+    /// A live update carries a value that is not finite.
+    #[error("update value for joint {joint} is not finite: {value}")]
+    NonFiniteJointValue {
+        /// Joint being updated.
+        joint: String,
+        /// Requested value.
+        value: f32,
+    },
+    /// A URDF mesh reference does not resolve to a file.
+    #[error("link {link} references mesh {mesh}, which is not a file at {path}")]
+    MissingMesh {
+        /// Link that references the mesh.
+        link: String,
+        /// Mesh name as written in the URDF.
+        mesh: String,
+        /// Resolved path that was checked.
+        path: String,
+    },
+    /// An in-place update would change the model layout.
+    ///
+    /// Only the values of joints that are already locked can be updated in
+    /// place. Changing the lock set, the active joint set, or the tree is a
+    /// separate operation that builds a new model.
+    #[error("in-place update cannot change {surface}: {detail}")]
+    TopologyChange {
+        /// Layout surface the update would change.
+        surface: &'static str,
+        /// What the request asked for.
+        detail: String,
+    },
     /// An actuated tree joint is absent from `cspace.joint_names`.
     #[error("joint {joint} is actuated in the tree but missing from cspace.joint_names")]
     MissingCspaceJoint {

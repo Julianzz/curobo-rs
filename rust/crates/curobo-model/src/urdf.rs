@@ -134,6 +134,22 @@ impl CuroboJointType {
         !matches!(self, Self::Fixed)
     }
 
+    /// Whether the joint axis points along a negative coordinate.
+    ///
+    /// The parser stores the axis in the positive octant and encodes the sign in
+    /// the joint type; a URDF export has to put it back on the axis.
+    pub fn is_negative(self) -> bool {
+        matches!(
+            self,
+            Self::XPrismNeg
+                | Self::YPrismNeg
+                | Self::ZPrismNeg
+                | Self::XRotNeg
+                | Self::YRotNeg
+                | Self::ZRotNeg
+        )
+    }
+
     /// Numeric value of the matching `curobo._src.robot.types.joint_types.JointType`
     /// member, which is what the kinematics tensors store.
     pub fn index(self) -> i8 {
@@ -286,6 +302,17 @@ impl LinkInertial {
     };
 }
 
+/// A mesh reference in a link's visual or collision geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshRef {
+    /// `filename` attribute, verbatim.
+    pub filename: String,
+    /// Mesh origin in the link frame.
+    pub origin: Origin,
+    /// Optional `scale` attribute.
+    pub scale: Option<[f32; 3]>,
+}
+
 /// A parsed URDF link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -298,6 +325,10 @@ pub struct Link {
     /// model builder keeps them out of retained mimic branches, as
     /// `KinematicsLoader._retain_inertial_mimic_branches` does.
     pub has_mass: bool,
+    /// Visual mesh references in document order.
+    pub visual_meshes: Vec<MeshRef>,
+    /// Collision mesh references in document order.
+    pub collision_meshes: Vec<MeshRef>,
 }
 
 /// A URDF joint.
@@ -521,6 +552,98 @@ impl UrdfModel {
     pub fn link(&self, name: &str) -> Option<&Link> {
         self.links.iter().find(|link| link.name == name)
     }
+
+    /// Write this tree back as a URDF document.
+    ///
+    /// The text parses back into a tree equal to this one: link and joint order,
+    /// inertial properties, joint origins, axes, limits, mimic relations, and
+    /// visual/collision mesh references are preserved. A joint axis is written
+    /// with the sign its cuRobo joint type encodes, because the parser keeps the
+    /// stored axis in the positive octant and the sign in the type. An inertial
+    /// origin is written without rotation because the parser stores the inertia
+    /// already rotated into the link frame.
+    pub fn to_urdf_string(&self) -> String {
+        let mut out = String::from("<?xml version=\"1.0\"?>\n<robot");
+        if let Some(name) = &self.robot_name {
+            out.push_str(&format!(" name=\"{}\"", escape(name)));
+        }
+        out.push_str(">\n");
+        for link in &self.links {
+            out.push_str(&format!("  <link name=\"{}\">\n", escape(&link.name)));
+            if link.has_mass {
+                let inertial = link.inertial;
+                out.push_str(&format!(
+                    "    <inertial>\n      <origin xyz=\"{}\" rpy=\"0 0 0\"/>\n      <mass value=\"{}\"/>\n      <inertia ixx=\"{}\" iyy=\"{}\" izz=\"{}\" ixy=\"{}\" ixz=\"{}\" iyz=\"{}\"/>\n    </inertial>\n",
+                    format_three(inertial.com),
+                    inertial.mass,
+                    inertial.inertia[0],
+                    inertial.inertia[1],
+                    inertial.inertia[2],
+                    inertial.inertia[3],
+                    inertial.inertia[4],
+                    inertial.inertia[5],
+                ));
+            }
+            for mesh in &link.visual_meshes {
+                write_mesh(&mut out, "visual", mesh);
+            }
+            for mesh in &link.collision_meshes {
+                write_mesh(&mut out, "collision", mesh);
+            }
+            out.push_str("  </link>\n");
+        }
+        for joint in &self.joints {
+            out.push_str(&format!(
+                "  <joint name=\"{}\" type=\"{}\">\n",
+                escape(&joint.name),
+                joint.joint_type.as_str()
+            ));
+            out.push_str(&format!(
+                "    <origin xyz=\"{}\" rpy=\"{}\"/>\n",
+                format_three(joint.origin.xyz),
+                format_three(joint.origin.rpy)
+            ));
+            out.push_str(&format!(
+                "    <parent link=\"{}\"/>\n",
+                escape(&joint.parent)
+            ));
+            out.push_str(&format!("    <child link=\"{}\"/>\n", escape(&joint.child)));
+            if joint.joint_type != JointType::Fixed {
+                let axis = if joint.curobo_type.is_negative() {
+                    joint
+                        .axis
+                        .map(|value| if value == 0.0 { 0.0 } else { -value })
+                } else {
+                    joint.axis
+                };
+                out.push_str(&format!("    <axis xyz=\"{}\"/>\n", format_three(axis)));
+            }
+            if let Some(limits) = &joint.limits {
+                if joint.joint_type == JointType::Continuous {
+                    out.push_str(&format!(
+                        "    <limit velocity=\"{}\" effort=\"{}\"/>\n",
+                        limits.velocity, limits.effort
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    <limit lower=\"{}\" upper=\"{}\" velocity=\"{}\" effort=\"{}\"/>\n",
+                        limits.lower, limits.upper, limits.velocity, limits.effort
+                    ));
+                }
+            }
+            if let Some(mimic) = &joint.mimic {
+                out.push_str(&format!(
+                    "    <mimic joint=\"{}\" multiplier=\"{}\" offset=\"{}\"/>\n",
+                    escape(&mimic.joint),
+                    mimic.multiplier,
+                    mimic.offset
+                ));
+            }
+            out.push_str("  </joint>\n");
+        }
+        out.push_str("</robot>\n");
+        out
+    }
 }
 
 fn parse_link(node: &XmlNode, path: &str) -> Result<Link, ConfigError> {
@@ -615,7 +738,37 @@ fn parse_link(node: &XmlNode, path: &str) -> Result<Link, ConfigError> {
         name,
         inertial,
         has_mass,
+        visual_meshes: parse_mesh_refs(node, "visual")?,
+        collision_meshes: parse_mesh_refs(node, "collision")?,
     })
+}
+
+fn parse_mesh_refs(node: &XmlNode, kind: &str) -> Result<Vec<MeshRef>, ConfigError> {
+    let mut meshes = Vec::new();
+    for child in node.children.iter().filter(|child| child.name == kind) {
+        let origin = child
+            .children
+            .iter()
+            .find(|child| child.name == "origin")
+            .map(parse_origin)
+            .transpose()?
+            .unwrap_or(Origin::IDENTITY);
+        let mesh = child
+            .children
+            .iter()
+            .find(|child| child.name == "geometry")
+            .and_then(|geometry| geometry.children.iter().find(|child| child.name == "mesh"));
+        let Some(mesh) = mesh else { continue };
+        let Some(filename) = mesh.attr("filename") else {
+            continue;
+        };
+        meshes.push(MeshRef {
+            filename: filename.to_owned(),
+            origin,
+            scale: mesh.attr("scale").map(parse_three).transpose()?,
+        });
+    }
+    Ok(meshes)
 }
 
 fn tensor_component(values: &[f32; 6], row: usize, column: usize) -> f32 {
@@ -780,6 +933,32 @@ fn parse_joint(node: &XmlNode, path: &str) -> Result<Joint, ConfigError> {
         limits,
         mimic,
     })
+}
+
+fn write_mesh(out: &mut String, kind: &str, mesh: &MeshRef) {
+    out.push_str(&format!(
+        "    <{kind}>\n      <origin xyz=\"{}\" rpy=\"{}\"/>\n      <geometry>\n        <mesh filename=\"{}\"",
+        format_three(mesh.origin.xyz),
+        format_three(mesh.origin.rpy),
+        escape(&mesh.filename)
+    ));
+    if let Some(scale) = mesh.scale {
+        out.push_str(&format!(" scale=\"{}\"", format_three(scale)));
+    }
+    out.push_str("/>\n      </geometry>\n    </");
+    out.push_str(kind);
+    out.push_str(">\n");
+}
+
+fn format_three(values: [f32; 3]) -> String {
+    format!("{} {} {}", values[0], values[1], values[2])
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn parse_origin(node: &XmlNode) -> Result<Origin, ConfigError> {

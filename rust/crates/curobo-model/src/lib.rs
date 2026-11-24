@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod authoring;
 mod error;
 mod model;
 mod robot;
@@ -21,6 +22,7 @@ mod urdf;
 mod value;
 mod xrdf;
 
+pub use authoring::{DebugReport, LiveModel, RobotBuilder, RobotDebugger};
 pub use error::{ConfigError, ModelError};
 pub use model::{JointLimit, KinematicsModel, LinkNode, LockedJoint, MimicJoint, Sphere};
 pub use robot::{
@@ -36,7 +38,8 @@ pub use task::{
     TransitionModelCfg,
 };
 pub use urdf::{
-    CuroboJointType, Joint, JointLimits, JointType, Link, LinkInertial, Mimic, Origin, UrdfModel,
+    CuroboJointType, Joint, JointLimits, JointType, Link, LinkInertial, MeshRef, Mimic, Origin,
+    UrdfModel,
 };
 pub use value::ConfigValue;
 pub use xrdf::XrdfCfg;
