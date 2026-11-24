@@ -29,7 +29,11 @@
 //! [`select_backend`] never returns it under [`BackendPolicy::Production`].
 //!
 //! No CubeCL type appears in this public surface. The CubeCL adapters that
-//! implement [`Backend`] live behind this contract.
+//! implement [`Backend`] live behind this contract. [`probe_portable_adapters`]
+//! reports what each portable route's adapter actually states — limits,
+//! atomics, f16, subgroup, workgroup storage, storage-buffer count — so a
+//! caller negotiates against the host instead of a declared table; macOS
+//! reports both its `cubecl-wgpu` and its `cubecl-metal` route.
 //!
 //! # Parity status
 //!
@@ -43,6 +47,7 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod adapter;
 mod backend;
 mod buffer;
 mod capability;
@@ -53,6 +58,10 @@ mod error;
 mod graph;
 mod kernel;
 
+pub use adapter::{
+    AdapterApi, AdapterFeatures, AdapterLimits, AdapterProbe, AdapterReport,
+    probe_portable_adapters,
+};
 pub use backend::{
     Backend, BackendAvailability, BackendId, BackendKind, BackendPolicy, BackendRequest,
     BackendRole, BackendSelection, StreamId, select_backend,

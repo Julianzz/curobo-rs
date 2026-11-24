@@ -29,6 +29,12 @@ pub enum GpuError {
         /// Policy that filtered out every available backend.
         policy: BackendPolicy,
     },
+    /// The backend is compiled into this build but the host exposes no adapter.
+    #[error("no usable {kind:?} adapter is available on this host")]
+    AdapterUnavailable {
+        /// Adapter family that was probed.
+        kind: BackendKind,
+    },
     /// A handle produced by another backend instance was presented.
     #[error("the {resource} belongs to a different backend")]
     ForeignResource {

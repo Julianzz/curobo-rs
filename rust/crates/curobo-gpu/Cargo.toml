@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 cubecl.workspace = true
+cubecl-runtime = { workspace = true, optional = true }
 cubecl-cuda = { workspace = true, optional = true }
 cubecl-wgpu = { workspace = true, optional = true }
 cubecl-metal = { workspace = true, optional = true }
@@ -18,10 +19,15 @@ bytemuck.workspace = true
 thiserror.workspace = true
 
 [features]
-default = []
+# Both portable routes are compiled by default so the crate's own test run
+# negotiates them: `cargo test -p curobo-gpu wgpu_capabilities` probes the
+# `cubecl-wgpu` route and the `cubecl-metal` route on macOS. `cubecl-metal`
+# compiles to nothing off Apple platforms, so a Linux build keeps only the
+# `cubecl-wgpu` Vulkan route.
+default = ["wgpu", "metal"]
 cuda = ["dep:cubecl-cuda", "dep:cudarc"]
-wgpu = ["dep:cubecl-wgpu"]
-metal = ["dep:cubecl-metal"]
+wgpu = ["dep:cubecl-wgpu", "dep:cubecl-runtime"]
+metal = ["dep:cubecl-metal", "dep:cubecl-runtime"]
 
 [dev-dependencies]
 # The portable capture path is `cubecl-wgpu` (software graph); the spike that
