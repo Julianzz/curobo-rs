@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Serialize};
 
 use crate::error::ArtifactError;
 
@@ -112,6 +112,11 @@ impl ManifestKind {
             Self::Mapper => MAPPER_SCHEMA_VERSION,
         }
     }
+
+    /// Manifest [`Self::key`] names: the manifest that owns an artifact-index key.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.key() == key)
+    }
 }
 
 impl fmt::Display for ManifestKind {
@@ -130,8 +135,8 @@ impl fmt::Display for ManifestKind {
     }
 }
 
-/// A manifest that can be version-checked and validated after parsing.
-pub trait ArtifactManifest: DeserializeOwned {
+/// A manifest that can be version-checked, validated, and written back out.
+pub trait ArtifactManifest: DeserializeOwned + Serialize {
     /// Manifest this type parses.
     const KIND: ManifestKind;
 
@@ -206,8 +211,14 @@ impl<'de> Deserialize<'de> for DType {
     }
 }
 
+impl Serialize for DType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 /// One raw tensor file declared by a manifest.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TensorSpec {
     /// File name relative to the artifact directory.
     pub file: String,
@@ -269,29 +280,29 @@ impl TensorSpec {
 }
 
 /// One kernel entry: load metadata, or a fixture marker with no device code.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct KernelMetadata {
     /// Mangled device symbol.
     pub symbol: String,
     /// Where the kernel came from, for example `fixture_no_cubin`.
     pub source: String,
     /// Cubin file that carries the symbol; absent for fixture entries.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cubin: Option<String>,
     /// Symbol expression requested from the compiler, before mangling.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_symbol: Option<String>,
     /// Entry kind; fixture entries use [`KERNEL_KIND_FIXTURE`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Whether the entry is a fixture marker without device code.
     #[serde(default)]
     pub fixture: bool,
     /// CUDA block size.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_dim: Option<u32>,
     /// Dynamic shared-memory bytes per block.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_memory: Option<u32>,
     /// Remaining per-kernel fields, for example `max_obstacles`.
     #[serde(flatten)]
@@ -311,7 +322,7 @@ impl KernelMetadata {
 }
 
 /// Geometry shared by spline optimization, reference construction, and dense output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SplineLayout {
     /// Optimized action controls, excluding boundary support.
     pub num_knots: u32,
@@ -362,7 +373,7 @@ impl SplineLayout {
 }
 
 /// Per-obstacle-type scene capacities shared by IK, TrajOpt, and RRT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SceneCapacities {
     /// Cuboid obstacle slots.
     pub cuboid: u32,
@@ -377,10 +388,10 @@ pub struct SceneCapacities {
 }
 
 /// Quasi-Newton settings an IK or TrajOpt manifest records.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct OptimizerSettings {
     /// Optimizer iterations per solve; IK manifests only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_iterations: Option<u32>,
     /// Cost-convergence epsilon.
     pub epsilon: f32,
@@ -397,15 +408,15 @@ pub struct OptimizerSettings {
     /// Relative cost-improvement threshold.
     pub cost_relative_threshold: f32,
     /// Tool-position cost weight; IK manifests only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_weight: Option<f32>,
     /// Tool-orientation cost weight; IK manifests only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation_weight: Option<f32>,
 }
 
 /// `robot_kinematics_manifest.json`, schema version 1.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct KinematicsManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -437,7 +448,7 @@ pub struct KinematicsManifest {
 }
 
 /// `robot_ik_manifest.json`, schema version 20.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IkManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -479,7 +490,7 @@ pub struct IkManifest {
 }
 
 /// One Newton-Euler profile: per-state cache size and its two kernels.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RolloutProfile {
     /// Floats of dynamics cache per link.
     pub cache_floats_per_link: u32,
@@ -493,7 +504,7 @@ pub struct RolloutProfile {
 }
 
 /// `robot_rollout_manifest.json`, schema version 1.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RolloutManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -519,7 +530,7 @@ pub struct RolloutManifest {
 }
 
 /// `robot_trajopt_manifest.json`, schema version 25.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TrajoptManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -575,7 +586,7 @@ pub struct TrajoptManifest {
 }
 
 /// `robot_rrt_manifest.json`, schema version 9.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RrtManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -633,7 +644,7 @@ pub struct RrtManifest {
 }
 
 /// `robot_motion_manifest.json`, schema version 10.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MotionManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -685,7 +696,7 @@ pub struct MotionManifest {
 }
 
 /// `robot_mpc_manifest.json`, schema version 2.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MpcManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -709,7 +720,7 @@ pub struct MpcManifest {
 }
 
 /// `mapper_aot_manifest.json`, schema version 2.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MapperManifest {
     /// Schema version.
     pub schema_version: u32,
@@ -722,7 +733,7 @@ pub struct MapperManifest {
     /// Parallel-banding kernels keyed by pass.
     pub pba: BTreeMap<String, KernelMetadata>,
     /// Raw tensors keyed by tensor name; mapper artifacts currently declare none.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tensors: BTreeMap<String, TensorSpec>,
     /// Remaining manifest fields: `config`, `mc_tables`, and `curobo_source_dir`.
     #[serde(flatten)]
@@ -1100,7 +1111,7 @@ impl ArtifactManifest for MapperManifest {
 }
 
 /// One manifest entry of the artifact index.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IndexManifestEntry {
     /// File name relative to the artifact directory.
     pub file: String,
@@ -1111,7 +1122,7 @@ pub struct IndexManifestEntry {
 }
 
 /// One tensor entry of the artifact index.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IndexTensorEntry {
     /// Manifest that declares the tensor.
     pub manifest: String,
@@ -1130,7 +1141,7 @@ pub struct IndexTensorEntry {
 }
 
 /// Kernel policy the index records for the whole artifact.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct KernelPolicy {
     /// Cubins written into the artifact.
     pub cubin_count: u32,
@@ -1139,7 +1150,7 @@ pub struct KernelPolicy {
 }
 
 /// `artifact_fixture.json`: the checksummed index of an export artifact.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ArtifactIndex {
     /// Artifact kind, for example `fixture`.
     pub kind: String,
@@ -1156,7 +1167,7 @@ pub struct ArtifactIndex {
     /// Every tensor any manifest declares.
     pub tensors: Vec<IndexTensorEntry>,
     /// Kernel policy; absent in an index that predates it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernels: Option<KernelPolicy>,
     /// Remaining index fields, for example `provenance` and `notes`.
     #[serde(flatten)]

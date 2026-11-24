@@ -93,4 +93,21 @@ pub enum ArtifactError {
         #[source]
         source: std::io::Error,
     },
+    /// A manifest or the index could not be encoded while writing an artifact.
+    #[error("failed to encode {file}: {detail}")]
+    Encode {
+        /// File name relative to the artifact directory.
+        file: String,
+        /// Serializer message.
+        detail: String,
+    },
+    /// A file could not be written.
+    #[error("failed to write {}: {source}", .path.display())]
+    Write {
+        /// Path that failed.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
 }

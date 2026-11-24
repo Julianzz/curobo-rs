@@ -350,7 +350,7 @@ fn verify_checksum(file: &str, bytes: &[u8], expected: &str) -> Result<(), Artif
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         write!(encoded, "{byte:02x}").expect("writing hex into a String cannot fail");
