@@ -41,7 +41,13 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
             client,
             CubeCount::new_1d(cubes),
             CubeDim::new_1d(dim as u32),
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(input.clone(), n) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(stored.clone(), n) },
         );
     }
@@ -66,7 +72,13 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
         client,
         CubeCount::new_1d(cubes),
         CubeDim::new_1d(dim as u32),
+        // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+        // client with exactly the element count passed here, and the launch indexes each
+        // binding only within that declared length; cloning the handle keeps it alive.
         unsafe { BufferArg::from_raw_parts(stored, n) },
+        // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+        // client with exactly the element count passed here, and the launch indexes each
+        // binding only within that declared length; cloning the handle keeps it alive.
         unsafe { BufferArg::from_raw_parts(back.clone(), n) },
     );
     let widened = read_f32(client, &back)?;
@@ -79,8 +91,8 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
     }
 
     Ok(format!(
-        "{n} f32 -> f16 stores exact vs host rounding, {} bytes stored ({:.2} bytes/value), read back into f32 exactly",
+        "{n} f32 -> f16 stores exact vs host rounding, {} bytes stored ({} bytes/value), read back into f32 exactly",
         n * size_of::<f16>(),
-        (n * size_of::<f16>()) as f64 / n as f64
+        size_of::<f16>()
     ))
 }

@@ -179,7 +179,6 @@ pub fn time_reference(fixture: &Fixture, reps: usize) -> Result<KernelTiming, Gp
         backend.download(stream, buffers[sync_slot], &mut output)?;
     }
     let elapsed = start.elapsed();
-    #[allow(clippy::cast_precision_loss)]
     let micros = elapsed.as_secs_f32() * 1.0e6 / reps as f32;
     Ok(KernelTiming {
         kernel: fixture.kernel(),

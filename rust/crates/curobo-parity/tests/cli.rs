@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod support;
+#[path = "support/cli_helpers.rs"]
+mod cli_helpers;
+#[path = "support/common.rs"]
+mod common;
 
 use std::fs;
 use std::process::{Command, Output};
 
+use cli_helpers::write_actual_tensors;
+use common::{golden_copy, golden_root, perturbation, staged_actuals};
 use curobo_parity::GoldenSet;
-use support::{golden_copy, golden_root, perturbation, staged_actuals, write_actual_tensors};
 
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_curobo-parity"))

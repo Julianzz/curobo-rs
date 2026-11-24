@@ -266,20 +266,25 @@ fn pixel_ray(px: i32, py: i32, elevation: [f32; 2], width: usize, height: usize)
         elevation.sin(),
     ]
 }
+/// Geometry and acceptance tolerances for one LiDAR ray sample.
+struct LidarSample {
+    point: [f32; 3],
+    valid_range: [f32; 2],
+    elevation: [f32; 2],
+    tolerances: [f32; 2],
+}
 
-#[allow(clippy::too_many_arguments)]
 fn lidar_interpolate(
     range: &[f32],
     width: usize,
     height: usize,
     u_float: f32,
     v_float: f32,
-    point: [f32; 3],
-    valid_range: [f32; 2],
-    elevation: [f32; 2],
-    tolerances: [f32; 2],
+    sample: LidarSample,
 ) -> Option<f32> {
-    let valid = |value: f32| value > 0.0 && (valid_range[0]..=valid_range[1]).contains(&value);
+    let valid = |value: f32| {
+        value > 0.0 && (sample.valid_range[0]..=sample.valid_range[1]).contains(&value)
+    };
     if height > 1 {
         let mut u0 = u_float.floor() as i32;
         let v0 = v_float.floor() as i32;
@@ -309,7 +314,7 @@ fn lidar_interpolate(
                     .max((d01 - bilinear).abs())
                     .max((d10 - bilinear).abs())
                     .max((d11 - bilinear).abs());
-                if max_difference <= tolerances[0] {
+                if max_difference <= sample.tolerances[0] {
                     return Some(bilinear);
                 }
             }
@@ -335,16 +340,16 @@ fn lidar_interpolate(
     if !valid(surface_range) {
         return None;
     }
-    let ray = pixel_ray(u_near, v_near, elevation, width, height);
-    let projection = point[0] * ray[0] + point[1] * ray[1] + point[2] * ray[2];
+    let ray = pixel_ray(u_near, v_near, sample.elevation, width, height);
+    let projection = sample.point[0] * ray[0] + sample.point[1] * ray[1] + sample.point[2] * ray[2];
     let offset = [
-        point[0] - ray[0] * projection,
-        point[1] - ray[1] * projection,
-        point[2] - ray[2] * projection,
+        sample.point[0] - ray[0] * projection,
+        sample.point[1] - ray[1] * projection,
+        sample.point[2] - ray[2] * projection,
     ];
     let distance_to_ray =
         (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
-    if distance_to_ray > tolerances[1] {
+    if distance_to_ray > sample.tolerances[1] {
         return None;
     }
     Some(surface_range)
@@ -405,10 +410,12 @@ pub fn lidar_integrate(context: &mut KernelContext<'_>) -> Result<(), GpuError> 
             height,
             u_float,
             v_float,
-            point,
-            valid_range,
-            elevation,
-            tolerances,
+            LidarSample {
+                point,
+                valid_range,
+                elevation,
+                tolerances,
+            },
         ) else {
             continue;
         };
@@ -664,7 +671,6 @@ fn table_at(tables: &[f32], index: usize) -> usize {
 /// straddle the isosurface, and — when `band` is positive — at least one corner
 /// lies inside that band. Triangles are emitted in lookup-table order with the
 /// `e0, e2, e1` winding of `extract_mesh_block`.
-#[allow(clippy::too_many_lines)]
 pub fn marching_cubes(context: &mut KernelContext<'_>) -> Result<(), GpuError> {
     let params = extents(context)?;
     let shape = grid_shape(params);
@@ -861,7 +867,6 @@ pub fn raycast(context: &mut KernelContext<'_>) -> Result<(), GpuError> {
                             } else {
                                 previous_value / span
                             };
-                            #[allow(clippy::cast_possible_truncation)]
                             let distance = previous_t + (t - previous_t) * fraction;
                             hit_t[ray] = distance;
                             hit[ray] = 1.0;

@@ -107,6 +107,9 @@ pub fn run(client: &Client) -> Probe {
         client,
         CubeCount::new_1d(n_blocks as u32),
         CubeDim::new_1d(block as u32),
+        // SAFETY: UB category 13 (CubeCL binding contract). The handle was created by this
+        // client with exactly the element count passed here, and the launch indexes the binding
+        // only within that declared length; cloning the handle keeps the allocation alive.
         unsafe { BufferArg::from_raw_parts(input.clone(), n) },
         unsafe { BufferArg::from_raw_parts(counts.clone(), n_blocks) },
         block,
@@ -116,8 +119,14 @@ pub fn run(client: &Client) -> Probe {
         client,
         CubeCount::new_1d(n_blocks as u32),
         CubeDim::new_1d(block as u32),
+        // SAFETY: UB category 13 (CubeCL binding contract). The handle was created by this
+        // client with exactly the element count passed here, and the launch indexes the binding
+        // only within that declared length; cloning the handle keeps the allocation alive.
         unsafe { BufferArg::from_raw_parts(input.clone(), n) },
         unsafe { BufferArg::from_raw_parts(counts.clone(), n_blocks) },
+        // SAFETY: UB category 13 (CubeCL binding contract). The handle was created by this
+        // client with exactly the element count passed here, and the launch indexes the binding
+        // only within that declared length; cloning the handle keeps the allocation alive.
         unsafe { BufferArg::from_raw_parts(out.clone(), n) },
         unsafe { BufferArg::from_raw_parts(total.clone(), 1) },
         block,

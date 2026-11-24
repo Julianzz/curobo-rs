@@ -512,10 +512,12 @@ impl MpcController {
                 dof,
                 rows,
                 dt,
-                &self.goal,
-                &self.lower,
-                &self.upper,
-                &self.cfg,
+                &HorizonLimits {
+                    goal: &self.goal,
+                    lower: &self.lower,
+                    upper: &self.upper,
+                    cfg: &self.cfg,
+                },
                 &mut self.gradient,
             );
             let cost = trajectory_cost(
@@ -808,19 +810,23 @@ fn read_state_rows(state: &JointState, dof: usize) -> Result<(Vec<f32>, usize), 
     }
     Ok((values, rows))
 }
+/// Goal and joint bounds for one MPC horizon optimization.
+struct HorizonLimits<'a> {
+    goal: &'a [f32],
+    lower: &'a [f32],
+    upper: &'a [f32],
+    cfg: &'a MpcConfig,
+}
 
-#[allow(clippy::too_many_arguments)]
 fn optimize_horizon(
     plan: &mut [f32],
     dof: usize,
     rows: usize,
     dt: f32,
-    goal: &[f32],
-    lower: &[f32],
-    upper: &[f32],
-    cfg: &MpcConfig,
+    limits: &HorizonLimits<'_>,
     gradient: &mut [f32],
 ) -> usize {
+    let cfg = limits.cfg;
     let inv_dt = 1.0 / dt;
     let inv_dt2 = inv_dt * inv_dt;
     let step = 1.0
@@ -836,7 +842,7 @@ fn optimize_horizon(
             for joint in 0..dof {
                 let value = plan[current + joint];
                 let delta_v = (value - plan[previous + joint]) * inv_dt;
-                gradient[current + joint] += 2.0 * cfg.goal_weight * (value - goal[joint])
+                gradient[current + joint] += 2.0 * cfg.goal_weight * (value - limits.goal[joint])
                     + 2.0 * cfg.velocity_weight * delta_v * inv_dt;
                 gradient[previous + joint] -= 2.0 * cfg.velocity_weight * delta_v * inv_dt;
                 if row >= 2 {
@@ -854,8 +860,8 @@ fn optimize_horizon(
         for row in 1..rows {
             for joint in 0..dof {
                 let index = row * dof + joint;
-                let candidate =
-                    (plan[index] - step * gradient[index]).clamp(lower[joint], upper[joint]);
+                let candidate = (plan[index] - step * gradient[index])
+                    .clamp(limits.lower[joint], limits.upper[joint]);
                 max_change = max_change.max((candidate - plan[index]).abs());
                 plan[index] = candidate;
             }

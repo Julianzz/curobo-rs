@@ -59,6 +59,9 @@ fn launch_sequence(client: &Client, buf: &Buffers, n: usize) {
     let cubes = n.div_ceil(dim) as u32;
     let count = CubeCount::new_1d(cubes);
     let cd = CubeDim::new_1d(dim as u32);
+    // SAFETY: UB category 13 (CubeCL binding contract). The handle was created by this
+    // client with exactly the element count passed here, and the launch indexes the binding
+    // only within that declared length; cloning the handle keeps the allocation alive.
     let arg = |h: &Handle| unsafe { BufferArg::from_raw_parts(h.clone(), n) };
 
     add_const::launch(client, count.clone(), cd.clone(), arg(&buf.a), arg(&buf.b), 1.0f32);
@@ -119,6 +122,9 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
     // The warmup run and the recording both consumed the input, and a recording may not
     // execute at all: replay first, against the exact buffer addresses the graph captured.
     write_input(client, &buf.a, &first);
+    // SAFETY: UB category 13 (graph capture contract). This replay uses the client and
+    // buffers captured by the graph with unchanged shapes; no host read overlaps the replay,
+    // so the captured bindings stay live and valid for the whole replay.
     unsafe { graph.replay() }.map_err(|e| failed(format!("replay refused: {e}")))?;
     let replayed = read_f32(client, &buf.e)?;
     let direct = run_direct(client, n, &first)?;
@@ -134,6 +140,9 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
 
     let second: Vec<f32> = (0..n).map(|i| 1.5 + (i as f32) * 0.02).collect();
     write_input(client, &buf.a, &second);
+    // SAFETY: UB category 13 (graph capture contract). This replay uses the client and
+    // buffers captured by the graph with unchanged shapes; no host read overlaps the replay,
+    // so the captured bindings stay live and valid for the whole replay.
     unsafe { graph.replay() }.map_err(|e| failed(format!("replay refused: {e}")))?;
     let refreshed = read_f32(client, &buf.e)?;
     let direct_second = run_direct(client, n, &second)?;
@@ -147,25 +156,31 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
     }
 
     let direct_buf = Buffers::new(client, n);
-    let mut direct_ms = 0.0f64;
+    let mut direct_ms = 0.0f32;
     for _ in 0..5 {
         let start = Instant::now();
         launch_sequence(client, &direct_buf, n);
         client.read_one(direct_buf.e.clone()).map_err(|e| failed(format!("{e}")))?;
-        direct_ms += start.elapsed().as_secs_f64() * 1000.0;
+        direct_ms += start.elapsed().as_secs_f32() * 1000.0;
     }
-    let mut replay_ms = 0.0f64;
+    let mut replay_ms = 0.0f32;
     for _ in 0..5 {
         let start = Instant::now();
+        // SAFETY: UB category 13 (graph capture contract). This replay uses the client and
+        // buffers captured by the graph with unchanged shapes; no host read overlaps the replay,
+        // so the captured bindings stay live and valid for the whole replay.
         unsafe { graph.replay() }.map_err(|e| failed(format!("replay refused: {e}")))?;
         client.read_one(buf.e.clone()).map_err(|e| failed(format!("{e}")))?;
-        replay_ms += start.elapsed().as_secs_f64() * 1000.0;
+        replay_ms += start.elapsed().as_secs_f32() * 1000.0;
     }
     drop(graph);
 
     let wide_n = 2 * n;
     let wide_data: Vec<f32> = (0..wide_n).map(|i| (i as f32) * 0.003 - 2.0).collect();
     let (wide_buf, wide_graph) = capture(client, backend, wide_n, &wide_data)?;
+    // SAFETY: UB category 13 (graph capture contract). This replay uses the client and
+    // buffers captured by the graph with unchanged shapes; no host read overlaps the replay,
+    // so the captured bindings stay live and valid for the whole replay.
     unsafe { wide_graph.replay() }.map_err(|e| failed(format!("wide replay refused: {e}")))?;
     let wide_replay = read_f32(client, &wide_buf.e)?;
     let wide_direct = run_direct(client, wide_n, &wide_data)?;

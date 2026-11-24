@@ -569,7 +569,6 @@ fn trajectory_conformance_per_kernel_timings_are_recorded() {
             for _ in 0..reps {
                 client.run(&fixture).expect("a timed launch");
             }
-            #[allow(clippy::cast_precision_loss)]
             let micros = start.elapsed().as_secs_f32() * 1.0e6 / reps as f32;
             let timing = KernelTiming {
                 kernel: fixture.kernel(),

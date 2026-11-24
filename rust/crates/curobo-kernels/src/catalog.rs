@@ -97,7 +97,6 @@ impl KernelParams {
             if !value.is_finite() || rounded != value || !(0.0..16_777_216.0).contains(&rounded) {
                 return None;
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Some(rounded as usize)
         };
         Some(Self {

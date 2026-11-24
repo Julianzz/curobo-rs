@@ -57,23 +57,50 @@ impl CountingAllocator {
     }
 }
 
+// SAFETY: UB category 13 (library contract). Every method below delegates allocation
+// to `System`, which upholds `GlobalAlloc`'s alignment, lifetime and thread-safety
+// contract; the extra counters are thread-local and cannot race with other threads.
 unsafe impl GlobalAlloc for CountingAllocator {
+    // SAFETY: UB category 13. `GlobalAlloc` callers guarantee a valid, nonzero `Layout`;
+    // `System::alloc` returns an aligned block or null and this call never dereferences
+    // the pointer. `record` only mutates thread-local counters.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         Self::record();
+        // SAFETY: UB category 13. `layout` is the nonzero layout guaranteed by the
+        // `GlobalAlloc::alloc` caller; forwarding it to `System` preserves alignment
+        // and allocation ownership, and the result is returned without dereference.
         unsafe { System.alloc(layout) }
     }
 
+    // SAFETY: UB category 13. `GlobalAlloc` callers guarantee a valid, nonzero `Layout`;
+    // `System::alloc_zeroed` returns an aligned block whose requested bytes are zeroed,
+    // or null. `record` only mutates thread-local counters.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         Self::record();
+        // SAFETY: UB category 13. `layout` is the nonzero layout guaranteed by the
+        // `GlobalAlloc::alloc_zeroed` caller; `System` zero-initializes the requested
+        // bytes and returns an aligned block or null, without any dereference here.
         unsafe { System.alloc_zeroed(layout) }
     }
 
+    // SAFETY: UB categories 3 and 12. The `GlobalAlloc` caller guarantees `ptr` came
+    // from this allocator and `layout` describes that live block with nonzero `new_size`;
+    // `System::realloc` preserves the overlap and frees the old block. `record` is thread-local.
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         Self::record();
+        // SAFETY: UB categories 3 and 12. `ptr` and `layout` describe a live block from
+        // this allocator and `new_size` is nonzero, as required by `GlobalAlloc::realloc`;
+        // `System::realloc` owns the move/copy and frees the old block.
         unsafe { System.realloc(pointer, layout, new_size) }
     }
 
+    // SAFETY: UB category 12. The `GlobalAlloc` caller guarantees `ptr` came from this
+    // allocator with the same `layout`; `System::dealloc` frees exactly that live block
+    // and the pointer is never used again by the counting wrapper.
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: UB category 12. `ptr` and `layout` are the original pair from a live
+        // allocation made by this allocator, as required by `GlobalAlloc::dealloc`;
+        // `System::dealloc` frees that block exactly once.
         unsafe { System.dealloc(pointer, layout) }
     }
 }
@@ -122,7 +149,6 @@ fn pixel_image() -> Vec<[u8; 3]> {
     let mut colors = vec![[0_u8; 3]; PIXELS];
     for py in 0..HEIGHT {
         for px in 0..WIDTH {
-            #[allow(clippy::cast_possible_truncation)]
             let color = [px as u8, py as u8, 7];
             colors[py * WIDTH + px] = color;
         }
@@ -131,9 +157,7 @@ fn pixel_image() -> Vec<[u8; 3]> {
 }
 
 fn pixel_of(point: [f32; 3]) -> (usize, usize) {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let px = (32.0 * point[0] + 16.0).floor() as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let py = (-32.0 * point[1] + 16.0).floor() as usize;
     (px, py)
 }
@@ -451,7 +475,6 @@ fn render_texture_golden_mesh_vertices_sample_projection() {
     );
     for (vertex, color) in mesh.vertices().iter().zip(projected.colors()) {
         let (px, py) = pixel_of(*vertex);
-        #[allow(clippy::cast_possible_truncation)]
         let expected = [px as u8, py as u8, 7];
         assert_eq!(
             *color, expected,
@@ -500,7 +523,6 @@ fn render_texture_golden_occluded_columns_leave_triangles_untextured() {
         );
         if covered {
             for (&slot, &(px, py)) in slots.iter().zip(&pixels) {
-                #[allow(clippy::cast_possible_truncation)]
                 let expected = [px as u8, py as u8, 7];
                 assert_eq!(projected.colors()[slot], expected);
             }

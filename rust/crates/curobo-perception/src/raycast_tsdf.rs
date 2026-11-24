@@ -472,7 +472,6 @@ impl<'a> TsdfSampler<'a> {
         for py in 0..settings.height {
             for px in 0..settings.width {
                 let row = py * settings.width + px;
-                #[allow(clippy::cast_precision_loss)]
                 let raw = [
                     (px as f32 + 0.5 - cx) / fx,
                     (py as f32 + 0.5 - cy) / fy,

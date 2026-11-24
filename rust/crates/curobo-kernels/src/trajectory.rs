@@ -252,13 +252,15 @@ pub fn trajectory_fixtures() -> Vec<Fixture> {
         ),
         interpolate_fixture(
             shape,
-            &controls,
-            &tables.timing,
-            &tables.time,
-            &tables.polynomial,
-            &tables.nodes,
-            &tables.weights,
-            &seconds,
+            InterpolateFixtureInputs {
+                controls: &controls,
+                timing: &tables.timing,
+                time: &tables.time,
+                polynomial: &tables.polynomial,
+                nodes: &tables.nodes,
+                weights: &tables.weights,
+                seconds: &seconds,
+            },
         ),
     ]
 }
@@ -455,8 +457,6 @@ fn duration_fixture(shape: CoreShape, timing: &[f32], weights: &[f32]) -> Fixtur
         .write("duration", BATCH)
         .build()
 }
-
-#[allow(clippy::too_many_arguments)]
 fn progress_fixture(
     shape: CoreShape,
     timing: &[f32],
@@ -476,18 +476,18 @@ fn progress_fixture(
         .write("rate", BATCH * SAMPLES * 4)
         .build()
 }
+/// Inputs of one trajectory interpolation fixture.
+struct InterpolateFixtureInputs<'a> {
+    controls: &'a [f32],
+    timing: &'a [f32],
+    time: &'a [f32],
+    polynomial: &'a [f32],
+    nodes: &'a [f32],
+    weights: &'a [f32],
+    seconds: &'a [f32],
+}
 
-#[allow(clippy::too_many_arguments)]
-fn interpolate_fixture(
-    shape: CoreShape,
-    controls: &[f32],
-    timing: &[f32],
-    time: &[f32],
-    polynomial: &[f32],
-    nodes: &[f32],
-    weights: &[f32],
-    seconds: &[f32],
-) -> Fixture {
+fn interpolate_fixture(shape: CoreShape, inputs: InterpolateFixtureInputs<'_>) -> Fixture {
     let spans = CONTROLS - 3;
     let modes = [0.0f32, 1.0f32];
     let knot_dt = [UNIFORM_DT, UNIFORM_DT];
@@ -496,15 +496,15 @@ fn interpolate_fixture(
     let mut lane_local = vec![0.0f32; BATCH * SAMPLES];
     let mut lane_basis = vec![0.0f32; BATCH * SAMPLES * 16];
     for lane in 0..BATCH {
-        for (sample, seconds) in seconds.iter().enumerate() {
+        for (sample, second) in inputs.seconds.iter().enumerate() {
             let progress = if modes[lane] < 0.5 {
-                (seconds / (knot_dt[lane] * spans as f32)).clamp(0.0, 1.0)
+                (second / (knot_dt[lane] * spans as f32)).clamp(0.0, 1.0)
             } else {
                 basis_solver
                     .progress_at_time(
-                        &time[lane * (INTERVALS + 1)..(lane + 1) * (INTERVALS + 1)],
-                        &timing[lane * SPEED_CONTROLS..(lane + 1) * SPEED_CONTROLS],
-                        *seconds,
+                        &inputs.time[lane * (INTERVALS + 1)..(lane + 1) * (INTERVALS + 1)],
+                        &inputs.timing[lane * SPEED_CONTROLS..(lane + 1) * SPEED_CONTROLS],
+                        *second,
                     )
                     .map_or(0.0, |value| value.progress)
             };
@@ -524,18 +524,18 @@ fn interpolate_fixture(
         }
     }
     Fixture::builder(CoreKernel::TrajectoryInterpolate, shape)
-        .read("controls", controls.to_vec())
+        .read("controls", inputs.controls.to_vec())
         .read("modes", modes.to_vec())
         .read("knot_dt", knot_dt.to_vec())
-        .read("timing", timing.to_vec())
-        .read("time", time.to_vec())
-        .read("polynomial", polynomial.to_vec())
-        .read("nodes", nodes.to_vec())
-        .read("weights", weights.to_vec())
+        .read("timing", inputs.timing.to_vec())
+        .read("time", inputs.time.to_vec())
+        .read("polynomial", inputs.polynomial.to_vec())
+        .read("nodes", inputs.nodes.to_vec())
+        .read("weights", inputs.weights.to_vec())
         .read("segments", lane_segments)
         .read("local", lane_local)
         .read("basis", lane_basis)
-        .read("seconds", seconds.to_vec())
+        .read("seconds", inputs.seconds.to_vec())
         .write("position", BATCH * SAMPLES * DOF)
         .write("velocity", BATCH * SAMPLES * DOF)
         .write("acceleration", BATCH * SAMPLES * DOF)

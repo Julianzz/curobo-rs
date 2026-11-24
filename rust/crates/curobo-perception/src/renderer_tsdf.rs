@@ -215,9 +215,7 @@ pub fn normals_to_colormap(normals: &[[f32; 3]], mask: &[u8], out: &mut [[u8; 3]
 }
 
 fn channel(value: f32) -> u8 {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let scaled = (((value.clamp(-1.0, 1.0) + 1.0) * 0.5) * 255.0) as u8;
-    scaled
+    (((value.clamp(-1.0, 1.0) + 1.0) * 0.5) * 255.0) as u8
 }
 
 /// Polynomial turbo ramp from the Python `depth_to_colormap`.
@@ -230,7 +228,6 @@ fn turbo(t: f32) -> [u8; 3] {
             + t * (4.842_966_6 + t * (-14.185_033 + t * (4.277_298_6 + t * 2.829_566))));
     let b = 0.106_673_3
         + t * (12.641_946 + t * (-60.582_05 + t * (110.362_77 + t * (-89.903_11 + t * 27.348_25))));
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     [
         (r.clamp(0.0, 1.0) * 255.0) as u8,
         (g.clamp(0.0, 1.0) * 255.0) as u8,

@@ -1291,7 +1291,6 @@ fn joint_transform(joint: &Joint) -> Result<Se3, ModelError> {
     })
 }
 
-#[allow(clippy::approx_constant)]
 fn joint_position_limits(joint: &Joint) -> Result<[f32; 2], ModelError> {
     let limits = joint
         .limits
@@ -1300,7 +1299,9 @@ fn joint_position_limits(joint: &Joint) -> Result<[f32; 2], ModelError> {
             joint: joint.name.clone(),
         })?;
     Ok(if joint.joint_type == JointType::Continuous {
-        [-6.28, 6.28]
+        // A continuous joint spans one full turn; the exact constant avoids a
+        // decimal approximation that only looks like a limit.
+        [-core::f32::consts::TAU, core::f32::consts::TAU]
     } else {
         [limits.lower, limits.upper]
     })

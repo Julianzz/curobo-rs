@@ -140,7 +140,6 @@ pub(crate) struct BlockHashTable {
 impl BlockHashTable {
     /// Creates a table of `capacity` empty slots.
     pub(crate) fn new(capacity: u32) -> Self {
-        #[allow(clippy::cast_possible_truncation)]
         let slots = capacity as usize;
         Self {
             entries: vec![HASH_EMPTY; slots],

@@ -379,9 +379,7 @@ impl<'a> Frame<'a> {
         if [fx, fy, cx, cy].into_iter().any(|value| !value.is_finite()) || fx <= 0.0 || fy <= 0.0 {
             return Err(PerceptionError::InvalidIntrinsics);
         }
-        #[allow(clippy::cast_precision_loss)]
         let ratio = (height * width) as f32 / n_points.max(1) as f32;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let stride = (ratio.sqrt() as usize).max(1);
         Ok(Self {
             depth,
@@ -421,7 +419,6 @@ impl<'a> Frame<'a> {
         ]);
         let [fx, _, cx, _, fy, cy, _, _, _] = self.intrinsics;
         let voxel_size = sampler.geometry().voxel_size();
-        #[allow(clippy::cast_possible_wrap)]
         let half = (config.samples_per_ray / 2) as i32;
         for out_i in 0..self.out_height {
             for out_j in 0..self.out_width {
@@ -437,7 +434,6 @@ impl<'a> Frame<'a> {
                 {
                     continue;
                 }
-                #[allow(clippy::cast_precision_loss)]
                 let raw = [(pj as f32 - cx) / fx, (pi as f32 - cy) / fy, 1.0];
                 let length = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
                 let ray_camera = [raw[0] / length, raw[1] / length, raw[2] / length];
@@ -455,7 +451,6 @@ impl<'a> Frame<'a> {
                     continue;
                 }
                 for k in -half..=half {
-                    #[allow(clippy::cast_precision_loss)]
                     let offset = k as f32;
                     let sample_t = observed_t + offset * voxel_size;
                     if sample_t < MIN_SAMPLE_DISTANCE_M {
@@ -509,7 +504,6 @@ fn rms_error(accumulator: &Accumulator) -> f32 {
     if accumulator.valid == 0 {
         f32::INFINITY
     } else {
-        #[allow(clippy::cast_precision_loss)]
         let count = accumulator.valid as f32;
         (accumulator.sum_sq_residuals / (count + COUNT_EPSILON)).sqrt()
     }

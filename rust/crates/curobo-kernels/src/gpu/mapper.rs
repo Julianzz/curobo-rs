@@ -24,15 +24,7 @@
 // `manual_clamp` is in the list because the portable float trait this crate is
 // pinned to has no `clamp`, so the two-branch form is the only one a kernel can
 // express.
-#![allow(
-    clippy::assign_op_pattern,
-    clippy::manual_clamp,
-    clippy::manual_memcpy,
-    clippy::needless_range_loop,
-    clippy::too_many_arguments,
-    clippy::unnecessary_cast,
-    clippy::while_immutable_condition
-)]
+#![allow(clippy::manual_clamp, clippy::unnecessary_cast)]
 
 use cubecl::prelude::*;
 

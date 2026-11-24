@@ -277,7 +277,6 @@ impl BlockSparseStorage {
             fresh
         };
         self.hash.write(slot, coords, pool_idx);
-        #[allow(clippy::cast_possible_wrap)]
         let slot_i32 = slot as i32;
         let index = pool_idx as usize;
         self.block_to_hash_slot[index] = slot_i32;
@@ -566,12 +565,10 @@ impl BlockSparseStorage {
     /// Returns the number of blocks reachable through the hash table.
     #[must_use]
     pub fn active_blocks(&self) -> u32 {
-        #[allow(clippy::cast_possible_truncation)]
-        let active = self.block_to_hash_slot[..self.num_allocated as usize]
+        self.block_to_hash_slot[..self.num_allocated as usize]
             .iter()
             .filter(|&&slot| slot >= 0)
-            .count() as u32;
-        active
+            .count() as u32
     }
 
     /// Returns the lifetime allocation-failure count.
@@ -753,7 +750,6 @@ impl BlockSparseStorage {
             if !is_valid_block_coord(coord) || !self.coord_in_grid(coord) {
                 return Err(MapperError::CorruptCheckpoint);
             }
-            #[allow(clippy::cast_possible_truncation)]
             let pool_idx = pool_idx as u32;
             slots.push(staged.insert_checked(coord, pool_idx)?);
         }
@@ -761,12 +757,10 @@ impl BlockSparseStorage {
         self.reset();
         self.hash = staged;
         for (index, (&coord, &slot)) in coords.iter().zip(&slots).enumerate() {
-            #[allow(clippy::cast_possible_wrap)]
             let slot_i32 = slot as i32;
             self.block_to_hash_slot[index] = slot_i32;
             self.block_coords[index] = coord;
         }
-        #[allow(clippy::cast_possible_truncation)]
         let installed = n_blocks as u32;
         self.num_allocated = installed;
         self.dynamic[..payload_len].copy_from_slice(dynamic);
@@ -775,7 +769,6 @@ impl BlockSparseStorage {
             for index in 0..n_blocks {
                 let start = index * self.block_voxels;
                 let end = start + self.block_voxels;
-                #[allow(clippy::cast_possible_truncation)]
                 let finite = self.static_sdf[start..end]
                     .iter()
                     .filter(|value| value.is_finite())

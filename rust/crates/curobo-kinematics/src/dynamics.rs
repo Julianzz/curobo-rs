@@ -331,6 +331,13 @@ impl Workspace {
     }
 }
 
+/// Output gradients of one inverse-dynamics sample.
+struct InverseDynamicsSampleGradients<'a> {
+    q: &'a mut [f32],
+    qd: &'a mut [f32],
+    qdd: &'a mut [f32],
+}
+
 /// CPU inverse dynamics, mass matrix, and reverse-mode gradients of one model.
 ///
 /// The model fixes the tree, joint order, and link order at construction, so
@@ -576,9 +583,11 @@ impl Dynamics {
                 &batch.acceleration[range.clone()],
                 &grad_torque.data()[range.clone()],
                 &mut workspace,
-                &mut grad_q,
-                &mut grad_qd,
-                &mut grad_qdd,
+                &mut InverseDynamicsSampleGradients {
+                    q: &mut grad_q,
+                    qd: &mut grad_qd,
+                    qdd: &mut grad_qdd,
+                },
             )?;
             position[range.clone()].copy_from_slice(&grad_q);
             velocity[range.clone()].copy_from_slice(&grad_qd);
@@ -769,7 +778,6 @@ impl Dynamics {
     }
 
     /// One reverse-mode RNEA sample: gradients with respect to `q`, `qd`, `qdd`.
-    #[allow(clippy::too_many_arguments)]
     fn inverse_dynamics_gradients_sample(
         &self,
         q: &[f32],
@@ -777,13 +785,11 @@ impl Dynamics {
         qdd: &[f32],
         grad_torque: &[f32],
         workspace: &mut Workspace,
-        grad_q: &mut [f32],
-        grad_qd: &mut [f32],
-        grad_qdd: &mut [f32],
+        grads: &mut InverseDynamicsSampleGradients<'_>,
     ) -> Result<(), DynamicsError> {
-        grad_q.fill(0.0);
-        grad_qd.fill(0.0);
-        grad_qdd.fill(0.0);
+        grads.q.fill(0.0);
+        grads.qd.fill(0.0);
+        grads.qdd.fill(0.0);
         self.evaluate(q, qd, qdd, workspace)?;
         let links = self.links.len();
         let gravity = self.gravity_motion();
@@ -811,7 +817,7 @@ impl Dynamics {
                         SpatialMotion::axis(axis, spec.multiplier),
                         workspace.force[index],
                     );
-                    grad_q[joint] += from_parent.dot(cross);
+                    grads.q[joint] += from_parent.dot(cross);
                 }
             }
             workspace.force_adjoint[index] = force_adjoint;
@@ -830,9 +836,9 @@ impl Dynamics {
             workspace.accel_adjoint[index] = accel_adjoint;
             workspace.velocity_adjoint[index] = velocity_adjoint;
             if let Some(joint) = spec.joint {
-                grad_qdd[joint] += spec.multiplier * accel_adjoint.component(axis);
+                grads.qdd[joint] += spec.multiplier * accel_adjoint.component(axis);
                 let cross = force_cross(workspace.motion[index], accel_adjoint);
-                grad_qd[joint] -= spec.multiplier * cross.component(axis);
+                grads.qd[joint] -= spec.multiplier * cross.component(axis);
                 workspace.velocity_adjoint[index] = velocity_adjoint
                     + force_cross(
                         SpatialMotion::axis(axis, spec.multiplier * qd[joint]),
@@ -850,24 +856,24 @@ impl Dynamics {
                     if let Some(joint) = spec.joint {
                         let unit = SpatialMotion::axis(axis, 1.0);
                         let parent_accel = transform_motion(transform, workspace.accel[parent]);
-                        grad_q[joint] -=
+                        grads.q[joint] -=
                             spec.multiplier * accel_adjoint.dot(motion_cross(unit, parent_accel));
                         let parent_motion = transform_motion(transform, workspace.motion[parent]);
-                        grad_q[joint] -= spec.multiplier
+                        grads.q[joint] -= spec.multiplier
                             * velocity_adjoint.dot(motion_cross(unit, parent_motion));
                     }
                 }
                 None => {
                     if let Some(joint) = spec.joint {
                         let gravity_accel = transform_motion(workspace.transforms[index], gravity);
-                        grad_q[joint] -= spec.multiplier
+                        grads.q[joint] -= spec.multiplier
                             * accel_adjoint
                                 .dot(motion_cross(SpatialMotion::axis(axis, 1.0), gravity_accel));
                     }
                 }
             }
             if let Some(joint) = spec.joint {
-                grad_qd[joint] += spec.multiplier * velocity_adjoint.component(axis);
+                grads.qd[joint] += spec.multiplier * velocity_adjoint.component(axis);
             }
         }
         Ok(())

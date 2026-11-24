@@ -74,7 +74,7 @@ fn run_all<R: Runtime>(backend: &'static str) -> i32 {
     let mut timed = |name: &str, f: &mut dyn FnMut() -> Probe| {
         let start = Instant::now();
         let result = f();
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
         match result {
             Ok(detail) => report(name, Outcome::Pass(format!("{detail} [{ms:.3} ms]"))),
             Err(probe::Failure::Unsupported(err)) => report(name, Outcome::Unsupported(err)),

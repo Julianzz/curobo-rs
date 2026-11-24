@@ -35,7 +35,6 @@ impl VoxelGeometry {
             axis_blocks(config.grid_shape[1], block_size),
             axis_blocks(config.grid_shape[0], block_size),
         ];
-        #[allow(clippy::cast_possible_wrap)]
         let block_size = block_size as i32;
         Self {
             grid: config.grid_shape,
@@ -118,12 +117,10 @@ impl VoxelGeometry {
         let (key, local) = self.world_to_block_and_continuous_local(world)?;
         let mut index = [0_i32; 3];
         for (axis, slot) in index.iter_mut().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
             {
                 *slot = local[axis].floor() as i32;
             }
         }
-        #[allow(clippy::cast_sign_loss)]
         let local_index = (index[2] * self.block_size * self.block_size
             + index[1] * self.block_size
             + index[0]) as usize;
@@ -149,7 +146,6 @@ impl VoxelGeometry {
             if !(floored >= 0.0 && floored < extents[axis] as f32) {
                 return None;
             }
-            #[allow(clippy::cast_possible_truncation)]
             let index = floored as i32;
             let block = index.div_euclid(self.block_size);
             key[axis] = block - self.block_offset[axis];
@@ -173,7 +169,6 @@ impl VoxelGeometry {
             key[1] + self.block_offset[1],
             key[2] + self.block_offset[2],
         ];
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let voxel = [
             grid[0] * self.block_size + lx as i32,
             grid[1] * self.block_size + ly as i32,
@@ -217,9 +212,7 @@ impl VoxelGeometry {
 }
 
 fn axis_blocks(extent: u32, block_size: u32) -> i32 {
-    #[allow(clippy::cast_possible_wrap)]
-    let blocks = extent.div_ceil(block_size) as i32;
-    blocks
+    extent.div_ceil(block_size) as i32
 }
 
 /// A rigid transform from a validated `[x, y, z, qw, qx, qy, qz]` pose.

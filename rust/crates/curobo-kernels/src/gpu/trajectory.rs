@@ -22,12 +22,7 @@
 // aggregate types, no iterators over bindings, and the position casts belong to
 // the language. These lints fire on that subset or on macro-expanded code, not
 // on host code.
-#![allow(
-    clippy::assign_op_pattern,
-    clippy::manual_memcpy,
-    clippy::needless_range_loop,
-    clippy::unnecessary_cast
-)]
+#![allow(clippy::assign_op_pattern, clippy::unnecessary_cast)]
 
 use cubecl::prelude::*;
 use curobo_trajectory::{CUBIC_SUPPORT, SPEED_CONTROLS, SPEED_SPANS};

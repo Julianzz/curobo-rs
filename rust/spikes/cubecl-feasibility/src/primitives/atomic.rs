@@ -37,6 +37,9 @@ pub fn run(client: &Client, backend: &'static str) -> Probe {
             client,
             CubeCount::new_1d(cubes as u32),
             CubeDim::new_1d(dim as u32),
+            // SAFETY: UB category 13 (CubeCL binding contract). The handle was created by this
+            // client with exactly the element count passed here, and the launch indexes the binding
+            // only within that declared length; cloning the handle keeps the allocation alive.
             unsafe { BufferArg::from_raw_parts(input.clone(), n) },
             unsafe { BufferArg::from_raw_parts(out.clone(), 1) },
         );

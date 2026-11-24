@@ -119,12 +119,9 @@ pub fn feature_axis_from_local(local: f32, block_size: usize, feature_grid: usiz
     if feature_grid <= 1 || block_size <= 1 {
         return 0;
     }
-    #[allow(clippy::cast_precision_loss)]
     let grid_max = (feature_grid - 1) as f32;
-    #[allow(clippy::cast_precision_loss)]
     let scale = grid_max / (block_size - 1) as f32;
     let coordinate = ((local - 0.5) * scale).clamp(0.0, grid_max);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let axis = (coordinate + 0.5).floor() as usize;
     axis.min(feature_grid - 1)
 }
@@ -149,7 +146,6 @@ pub fn feature_node_from_local_index(
     let lx = local_index % block_size;
     let ly = (local_index / block_size) % block_size;
     let lz = local_index / (block_size * block_size);
-    #[allow(clippy::cast_precision_loss)]
     let local = [lx as f32 + 0.5, ly as f32 + 0.5, lz as f32 + 0.5];
     feature_node_from_local(local, block_size, feature_grid)
 }
@@ -587,7 +583,6 @@ fn argmax_channel(values: &[f32]) -> usize {
 fn block_local(geometry: &VoxelGeometry, block_key: [i32; 3], world: [f32; 3]) -> [f32; 3] {
     let continuous = geometry.world_to_continuous_voxel(world);
     let offset = geometry.block_offset();
-    #[allow(clippy::cast_precision_loss)]
     let block_size = geometry.block_size() as f32;
     let mut local = [0.0_f32; 3];
     for (axis, value) in local.iter_mut().enumerate() {

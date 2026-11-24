@@ -518,7 +518,6 @@ impl<'a> Node<'a> {
     }
 
     /// Source document path.
-    #[allow(dead_code)]
     pub fn document(&self) -> &'a str {
         self.document
     }

@@ -603,7 +603,16 @@ fn step(
             TorchOptimName::Adam | TorchOptimName::AdamW,
         ) => {
             adam_step(
-                position, gradient, first, second, max_second, step, kwargs, *decoupled,
+                &mut AdamMoments {
+                    first,
+                    second,
+                    max_second,
+                },
+                position,
+                gradient,
+                step,
+                kwargs,
+                *decoupled,
             );
         }
         (
@@ -683,13 +692,17 @@ fn sgd_step(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Mutable moment buffers advanced together by [`adam_step`].
+struct AdamMoments<'a> {
+    first: &'a mut [f32],
+    second: &'a mut [f32],
+    max_second: &'a mut [f32],
+}
+
 fn adam_step(
+    moments: &mut AdamMoments<'_>,
     position: &mut [f32],
     gradient: &[f32],
-    first: &mut [f32],
-    second: &mut [f32],
-    max_second: &mut [f32],
     step: &mut u32,
     kwargs: &TorchOptimKwargs,
     decoupled: bool,
@@ -708,16 +721,16 @@ fn adam_step(
         if !decoupled && kwargs.weight_decay != 0.0 {
             value += kwargs.weight_decay * position[index];
         }
-        first[index] = beta1 * first[index] + (1.0 - beta1) * value;
-        second[index] = beta2 * second[index] + (1.0 - beta2) * value * value;
+        moments.first[index] = beta1 * moments.first[index] + (1.0 - beta1) * value;
+        moments.second[index] = beta2 * moments.second[index] + (1.0 - beta2) * value * value;
         let moment = if kwargs.amsgrad {
-            max_second[index] = max_second[index].max(second[index]);
-            max_second[index]
+            moments.max_second[index] = moments.max_second[index].max(moments.second[index]);
+            moments.max_second[index]
         } else {
-            second[index]
+            moments.second[index]
         };
         let denominator = moment.sqrt() / denominator_bias + kwargs.eps;
-        position[index] -= kwargs.lr / bias1 * first[index] / denominator;
+        position[index] -= kwargs.lr / bias1 * moments.first[index] / denominator;
     }
 }
 

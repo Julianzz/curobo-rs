@@ -87,9 +87,7 @@ impl FusionParams {
         let num_samples = if step <= 0.0 {
             1
         } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let samples = (2.0 * config.truncation_distance / step).ceil() as u32 + 1;
-            samples
+            (2.0 * config.truncation_distance / step).ceil() as u32 + 1
         };
         Self {
             depth_min,
@@ -199,9 +197,7 @@ impl VisibleScratch {
     }
 
     pub(crate) fn visible_len(&self) -> u32 {
-        #[allow(clippy::cast_possible_truncation)]
-        let len = self.visible.len() as u32;
-        len
+        self.visible.len() as u32
     }
 
     pub(crate) fn set_updated(&mut self, updated: u32) {
@@ -695,7 +691,6 @@ mod tests {
             TsdfIntegrator::new(&config, IntegratorConfig::new()).expect("valid integrator");
         let step = 4.0 * 0.1 / 1.42;
         assert!((integrator.march_step() - step).abs() < 1e-6);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let expected = (2.0 * 0.2 / step).ceil() as u32 + 1;
         assert_eq!(integrator.march_samples(), expected);
         assert_eq!(integrator.march_samples(), 3);

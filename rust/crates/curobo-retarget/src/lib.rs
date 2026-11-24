@@ -27,14 +27,27 @@ pub enum RetargetError {
     MissingJoint(String),
     /// A required dimension is zero or inconsistent.
     ShapeMismatch {
+        /// Name of the dimension that failed validation.
         what: &'static str,
+        /// Required size of that dimension.
         expected: usize,
+        /// Observed size of that dimension.
         got: usize,
     },
     /// The goal batch environment count differs from the configured count.
-    EnvironmentMismatch { expected: usize, got: usize },
+    EnvironmentMismatch {
+        /// Environment count required by the retarget configuration.
+        expected: usize,
+        /// Environment count found in the goal batch.
+        got: usize,
+    },
     /// A frame index is outside the sequence.
-    FrameOutOfRange { frame: usize, num_frames: usize },
+    FrameOutOfRange {
+        /// Zero-based frame index that was requested.
+        frame: usize,
+        /// Number of frames available in the sequence.
+        num_frames: usize,
+    },
     /// A config value is invalid.
     InvalidConfig(String),
     /// Wrapped shape/type error from `curobo-types`.

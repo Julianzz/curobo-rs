@@ -89,7 +89,6 @@ pub fn hash_capacity(max_blocks: u32, hash_load_factor: f32) -> u32 {
         return max_blocks.max(1);
     }
     let bounded = raw.min(i32::MAX as f32);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let capacity = bounded as u32;
     capacity.max(max_blocks.max(1))
 }

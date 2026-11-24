@@ -288,6 +288,17 @@ pub struct EsdfIntegrator {
     weights: Vec<f32>,
 }
 
+/// Inputs for one static sign search along a seed-to-query line.
+struct StaticSignProbe {
+    site: [i32; 3],
+    query: [f32; 3],
+    distance: f32,
+    tsdf_voxel: f32,
+    truncation: f32,
+    skip_steps: f32,
+    esdf_voxel: f32,
+}
+
 impl EsdfIntegrator {
     /// Allocates the ESDF buffers described by `config`.
     ///
@@ -490,8 +501,17 @@ impl EsdfIntegrator {
                         let mut static_sdf = sample.static_sdf;
                         if static_sdf > ESDF_SMOOTHING_LIMIT {
                             static_sdf = self.search_static_sign(
-                                storage, &geometry, site, query, distance, tsdf_voxel, truncation,
-                                skip_steps, esdf_voxel,
+                                storage,
+                                &geometry,
+                                StaticSignProbe {
+                                    site,
+                                    query,
+                                    distance,
+                                    tsdf_voxel,
+                                    truncation,
+                                    skip_steps,
+                                    esdf_voxel,
+                                },
                             );
                         }
                         tsdf_sdf = tsdf_sdf.min(static_sdf);
@@ -619,35 +639,34 @@ impl EsdfIntegrator {
 
     /// Short static seed-line search (`_sign_search_bounds` +
     /// `_line_sign_sample_coords` in `compute_esdf_from_min_tsdf_kernel`).
-    #[allow(clippy::too_many_arguments)]
     fn search_static_sign(
         &self,
         storage: &BlockSparseStorage,
         geometry: &VoxelGeometry,
-        site: [i32; 3],
-        query: [f32; 3],
-        distance: f32,
-        tsdf_voxel: f32,
-        truncation: f32,
-        skip_steps: f32,
-        esdf_voxel: f32,
+        probe: StaticSignProbe,
     ) -> f32 {
-        let seed = self.voxel_center(site[0] as usize, site[1] as usize, site[2] as usize);
+        let seed = self.voxel_center(
+            probe.site[0] as usize,
+            probe.site[1] as usize,
+            probe.site[2] as usize,
+        );
         let direction = [
-            (query[0] - seed[0]) / distance,
-            (query[1] - seed[1]) / distance,
-            (query[2] - seed[2]) / distance,
+            (probe.query[0] - seed[0]) / probe.distance,
+            (probe.query[1] - seed[1]) / probe.distance,
+            (probe.query[2] - seed[2]) / probe.distance,
         ];
         // A half-truncation probe is a fast candidate; the fallback stays local
         // and covers the seed quantization uncertainty.
-        let uncertainty = 3.0_f32.sqrt() * (esdf_voxel + tsdf_voxel);
-        let search_distance = distance.min((skip_steps * esdf_voxel).max(uncertainty));
-        let mut band_probe = distance.min(truncation * SIGN_PROBE_FRACTION);
-        if band_probe >= distance || band_probe <= search_distance + tsdf_voxel * 0.5 {
+        let uncertainty = 3.0_f32.sqrt() * (probe.esdf_voxel + probe.tsdf_voxel);
+        let search_distance = probe
+            .distance
+            .min((probe.skip_steps * probe.esdf_voxel).max(uncertainty));
+        let mut band_probe = probe.distance.min(probe.truncation * SIGN_PROBE_FRACTION);
+        if band_probe >= probe.distance || band_probe <= search_distance + probe.tsdf_voxel * 0.5 {
             band_probe = search_distance;
         }
         let extra_probe = i32::from(band_probe > search_distance);
-        let step_size = tsdf_voxel * 0.5;
+        let step_size = probe.tsdf_voxel * 0.5;
         let steps_covering_search =
             cast_axis(((search_distance + uncertainty) / step_size).ceil() as usize);
         let num_steps = steps_covering_search + 1;

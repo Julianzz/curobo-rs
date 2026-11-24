@@ -7,12 +7,7 @@
 // The kernels are written in the portable CubeCL subset: no iterators over
 // bindings, no slice copy APIs, and the position casts belong to the language.
 // These lints fire on that subset or on macro-expanded code, not on host code.
-#![allow(
-    clippy::assign_op_pattern,
-    clippy::manual_memcpy,
-    clippy::needless_range_loop,
-    clippy::unnecessary_cast
-)]
+#![allow(clippy::needless_range_loop, clippy::unnecessary_cast)]
 
 use cubecl::prelude::*;
 

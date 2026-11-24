@@ -112,7 +112,6 @@ pub fn hash_allocation(outputs: &Outputs) -> Result<HashAllocation, KernelError>
             what: "hash allocation request count",
         });
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let count = |value: f32| value.max(0.0) as usize;
     let (allocated, pool_failures, table_failures) =
         (count(stats[0]), count(stats[1]), count(stats[2]));
@@ -130,7 +129,6 @@ pub fn hash_allocation(outputs: &Outputs) -> Result<HashAllocation, KernelError>
     }
     let mut indices = Vec::with_capacity(pool.len());
     for value in pool {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let index = value.round().max(0.0) as u32;
         indices.push(index);
     }

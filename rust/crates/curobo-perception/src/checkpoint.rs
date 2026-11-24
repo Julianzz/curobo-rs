@@ -355,10 +355,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn decode_checkpoint(
-    bytes: &[u8],
-) -> MapperResult<(CheckpointMeta, Vec<[i32; 3]>, Vec<[f32; 2]>, Vec<f32>)> {
+/// Checkpoint payload: metadata, voxel coordinates, colors and distances.
+type CheckpointPayload = (CheckpointMeta, Vec<[i32; 3]>, Vec<[f32; 2]>, Vec<f32>);
+
+fn decode_checkpoint(bytes: &[u8]) -> MapperResult<CheckpointPayload> {
     if bytes.len() < CHECKPOINT_OVERHEAD {
         return Err(MapperError::CorruptCheckpoint);
     }

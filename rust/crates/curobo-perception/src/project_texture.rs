@@ -217,7 +217,6 @@ impl<'a> TextureView<'a> {
         if u < 0.0 || u >= self.width as f32 || v < 0.0 || v >= self.height as f32 {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some((u.floor() as usize, v.floor() as usize, z))
     }
 

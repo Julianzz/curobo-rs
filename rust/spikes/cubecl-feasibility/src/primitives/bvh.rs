@@ -11,7 +11,6 @@ const LEAF_SIZE: usize = 4;
 const MAX_DEPTH: usize = 64;
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn point_tri_sq(
     px: f32, py: f32, pz: f32,
     ax: f32, ay: f32, az: f32,
@@ -137,7 +136,6 @@ fn point_tri_sq(
 }
 
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
 fn bvh_query(
     bounds: &[f32],
     links: &[u32],
@@ -433,11 +431,29 @@ fn run_case(
             client,
             CubeCount::new_1d(cubes as u32),
             CubeDim::new_1d(dim as u32),
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(bounds.clone(), bvh.bounds.len()) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(links.clone(), bvh.links.len()) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(tri_buf.clone(), tri_flat.len()) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(point_buf.clone(), point_flat.len()) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(dist_buf.clone(), n_points) },
+            // SAFETY: UB category 13 (CubeCL binding contract). Each handle was created by this
+            // client with exactly the element count passed here, and the launch indexes each
+            // binding only within that declared length; cloning the handle keeps it alive.
             unsafe { BufferArg::from_raw_parts(tri_out.clone(), n_points) },
         );
     }

@@ -1,18 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod support;
+#[path = "support/common.rs"]
+mod common;
+#[path = "support/golden_helpers.rs"]
+mod golden_helpers;
 
 use std::fs;
 
+use common::{golden_copy, golden_root, perturbation, staged_actuals};
 use curobo_parity::{
     Backend, CheckMode, GoldenSet, MANIFEST_KIND, ParityError, SCHEMA_VERSION, Tensor,
     TensorOutcome,
 };
-use support::{
-    fixture_report, golden_copy, golden_root, perturbation, rewrite_manifest, staged_actuals,
-    tensor_report, tree_digest,
-};
+use golden_helpers::{fixture_report, rewrite_manifest, tensor_report, tree_digest};
 
 const FRANKA: &str = "fk_jacobian_franka";
 const TOLERANCE_TEXT: &str = "tol(atol=0.00001, rtol=0.00001, x1)";

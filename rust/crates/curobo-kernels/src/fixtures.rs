@@ -113,7 +113,6 @@ impl CoreShape {
     /// itself. `width`, `height`, and `depth` describe the mapping lattice or the
     /// image the kernel indexes; `capacity` is the hash-table slot count and
     /// `blocks` the number of block keys the hash kernels receive.
-    #[allow(clippy::too_many_arguments)]
     pub const fn mapper(
         items: usize,
         voxels: usize,

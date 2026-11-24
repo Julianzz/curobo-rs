@@ -132,9 +132,7 @@ fn esdf_shape_for_storage(storage: &StorageConfig) -> [u32; 3] {
     extent.map(|meters| {
         let cells = (meters / DEFAULT_ESDF_VOXEL_SIZE_M).ceil();
         let bounded = cells.max(1.0).min(MAX_ESDF_GRID_AXIS as f32);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let axis = bounded as u32;
-        axis
+        bounded as u32
     })
 }
 
