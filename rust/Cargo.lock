@@ -1575,6 +1575,13 @@ dependencies = [
 name = "curobo-py"
 version = "0.1.0"
 dependencies = [
+ "curobo-collision",
+ "curobo-core",
+ "curobo-kinematics",
+ "curobo-model",
+ "curobo-motion",
+ "curobo-perception",
+ "curobo-solver",
  "curobo-types",
  "pyo3",
 ]

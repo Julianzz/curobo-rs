@@ -1,6 +1,40 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Python bindings for the cuRobo Rust port.
+//! Optional Python bindings for the cuRobo Rust port.
 //!
-//! Scaffold only: no public API is defined yet.
+//! The `python` feature builds the PyO3 extension. The default workspace build
+//! has no Python dependency and exposes no Python module symbols.
+
+#[cfg(feature = "python")]
+mod error;
+#[cfg(feature = "python")]
+mod mapper;
+#[cfg(feature = "python")]
+mod planner;
+#[cfg(feature = "python")]
+mod robot;
+#[cfg(feature = "python")]
+mod scene;
+
+#[cfg(feature = "python")]
+#[pyo3::pyfunction]
+pub(crate) fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(feature = "python")]
+#[pyo3::pymodule]
+#[pyo3(name = "curobo_py")]
+mod curobo_py {
+    #[pymodule_export]
+    use super::mapper::Mapper;
+    #[pymodule_export]
+    use super::planner::{Planner, PlannerSolution};
+    #[pymodule_export]
+    use super::robot::{IkSolution, Robot};
+    #[pymodule_export]
+    use super::scene::Scene;
+    #[pymodule_export]
+    use super::version;
+}

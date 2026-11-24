@@ -14,7 +14,18 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lib]
+name = "curobo_py"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
+curobo-collision.workspace = true
+curobo-core.workspace = true
+curobo-kinematics.workspace = true
+curobo-model.workspace = true
+curobo-motion.workspace = true
+curobo-perception.workspace = true
+curobo-solver.workspace = true
 curobo-types.workspace = true
 pyo3 = { workspace = true, optional = true }
 
