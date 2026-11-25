@@ -1,0 +1,219 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+robot_cfg:
+  kinematics:
+    format_version: 2.0
+    urdf_path: urdf/piper_description.urdf
+    base_link: base_link
+    tool_frames:
+    - link6
+    collision_link_names:
+    - base_link
+    - link1
+    - link2
+    - link3
+    - link4
+    - link5
+    - link6
+    collision_sphere_buffer: 0.004
+    collision_spheres:
+      base_link:
+      - center:
+        - 0.0
+        - 0.0
+        - 0.0
+        radius: 0.02
+      link1:
+      - center:
+        - 0.0
+        - 0.0
+        - 0.0
+        radius: 0.04
+      link2:
+      - center:
+        - 0.0
+        - 0.0
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.03
+        - 0.0
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.06
+        - 0.0
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.09
+        - -0.007
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.12
+        - -0.009
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.15
+        - -0.011
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.18
+        - -0.014
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.21
+        - -0.017
+        - 0.0
+        radius: 0.03
+      - center:
+        - 0.146
+        - -0.003
+        - 0.0
+        radius: 0.03
+      link3:
+      - center:
+        - 0.0
+        - 0.0
+        - 0.0
+        radius: 0.03
+      - center:
+        - -0.033
+        - 0.021
+        - 0.0
+        radius: 0.03
+      - center:
+        - -0.048
+        - 0.024
+        - -0.0
+        radius: 0.02
+      - center:
+        - -0.067
+        - 0.033
+        - 0.0
+        radius: 0.02
+      - center:
+        - -0.08
+        - 0.039
+        - 0.0
+        radius: 0.02
+      - center:
+        - -0.102
+        - 0.04
+        - -0.003
+        radius: 0.02
+      - center:
+        - -0.137
+        - 0.047
+        - -0.003
+        radius: 0.02
+      - center:
+        - -0.161
+        - 0.052
+        - 0.0
+        radius: 0.02
+      - center:
+        - -0.17
+        - 0.055
+        - 0.0
+        radius: 0.03
+      link4:
+      - center:
+        - -0.005
+        - 0.0
+        - 0.004
+        radius: 0.03
+      link5:
+      - center:
+        - 0.0
+        - 0.064
+        - -0.0
+        radius: 0.03
+      link6:
+      - center:
+        - 0.005
+        - 0.0
+        - 0.03
+        radius: 0.03
+      - center:
+        - 0.001
+        - 0.055
+        - 0.055
+        radius: 0.01
+      - center:
+        - 0.001
+        - 0.033
+        - 0.054
+        radius: 0.01
+      - center:
+        - -0.001
+        - -0.037
+        - 0.056
+        radius: 0.01
+    cspace:
+      joint_names:
+      - joint1
+      - joint2
+      - joint3
+      - joint4
+      - joint5
+      - joint6
+      - joint7
+      - joint8
+      default_joint_position:
+      - 0.0
+      - 0.9
+      - -1.2
+      - 0.0
+      - 0.6
+      - 0.0
+      - 0.0
+      - 0.0
+      null_space_weight:
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      cspace_distance_weight:
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      max_acceleration: 15.0
+      max_jerk: 500.0
+    lock_joints:
+      joint7: 0.0
+      joint8: 0.0
+    self_collision_ignore:
+      base_link:
+      - link1
+      - link2
+      - link3
+      link1:
+      - link2
+      - link3
+      link2:
+      - link3
+      - link4
+      link3:
+      - link4
+      - link5
+      - link6
+      link4:
+      - link5
+      - link6
+      link5:
+      - link6
+    use_global_cumul: true
