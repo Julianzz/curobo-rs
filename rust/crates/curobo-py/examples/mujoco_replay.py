@@ -12,6 +12,7 @@ import math
 import struct
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -36,7 +37,25 @@ PATH_COLORS = {
     "approach": "1 0.7 0 1",
     "grasp": "1 0.1 0.1 1",
     "lift": "0.1 0.8 0.2 1",
+    "transfer": "0.2 0.5 1 1",
+    "place": "1 0.2 1 1",
+    "release": "0.8 0.8 0.8 1",
+    "retreat": "0.1 0.8 0.8 1",
 }
+
+
+@dataclass(frozen=True)
+class BoxSpec:
+    """Describe one free box body in the generated MuJoCo scene."""
+
+    name: str
+    pose: tuple[float, ...]
+    dims: tuple[float, ...]
+    color: str = "0.85 0.55 0.2 1"
+    density: float = 100.0
+
+
+DEFAULT_BOX = BoxSpec("box", BOX_POSE, BOX_DIMS)
 GRIPPER_JOINTS = ("joint7", "joint8")
 GRIPPER_OPEN = 0.055
 GRIPPER_CLOSED = 0.02
@@ -51,11 +70,12 @@ LIFT_JOINT_STEP = 0.02
 PAD_SIZE = (0.012, 0.028, 0.003)
 SIM_SUBSTEPS = 80
 SETTLE_STEPS = 300
-# Flat rubber jaw in each finger frame: local y spans the box height and local z
-# is the jaw thickness. One pad per finger gives a face contact, not three points.
+# Pads are plates in each finger frame: local y runs along the jaw and local z
+# is the jaw thickness. Three parallel capsules per finger form a contact band.
+# Center z=0.001 puts the pad back about 0.3 mm from the finger STL inner face.
 FINGER_PAD_LOCAL = {
-    "link7": [(0.0, -0.025, 0.007)],
-    "link8": [(0.0, 0.025, 0.007)],
+    "link7": [(0.0, -0.025, 0.001)],
+    "link8": [(0.0, 0.025, 0.001)],
 }
 
 
@@ -240,8 +260,28 @@ def build_mjcf(
     path_points: Sequence[tuple[str, Sequence[float]]] = (),
     target_point: Sequence[float] | None = None,
     start_point: Sequence[float] | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
+    gripper_force: float = GRIPPER_FORCE,
+    pad_size: Sequence[float] = PAD_SIZE,
+    pad_shape: str = "box",
+    pad_radius: float = 0.006,
+    pad_half_length: float = 0.02,
+    pad_center_offset: float = 0.0,
+    finger_pad_local: dict[str, Sequence[Sequence[float]]] | None = None,
+    pad_friction: str = "10 0.05 0.005",
+    pad_solref: str = "0.002 1",
+    pad_solimp: str = "0.99 0.999 0.001",
+    box_friction: str = "10 0.05 0.005",
+    table_friction: str = "0.5 0.05 0.005",
+    arm_actuators: bool = False,
+    arm_kp: float = 500.0,
+    arm_kv: float = 50.0,
+    arm_force: float = 500.0,
+    gripper_kp: float = GRIPPER_KP,
+    weld_boxes: Sequence[str] = (),
 ) -> str:
-    """Build a kinematic MJCF with meshes, a tool-path trace, and markers."""
+    """Build a kinematic MJCF with meshes, boxes, a tool-path trace, and markers."""
+    box_specs = tuple(boxes) if boxes is not None else (DEFAULT_BOX,)
     joints = parse_urdf_joints(urdf_path)
     visuals = parse_link_visuals(urdf_path)
     active = [joint for joint in joints if joint["name"] in joint_names]
@@ -283,18 +323,26 @@ def build_mjcf(
             "  <worldbody>",
             '    <geom name="table" type="box" pos="0.35 0 -0.05" '
             'size="0.3 0.3 0.05" rgba="0.65 0.65 0.65 1" '
-            'friction="0.5 0.05 0.005" solref="0.002 1" '
+            f'friction="{table_friction}" solref="0.002 1" '
             'solimp="0.99 0.999 0.001" contype="1" conaffinity="1"/>',
-            '    <body name="box_body" pos="0.35 0.00165 0.03">',
-            '      <freejoint name="box_free"/>',
-            '      <geom name="box" type="box" pos="0 0 0" '
-            'size="0.022 0.022 0.03" rgba="0.85 0.55 0.2 1" '
-            'density="100" friction="10 0.05 0.005" '
-            'solref="0.002 1" solimp="0.99 0.999 0.001" '
-            'contype="1" conaffinity="1"/>',
-            "    </body>",
         ]
     )
+    for box in box_specs:
+        half_size = [value * 0.5 for value in box.dims]
+        lines.extend(
+            [
+                f'    <body name="{box.name}_body" '
+                f'pos="{format_values(box.pose[:3])}" '
+                f'quat="{format_values(box.pose[3:])}">',
+                f'      <freejoint name="{box.name}_free"/>',
+                f'      <geom name="{box.name}" type="box" pos="0 0 0" '
+                f'size="{format_values(half_size)}" rgba="{box.color}" '
+                f'density="{box.density}" friction="{box_friction}" '
+                'solref="0.002 1" solimp="0.99 0.999 0.001" '
+                'contype="1" conaffinity="1"/>',
+                "    </body>",
+            ]
+        )
     for index, ((_, start), (stage, end)) in enumerate(zip(path_points[:-1], path_points[1:])):
         if math.dist(start, end) < 1e-6:
             continue
@@ -392,17 +440,38 @@ def build_mjcf(
                     f'quat="{format_values(visual_quat)}" density="1000" '
                     'contype="0" conaffinity="0"/>'
                 )
-                for pad_index, local in enumerate(FINGER_PAD_LOCAL[finger]):
-                    lines.append(
-                        f'{indent}    <geom name="{finger}_pad_{pad_index}" '
-                        'type="box" '
-                        f'pos="{format_values(local)}" '
-                        f'size="{format_values(PAD_SIZE)}" '
-                        'rgba="0.12 0.12 0.12 1" density="0" '
-                        'friction="10 0.05 0.005" condim="3" '
-                        'solref="0.002 1" solimp="0.99 0.999 0.001" '
-                        'contype="1" conaffinity="1"/>'
-                    )
+                pad_local = (
+                    finger_pad_local[finger]
+                    if finger_pad_local is not None
+                    else FINGER_PAD_LOCAL[finger]
+                )
+                for pad_index, local in enumerate(pad_local):
+                    if pad_shape == "capsule":
+                        x, y, z = local
+                        center_z = z + pad_radius + pad_center_offset
+                        start = [x, y - pad_half_length, center_z]
+                        end = [x, y + pad_half_length, center_z]
+                        lines.append(
+                            f'{indent}    <geom name="{finger}_pad_{pad_index}" '
+                            'type="capsule" '
+                            f'fromto="{format_values([*start, *end])}" '
+                            f'size="{pad_radius}" '
+                            'rgba="0.12 0.12 0.12 1" density="0" '
+                            f'friction="{pad_friction}" condim="3" '
+                            f'solref="{pad_solref}" solimp="{pad_solimp}" '
+                            'contype="1" conaffinity="1"/>'
+                        )
+                    else:
+                        lines.append(
+                            f'{indent}    <geom name="{finger}_pad_{pad_index}" '
+                            'type="box" '
+                            f'pos="{format_values(local)}" '
+                            f'size="{format_values(pad_size)}" '
+                            'rgba="0.12 0.12 0.12 1" density="0" '
+                            f'friction="{pad_friction}" condim="3" '
+                            f'solref="{pad_solref}" solimp="{pad_solimp}" '
+                            'contype="1" conaffinity="1"/>'
+                        )
                 lines.append(f"{indent}  </body>")
         indent += "  "
         body_name = child
@@ -413,16 +482,37 @@ def build_mjcf(
         [
             "  </worldbody>",
             "  <actuator>",
-            f'    <position name="joint7_ctrl" joint="joint7" kp="{GRIPPER_KP}" '
-            f'kv="{GRIPPER_KV}" forcerange="-{GRIPPER_FORCE} {GRIPPER_FORCE}" '
+            f'    <position name="joint7_ctrl" joint="joint7" kp="{gripper_kp}" '
+            f'kv="{GRIPPER_KV}" forcerange="-{gripper_force} {gripper_force}" '
             f'ctrlrange="0 {GRIPPER_OPEN}" ctrllimited="true"/>',
-            f'    <position name="joint8_ctrl" joint="joint8" kp="{GRIPPER_KP}" '
-            f'kv="{GRIPPER_KV}" forcerange="-{GRIPPER_FORCE} {GRIPPER_FORCE}" '
+            f'    <position name="joint8_ctrl" joint="joint8" kp="{gripper_kp}" '
+            f'kv="{GRIPPER_KV}" forcerange="-{gripper_force} {gripper_force}" '
             f'ctrlrange="0 {GRIPPER_OPEN}" ctrllimited="true"/>',
             "  </actuator>",
-            "</mujoco>",
         ]
     )
+    if arm_actuators:
+        lines.pop()
+        for joint in ordered:
+            name = str(joint["name"])
+            lines.append(
+                f'    <position name="{name}_ctrl" joint="{name}" '
+                f'kp="{arm_kp}" kv="{arm_kv}" '
+                f'forcerange="-{arm_force} {arm_force}" '
+                f'ctrlrange="{joint["lower"]:.12g} {joint["upper"]:.12g}" '
+                'ctrllimited="true"/>'
+            )
+        lines.append("  </actuator>")
+    if weld_boxes:
+        lines.append("  <equality>")
+        for box_name in weld_boxes:
+            lines.append(
+                f'    <weld name="grasp_weld_{box_name}" body1="{tool_link}" '
+                f'body2="{box_name}_body" active="false" '
+                'solref="0.0001 1" solimp="0.999 0.999 0.001"/>'
+            )
+        lines.append("  </equality>")
+    lines.append("</mujoco>")
     return "\n".join(lines)
 
 
@@ -442,16 +532,16 @@ def load_start(joint_state_path: Path, joint_count: int) -> list[float]:
     return list(struct.unpack(f"<{joint_count}f", payload))
 
 
-def grasp_contact(model: mujoco.MjModel, data: mujoco.MjData) -> bool:
-    """Return True when both finger pads contact the box."""
+def grasp_contact(model: mujoco.MjModel, data: mujoco.MjData, box_name: str = "box") -> bool:
+    """Return True when both finger pads contact the named box."""
     left = False
     right = False
     for contact in data.contact[: data.ncon]:
         first = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, int(contact.geom1)) or ""
         second = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, int(contact.geom2)) or ""
         names = first + " " + second
-        left = left or ("link7_pad" in names and "box" in names)
-        right = right or ("link8_pad" in names and "box" in names)
+        left = left or ("link7_pad" in names and box_name in names)
+        right = right or ("link8_pad" in names and box_name in names)
     return left and right
 
 
@@ -475,6 +565,38 @@ def step_prescribed(
         for actuator_id in gripper_actuators:
             data.ctrl[actuator_id] = gripper_value
         mujoco.mj_step(model, data)
+
+
+def interpolate_joints(
+    start: Sequence[float], end: Sequence[float], step_limit: float
+) -> list[list[float]]:
+    """Split one joint-space jump into rows no larger than the step limit."""
+    gap = max(abs(a - b) for a, b in zip(start, end))
+    subdivisions = max(1, math.ceil(gap / step_limit))
+    return [
+        [a + (b - a) * (step / subdivisions) for a, b in zip(start, end)]
+        for step in range(1, subdivisions + 1)
+    ]
+
+
+def densify_segment(
+    from_joints: Sequence[float],
+    to_joints: Sequence[float],
+    positions: Sequence[float],
+    joint_count: int,
+    step_limit: float,
+) -> list[list[float]]:
+    """Densify a joint-major planner result and append the exact goal row."""
+    if len(positions) % joint_count != 0:
+        raise ValueError("planner positions are not joint-major")
+    rows: list[list[float]] = []
+    previous = list(from_joints)
+    for index in range(len(positions) // joint_count):
+        row = list(positions[index * joint_count : (index + 1) * joint_count])
+        rows.extend(interpolate_joints(previous, row, step_limit))
+        previous = row
+    rows.extend(interpolate_joints(previous, to_joints, step_limit))
+    return rows
 
 
 def replay(args: argparse.Namespace) -> int:
@@ -535,22 +657,10 @@ def replay(args: argparse.Namespace) -> int:
         steps = len(plan.positions) // len(joint_names)
         stage_steps.append(f"{from_name}->{to_name}:{steps}")
         step_limit = LIFT_JOINT_STEP if to_name == "lift" else MAX_JOINT_STEP
-        previous = list(from_joints)
-        for index in range(steps):
-            row = plan.positions[index * len(joint_names) : (index + 1) * len(joint_names)]
-            gap = max(abs(a - b) for a, b in zip(previous, row))
-            subdivisions = max(1, math.ceil(gap / step_limit))
-            for step in range(1, subdivisions + 1):
-                fraction = step / subdivisions
-                interpolated = [a + (b - a) * fraction for a, b in zip(previous, row)]
-                stage_rows.append((to_name, interpolated))
-            previous = row
-        gap = max(abs(a - b) for a, b in zip(previous, to_joints))
-        subdivisions = max(1, math.ceil(gap / step_limit))
-        for step in range(1, subdivisions + 1):
-            fraction = step / subdivisions
-            interpolated = [a + (b - a) * fraction for a, b in zip(previous, to_joints)]
-            stage_rows.append((to_name, interpolated))
+        for row in densify_segment(
+            from_joints, to_joints, plan.positions, len(joint_names), step_limit
+        ):
+            stage_rows.append((to_name, row))
 
     lift_index = next(index for index, (stage, _) in enumerate(stage_rows) if stage == "lift")
     grasp_row = stage_rows[lift_index - 1][1]
@@ -566,7 +676,14 @@ def replay(args: argparse.Namespace) -> int:
         BOX_POSE[2] + BOX_DIMS[2] / 2.0,
     )
     start_point = tool_poses[0][:3]
-    xml = build_mjcf(urdf_path, joint_names, tool_frame, path_points, target_point, start_point)
+    xml = build_mjcf(
+        urdf_path,
+        joint_names,
+        tool_frame,
+        path_points,
+        target_point,
+        start_point,
+    )
     model = mujoco.MjModel.from_xml_string(xml)
     data = mujoco.MjData(model)
     mujoco_joints = []

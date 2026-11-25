@@ -78,8 +78,10 @@ planned tool path is drawn as coloured capsules (approach orange, grasp red,
 lift green), with a cyan sphere at the trajectory start and a magenta sphere on
 top of the target box, connected by a thin line to the wrist grasp waypoint.
 The box remains free and stationary on the table until both pads touch it at
-`contact_step=87`; the lift starts at `first_lift_step=114` and the box reaches
+`contact_step=90`; the lift starts at `first_lift_step=114` and the box reaches
 about z=0.076 m. The lift is friction-only: there is no weld or grasp equality.
+The pad backs are placed at local z=0.001 so the 6 mm pads sit on the finger
+STL inner faces instead of floating about 5 mm away.
 The box is light (density 100), the pad friction is high, and the table/box
 contacts use `implicitfast` with stiff, well-damped contact parameters so the
 box rests at z=0.0296 m instead of sinking through the table. `box_lifted` and
@@ -95,6 +97,103 @@ or tolerance violation exits non-zero.
 This example claims Tier 1 self-consistency only. It does not claim Python
 cuRobo oracle parity or MuJoCo dynamic equivalence; those remain blocked under
 gate G3.
+
+## MuJoCo stacking example
+
+The optional example at `examples/mujoco_stack.py` stacks three boxes. The
+bottom box is the target at `y=-0.08`; the middle box starts at `y=+0.08` and
+the top box at `y=+0.16`. Two pick-and-place cycles move the middle box onto
+the bottom box, then the top box onto the middle box. `Robot.solve_ik` produces
+approach, grasp, lift, transfer, place, and retreat waypoints for each cycle;
+`curobo_py.Planner.plan_cspace` connects 13 segments (12 cycle segments plus the
+return home). Between cycles the example replaces the planner and IK scene so
+the already-placed middle box is an obstacle at its stacked pose. The example
+prints each planned segment, the densified waypoint count, the exact IK error,
+and all three final box poses.
+
+```bash
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_stack.py
+.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_stack.py --viewer
+```
+
+Expected acceptance output is `PASS`; the reference run reports 13 planned
+segments, 1582 waypoints, `contact_step_mid=91`, `first_lift_mid=189`,
+`contact_step_top=843`, `first_lift_top=937`,
+`mid_box_final=[0.346917, -0.079949, 0.059999]`,
+`top_box_final=[0.344564, -0.079992, 0.099999]`, and
+`base_box_final=[0.34002, -0.079951, 0.02]`. The two carried boxes end at
+`stack_mid_z=0.06` and `stack_top_z=0.10` (`stacked=True`), and the bottom box
+stays in place. Arm tracking is `max_position_error_m=0.00323` with
+`min_abs_quaternion_dot=0.99998`.
+
+The planner uses the table plus all three boxes as collision obstacles. The
+MuJoCo replay is now dynamic: six joint position actuators (`kp=2000`, `kv=100`,
+force limit 1500 N) track the cuRobo joint trajectory, and the two finger
+actuators have a 10 N force limit. The stack uses flat 24 x 40 x 4 mm compliant
+rubber pads, 46 g boxes (density 600), and pad/box friction 1.0 with soft pad
+contact (`solref=0.01`, `solimp=0.9 0.95 0.001`). Transport is **pure friction**:
+there is no weld, equality, or attach constraint. The single-block
+`mujoco_replay.py` example remains independently friction-only.
+
+### Friction grasp implementation
+
+The three-box example is a dynamic, pure-friction replay. cuRobo produces the
+joint-space reference; MuJoCo integrates the arm, gripper, boxes, and contacts.
+There is no weld, equality, or attach constraint in this example.
+
+**Planning.** Each cycle solves IK for approach, grasp, lift, transfer, place,
+and retreat, then connects the poses with `Planner.plan_cspace`. The two cycles
+share one planner; between cycles `Robot.update_scene` and
+`Planner.update_scene` replace the world so the already-placed middle box is an
+obstacle at its stacked pose. The reference run has 13 planned segments and
+1582 densified waypoints.
+
+**Dynamic arm.** `build_mjcf(arm_actuators=True)` adds one position actuator per
+arm joint. `step_actuated` writes `data.ctrl` for those actuators and calls
+`mj_step`; it never writes `qpos/qvel` directly. The arm therefore has finite
+stiffness, gravity, inertia, and tracking error. The reference run tracks the
+planned tool pose to 3.23 mm with a minimum quaternion dot product of 0.99998.
+
+**Gripper and contact.** The finger actuators use `kp=1000` with a 10 N force
+limit. The closing target ramps down by 2 mm per row, stops 4 mm past first
+contact, and is held through lift, transfer, and place; it opens only in the
+release rows. `grasp_contact` requires both `link7_pad` and `link8_pad` to
+touch the active box before the grasp is latched. The reference contact/lift
+indices are `91/189` for the middle box and `843/937` for the top box.
+
+**Contact parameters.**
+
+| Component | Value |
+| --- | --- |
+| Pad geometry | flat 24 x 40 x 4 mm, local `z=0.001`, one per finger |
+| Pad material | `friction=1.0`, `solref=0.01`, `solimp=0.9 0.95 0.001` |
+| Box material | density 600 (~46 g/box), `friction=1.0` |
+| Table | `friction=0.8` |
+| Arm actuators | `kp=2000`, `kv=100`, force limit 1500 N |
+| Finger actuators | `kp=1000`, force limit 10 N |
+
+**Why the grasp holds.** The pads close on the two vertical box faces. The
+finger position error produces a normal force, and the friction cone satisfies
+`f_max = mu * N`. With `mu=1`, `N` in the few-newton range, and a box weight of
+about 0.46 N, the vertical friction margin is roughly an order of magnitude.
+The soft pad contact and the slow lift/transfer steps (0.005 and 0.002 joint
+increments) keep the contact manifold from being lost during acceleration.
+
+**What was replaced.** The earlier kinematic replay wrote joint `qpos/qvel`
+directly, which made the arm effectively infinitely stiff and produced
+unrealistic contact impulses. The earlier demo also used a contact-gated weld,
+which is not a friction grasp. Capsule and sphere pad shapes remain available
+through `build_mjcf(pad_shape=...)`, but the stack default is the flat compliant
+pad because it matches the real Piper finger geometry and avoids the capsule
+end-cap pressing on the box top.
+
+**Realism limits.** The pad dimensions, stiffness, friction, box density, and
+actuator gains are plausible engineering values, not measurements from the
+physical cell. There is no sensor noise, communication delay, pad wear, or
+perception error in this example. It demonstrates a friction grasp in this
+dynamic model; it is not a claim of sim-to-real equivalence. Tier 1
+self-consistency only; Python-oracle parity and MuJoCo dynamic equivalence
+remain blocked under G3.
 
 ## API
 
