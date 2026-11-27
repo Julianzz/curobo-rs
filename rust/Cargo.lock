@@ -1447,6 +1447,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "curobo-differential"
+version = "0.1.0"
+dependencies = [
+ "curobo-collision",
+ "curobo-core",
+ "curobo-kinematics",
+ "curobo-model",
+ "curobo-optim",
+ "curobo-parity",
+ "curobo-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "curobo-gpu"
 version = "0.1.0"
 dependencies = [

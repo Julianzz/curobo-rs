@@ -66,6 +66,19 @@ C++ consumers migrate through this versioned artifact contract. This port has no
 
 The viewer deliverable is a data and USDA contract in `curobo-viewer`. It writes scene data that a USDA reader can consume. It is not a byte-for-byte replacement for `viser`, and the examples do not start an interactive viewer.
 
+## Differential tests
+
+`curobo-differential` is the single Rust ↔ C++ differential matrix. It records
+the native `cpp_runtime` test coverage, compares shared tensors against the
+committed analytical fixtures, and compares live C++ runtime output when an
+oracle executable and exported artifact are supplied. See
+[the crate README](crates/curobo-differential/README.md) for the commands and
+the current measured results.
+
+```bash
+cargo test -p curobo-differential --test differential -- --nocapture
+```
+
 ## Known gaps
 
 - Python-oracle and CUDA parity are blocked under gate G3 because this workspace has no CUDA host. The examples claim Tier 1 self-consistency only.

@@ -24,6 +24,7 @@ members = [
   "crates/curobo-io",
   "crates/curobo-viewer",
   "crates/curobo-parity",
+  "crates/curobo-differential",
   "crates/curobo-bench",
   "crates/curobo-cli",
   "crates/curobo-py",
@@ -64,6 +65,7 @@ curobo-kernels = { path = "crates/curobo-kernels", version = "0.1.0" }
 curobo-io = { path = "crates/curobo-io", version = "0.1.0" }
 curobo-viewer = { path = "crates/curobo-viewer", version = "0.1.0" }
 curobo-parity = { path = "crates/curobo-parity", version = "0.1.0" }
+curobo-differential = { path = "crates/curobo-differential", version = "0.1.0" }
 curobo-bench = { path = "crates/curobo-bench", version = "0.1.0" }
 curobo-cli = { path = "crates/curobo-cli", version = "0.1.0" }
 curobo-py = { path = "crates/curobo-py", version = "0.1.0" }
