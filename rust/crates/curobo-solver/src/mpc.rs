@@ -158,7 +158,7 @@ impl Default for MpcConfig {
     fn default() -> Self {
         Self {
             horizon: 3,
-            iterations: 12,
+            iterations: 50,
             dt: 0.1,
             candidate_dts: vec![0.05, 0.1, 0.2],
             goal_weight: 1.0,

@@ -565,23 +565,26 @@ impl TrajOptSolver {
                     let next = self.path_cost(&positions, None)?;
                     if (cost - next.total).abs() <= self.cfg.cost_tolerance || !next.feasible {
                         cost = next.total;
-                        best = Some((positions, next));
+                        // Keep the controls that produced `positions`. The
+                        // final `relax_towards_goal` mutation must not be used
+                        // to rebuild a trajectory the cost never evaluated.
+                        best = Some((positions, controls.clone(), next));
                         break;
                     }
                     cost = next.total;
-                    best = Some((positions, next));
+                    best = Some((positions, controls.clone(), next));
                     controls = self.relax_towards_goal(&controls, &goal_values);
                 }
             }
         }
-        let (positions, metrics) =
+        let (positions, best_controls, metrics) =
             best.ok_or(TrajOptError::InvalidInput("no descent stage ran"))?;
         if !metrics.feasible || metrics.collision_cost > 0.0 {
             return Ok(TrajOptResult::no_solution(
                 "the path violates the configured collision margin",
             ));
         }
-        let plan = self.plan_for(&controls, self.cfg.max_dt)?;
+        let plan = self.plan_for(&best_controls, self.cfg.max_dt)?;
         let samples = plan.samples();
         let dt = plan.dt().ok_or(TrajOptError::Trajectory(
             "the dense plan has no uniform time step".to_owned(),
@@ -597,7 +600,7 @@ impl TrajOptSolver {
             knot_dt: self.cfg.knot_dt,
             joint_names: self.kinematics.joint_names().to_vec(),
             positions: Some(positions),
-            control_points: Some(controls),
+            control_points: Some(best_controls),
             reason: None,
         })
     }

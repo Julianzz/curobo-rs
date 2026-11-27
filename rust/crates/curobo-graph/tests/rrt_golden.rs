@@ -136,6 +136,32 @@ fn assert_exact_path(validator: &Corridor, path: &GraphPath) {
 }
 
 #[test]
+fn rrt_bidirectional_path_starts_at_start_and_ends_at_goal() {
+    // The two trees are rooted at opposite query endpoints. A path assembled
+    // without reversing the passive half can contain the connecting edge in
+    // the wrong order, so pin both endpoints across several connection orders.
+    for seed in [0u64, 1, 17, 23, 451] {
+        let planner = BidirectionalRrt::with_seed(config(), seed).expect("valid seed");
+        let corridor = Corridor::open();
+        let result = planner
+            .find_path(&START, &GOAL, &corridor)
+            .expect("valid query");
+        let path = result.path.expect("a successful query has a path");
+        assert_eq!(
+            path.waypoints.first(),
+            Some(&START.to_vec()),
+            "seed {seed}: path must begin at the query start"
+        );
+        assert_eq!(
+            path.waypoints.last(),
+            Some(&GOAL.to_vec()),
+            "seed {seed}: path must end at the query goal"
+        );
+        assert_exact_path(&corridor, &path);
+    }
+}
+
+#[test]
 fn rrt_golden_franka_path_succeeds_with_edge_count() {
     let planner = BidirectionalRrt::with_seed(config(), 0).expect("valid Franka profile");
     let corridor = Corridor::open();
@@ -145,7 +171,10 @@ fn rrt_golden_franka_path_succeeds_with_edge_count() {
     assert_eq!(result.status, PlannerStatus::Success);
     let path = result.path.as_ref().expect("successful query has a path");
     assert_exact_path(&corridor, path);
-    assert_eq!(path.edge_count(), 2);
+    // Both trees contribute a node before the connecting edge: start -> node,
+    // node -> node, node -> goal. The old two-edge path skipped the reversed
+    // goal-tree chain and did not actually end at the query goal.
+    assert_eq!(path.edge_count(), 3);
 }
 
 #[test]

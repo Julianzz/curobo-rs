@@ -630,17 +630,26 @@ fn combine_trees(
     active_node: usize,
     passive_node: usize,
 ) -> Vec<Vec<f32>> {
-    let active = trees[active_tree].root_to_node(active_node);
-    let passive = trees[1 - active_tree].root_to_node(passive_node);
-    if active_tree == 0 {
-        let mut path = active;
-        path.extend(passive);
-        path
+    // Tree 0 is rooted at the query start and tree 1 at the query goal, so a
+    // path must follow tree 0 first and tree 1 last regardless of which tree
+    // made the connection. `root_to_node` runs away from its root, so the tree
+    // 1 chain has to be reversed before it is appended. The old active/passive
+    // ordering returned a goal-to-start path when tree 1 made the connection.
+    let start_node = if active_tree == 0 {
+        active_node
     } else {
-        let mut path = passive;
-        path.extend(active);
-        path
-    }
+        passive_node
+    };
+    let goal_node = if active_tree == 1 {
+        active_node
+    } else {
+        passive_node
+    };
+    let mut path = trees[0].root_to_node(start_node);
+    let mut to_goal = trees[1].root_to_node(goal_node);
+    to_goal.reverse();
+    path.extend(to_goal);
+    path
 }
 
 fn shortcut_path(

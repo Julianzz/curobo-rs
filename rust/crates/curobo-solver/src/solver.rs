@@ -165,16 +165,17 @@ impl IkSolver {
             lower.push(limit.lower);
             upper.push(limit.upper);
         }
-        let margin: Vec<f32> = lower
+        // Python documents `joint_limit_margin` in radians. Shrinking by a
+        // fraction of the joint range produced a different seed window for
+        // every joint and changed the returned solution for current-state
+        // seeded queries.
+        let seed_lower: Vec<f32> = lower
             .iter()
-            .zip(&upper)
-            .map(|(low, high)| (high - low) * cfg.joint_limit_margin)
+            .map(|low| low + cfg.joint_limit_margin)
             .collect();
-        let seed_lower: Vec<f32> = lower.iter().zip(&margin).map(|(low, m)| low + m).collect();
         let seed_upper: Vec<f32> = upper
             .iter()
-            .zip(&margin)
-            .map(|(high, m)| high - m)
+            .map(|high| high - cfg.joint_limit_margin)
             .collect();
 
         let tool_frames = kinematics.tool_frames().to_vec();
@@ -422,6 +423,7 @@ impl IkSolver {
                 &mut self.position,
                 &mut self.lm,
                 &mut candidates,
+                num_seeds,
             )?;
             context.collect_metrics(
                 &mut self.workspace.pose,
@@ -445,6 +447,7 @@ impl IkSolver {
                     &mut self.lbfgs,
                     &mut self.line_search,
                     &mut candidates,
+                    num_seeds,
                 )?;
                 context.collect_metrics(
                     &mut self.workspace.pose,
@@ -559,8 +562,23 @@ impl IkSolver {
                 &mut self.position,
                 &mut self.lm,
                 &mut self.workspace.candidates,
+                num_seeds,
             )?;
-            let exit_early = false;
+            context.collect_metrics(
+                &mut self.workspace.pose,
+                &self.workspace.candidates,
+                1,
+                num_seeds,
+                &mut self.workspace.metrics,
+            )?;
+            // Use the same early-exit policy as `solve_pose`. The previous
+            // hard-coded `false` always ran L-BFGS and could replace a valid
+            // seed-stage solution with a different (or failed) candidate.
+            let solved = (0..num_seeds)
+                .filter(|seed| self.workspace.metrics[*seed].success)
+                .count();
+            let exit_early =
+                self.cfg.exit_early && solved as f32 >= self.cfg.exit_early_batch_success_threshold;
             if !exit_early {
                 context.run_collision_stage(
                     &mut self.workspace.pose,
@@ -569,6 +587,7 @@ impl IkSolver {
                     &mut self.lbfgs,
                     &mut self.line_search,
                     &mut self.workspace.candidates,
+                    num_seeds,
                 )?;
             }
             context.collect_metrics(
@@ -788,9 +807,10 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         position: &mut [f32],
         lm: &mut LevenbergMarquardt,
         candidates: &mut [f32],
+        num_seeds: usize,
     ) -> Result<(), IkError> {
         let dim = self.kinematics.dof();
-        let num_seeds = self.cfg.num_seeds.max(1);
+        let num_seeds = num_seeds.max(1);
         let rows = candidates.len() / dim;
         let batch = rows / num_seeds;
         debug_assert_eq!(rows, batch * num_seeds);
@@ -827,9 +847,10 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         lbfgs: &mut Lbfgs,
         line_search: &mut LineSearchStrategy,
         candidates: &mut [f32],
+        num_seeds: usize,
     ) -> Result<usize, IkError> {
         let dim = self.kinematics.dof();
-        let num_seeds = self.cfg.num_seeds.max(1);
+        let num_seeds = num_seeds.max(1);
         let rows = candidates.len() / dim;
         let batch = rows / num_seeds;
         debug_assert_eq!(rows, batch * num_seeds);
@@ -960,10 +981,10 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         let inside_limits = position
             .iter()
             .enumerate()
-            .all(|(joint, value)| *value > self.lower[joint] && *value < self.upper[joint]);
+            .all(|(joint, value)| *value >= self.lower[joint] && *value <= self.upper[joint]);
         let feasible = inside_limits && collision_cost <= 0.0;
-        let pose_converged = position_error <= self.cfg.position_tolerance
-            && rotation_error <= self.cfg.orientation_tolerance;
+        let pose_converged = position_error < self.cfg.position_tolerance
+            && rotation_error < self.cfg.orientation_tolerance;
         let success = if self.cfg.success_requires_convergence {
             pose_converged && feasible
         } else {
@@ -977,7 +998,10 @@ impl<'a, 'b> SolveContext<'a, 'b> {
                 let delta = value - current[problem * position.len() + joint];
                 distance += delta * delta;
             }
-            rank += self.cfg.cspace_rank_weight * distance.sqrt();
+            // Python ranks with `cspace_rank_weight * Σ w_j * Δq_j^2`. The
+            // exported per-joint weight is already folded into this scalar, so
+            // the squared distance is used directly, not its square root.
+            rank += self.cfg.cspace_rank_weight * distance;
         }
         if !success {
             rank += RANK_PENALTY;

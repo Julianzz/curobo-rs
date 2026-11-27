@@ -415,7 +415,10 @@ fn cuda_graph_host_traffic_inside_the_window_is_refused() {
     );
 }
 
-#[cfg(feature = "metal")]
+// `cubecl-metal` exports `MetalRuntime` only on Apple targets. Keep this test
+// aligned with the capability suite in `wgpu_capabilities.rs`: on Linux the
+// `metal` feature is a no-op and the test must not be compiled.
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
 #[test]
 fn cuda_graph_metal_runtime_refuses_the_window() {
     let client = <cubecl_metal::MetalRuntime>::client(&Default::default());

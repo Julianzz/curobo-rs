@@ -18,22 +18,22 @@ pub const SPEED_SPANS: usize = SPEED_CONTROLS - CUBIC_DEGREE;
 /// Sixth-order Gauss-Legendre nodes mapped to `[0, 1]`, as
 /// `np.polynomial.legendre.leggauss(6)` is mapped in Python.
 pub(crate) const GAUSS_NODES: [f32; 6] = [
-    0.033_765_24,
+    0.033_765_243,
     0.169_395_31,
     0.380_690_4,
     0.619_309_6,
     0.830_604_7,
-    0.966_234_74,
+    0.966_234_76,
 ];
 
 /// Weights paired with [`GAUSS_NODES`] on `[0, 1]`.
 pub(crate) const GAUSS_WEIGHTS: [f32; 6] = [
-    0.085_662_246,
+    0.085_662_25,
     0.180_380_79,
-    0.233_956_96,
-    0.233_956_96,
+    0.233_956_97,
+    0.233_956_97,
     0.180_380_79,
-    0.085_662_246,
+    0.085_662_25,
 ];
 
 /// Iterations of the fixed-point progress solve, matching `progress_at_time`.
@@ -310,7 +310,8 @@ pub fn physical_derivatives(normalized: &[f32; 4], rate: &TimingRate) -> [f32; 4
 /// `s = k / 29` can land a few ulps under `k` after a float32 division, which
 /// would place an exact breakpoint in the previous span. The offset is far below
 /// one span (every grid gap is at least `1 / (29 * 64)`), so it only recovers
-/// the intended index.
+/// the intended index. The C++/CUDA sampler truncates without this epsilon;
+/// the difference is a known cross-runtime gap at exact breakpoints.
 pub(crate) fn breakpoint_span(sample: f32) -> usize {
     (((sample * SPEED_SPANS as f32) + 1.0e-6) as usize).min(SPEED_SPANS - 1)
 }

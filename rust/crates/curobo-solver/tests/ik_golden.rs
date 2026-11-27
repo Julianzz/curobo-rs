@@ -383,6 +383,7 @@ fn ik_golden_return_seeds_grows_the_seed_count() {
     let kinematics = two_link_kinematics(false);
     let cfg = IkSolverCfg {
         num_seeds: 2,
+        exit_early: false,
         ..two_link_cfg()
     };
     let mut solver = IkSolver::new(kinematics.clone(), cfg).expect("the solver builds");
@@ -398,6 +399,42 @@ fn ik_golden_return_seeds_grows_the_seed_count() {
     assert_eq!(result.success().len(), 4);
     assert!(result.success()[0]);
     assert!(result.seed_index().iter().all(|seed| *seed < 4));
+    // Both stages must use the grown seed count. With the old implementation
+    // they recomputed `cfg.num_seeds` (2) and optimized only half the rows.
+    assert_eq!(
+        result.lbfgs_candidates(),
+        4,
+        "every requested seed must reach the collision-aware stage"
+    );
+}
+
+#[test]
+fn ik_golden_action_entry_point_matches_solve_pose_exit_policy() {
+    let kinematics = two_link_kinematics(false);
+    let mut solver = IkSolver::new(kinematics.clone(), two_link_cfg()).expect("the solver builds");
+    let goal = goal_from(&kinematics, &[0.15, -0.5]);
+    let result = solver
+        .solve_pose(&goal, None, None, 1)
+        .expect("the solve runs");
+    assert!(result.success()[0], "the seed stage solves this pose");
+    assert_eq!(
+        result.lbfgs_candidates(),
+        0,
+        "the seed-stage solution exits before L-BFGS"
+    );
+    let expected = result.solution().data()[..kinematics.dof()].to_vec();
+
+    let mut action = vec![0.0f32; kinematics.dof()];
+    let solved = solver
+        .solve_pose_values(&goal, None, &mut action)
+        .expect("the action solve runs");
+    assert!(solved, "the action entry point solves the same pose");
+    for (index, (actual, expected)) in action.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1e-5,
+            "joint {index}: action {actual} differs from solve_pose {expected}"
+        );
+    }
 }
 
 #[test]

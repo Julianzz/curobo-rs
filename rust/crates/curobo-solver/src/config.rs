@@ -11,7 +11,9 @@ use crate::error::IkError;
 /// `ik/lbfgs_ik.yml` / `metrics_base.yml` weights: pose weights
 /// `[10000, 500]` for the collision-aware stage, `[1, 1]` for the seed stage,
 /// collision weights `5000`, rank weights `1 / tolerance`, and
-/// `cspace_rank_weight = 0.001`.
+/// `cspace_rank_weight = 0.001`. Python's `cspace_rank_weight=1.0` is applied
+/// to a per-joint weight vector of 0.001, so this scalar already carries the
+/// effective weight of the squared c-space distance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IkSolverCfg {
     /// Maximum number of problems solved in one call.
@@ -30,7 +32,7 @@ pub struct IkSolverCfg {
     pub seed_pose_weight: [f32; 2],
     /// Weight of the joint-limit residual in both stages.
     pub joint_limit_weight: f32,
-    /// Fraction of each joint range kept as a margin by the seed stage.
+    /// Joint-limit margin in radians kept as a margin by the seed stage.
     pub joint_limit_margin: f32,
     /// Position-error weight used to rank solutions per problem.
     pub position_rank_weight: f32,
@@ -84,7 +86,7 @@ impl Default for IkSolverCfg {
             success_requires_convergence: true,
             lm_iterations: 16,
             lbfgs_iterations: 30,
-            random_seed: 451,
+            random_seed: 123,
         }
     }
 }
