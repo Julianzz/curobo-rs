@@ -70,6 +70,10 @@ __all__ = [
     "MPPI",
     "MPPICfg",
     "MultiStageOptimizer",
+    "ScipyOpt",
+    "ScipyOptCfg",
+    "TorchOpt",
+    "TorchOptCfg",
 ]
 
 _U64_MAX = (1 << 64) - 1
@@ -2758,3 +2762,847 @@ class MultiStageOptimizer:
             dump = getattr(optimizer, "debug_dump", None)
             if callable(dump):
                 dump(file_path)
+
+
+# ---------------------------------------------------------------------------
+# SciPy and torch optimizer adapters
+# ---------------------------------------------------------------------------
+
+_SCIPY_SUPPORTED_METHODS: Tuple[str, ...] = (
+    "Nelder-Mead",
+    "Powell",
+    "CG",
+    "BFGS",
+    "Newton-CG",
+    "L-BFGS-B",
+    "COBYLA",
+    "SLSQP",
+    "dogleg",
+    "trust-ncg",
+    "trust-exact",
+    "trust-krylov",
+)
+_SCIPY_BLOCKED_METHODS: Dict[str, str] = {
+    "TNC": "SciPy's TNC Fortran active-set truncated-Newton routine is not ported",
+    "COBYQA": "quadratic interpolation models with a trust region are not ported",
+    "trust-constr": "the constrained interior-point trust-region algorithm is not ported",
+}
+_TORCH_SUPPORTED_OPTIMIZERS: Tuple[str, ...] = (
+    "Adam",
+    "AdamW",
+    "SGD",
+    "RMSprop",
+    "Adagrad",
+    "Adamax",
+    "Adadelta",
+    "Rprop",
+    "LBFGS",
+)
+_TORCH_BLOCKED_OPTIMIZERS: Dict[str, str] = {
+    "NAdam": "the Nesterov-augmented moment schedule is not ported",
+    "RAdam": "the rectified adaptive moment term is not ported",
+    "ASGD": "the averaged stochastic gradient schedule is not ported",
+    "Adafactor": "the factored second-moment estimate is not ported",
+    "SparseAdam": "sparse parameter updates are out of scope for dense action tensors",
+    "Muon": "the orthogonalized-momentum optimizer is not ported",
+}
+_SCIPY_MINIMIZE_KWARGS_KEYS: Tuple[str, ...] = (
+    "maxiter",
+    "ftol",
+    "gtol",
+    "xtol",
+    "xatol",
+    "fatol",
+    "rhobeg",
+    "rhoend",
+    "tol",
+)
+_TORCH_OPTIM_KWARGS_FLOATS: Tuple[str, ...] = (
+    "lr",
+    "eps",
+    "weight_decay",
+    "momentum",
+    "dampening",
+    "alpha",
+    "rho",
+    "lr_decay",
+    "initial_accumulator_value",
+)
+_TORCH_OPTIM_KWARGS_PAIRS: Tuple[str, ...] = ("betas", "etas", "step_sizes")
+_TORCH_OPTIM_KWARGS_BOOLS: Tuple[str, ...] = (
+    "nesterov",
+    "amsgrad",
+    "centered",
+    "line_search",
+)
+_TORCH_OPTIM_KWARGS_KEYS: Tuple[str, ...] = (
+    _TORCH_OPTIM_KWARGS_FLOATS
+    + _TORCH_OPTIM_KWARGS_PAIRS
+    + _TORCH_OPTIM_KWARGS_BOOLS
+    + ("history_size", "max_eval")
+)
+
+
+def _validate_scipy_minimize_method(value: Any, name: str) -> str:
+    """Accept supported SciPy methods and reject blocked or unknown names."""
+    method = _non_empty_str(value, name)
+    if method in _SCIPY_BLOCKED_METHODS:
+        raise not_implemented_error(
+            f"{name}={method!r}",
+            f"SciPy minimize method {method!r} is blocked in curobo-optim "
+            f"(RUST_BLOCKED_ALGORITHM): {_SCIPY_BLOCKED_METHODS[method]}; supported "
+            f"methods: {', '.join(_SCIPY_SUPPORTED_METHODS)}. The method is never "
+            "substituted.",
+        )
+    if method not in _SCIPY_SUPPORTED_METHODS:
+        raise value_error(
+            name,
+            f"unknown SciPy minimize method {method!r}; supported methods: "
+            f"{', '.join(_SCIPY_SUPPORTED_METHODS)}",
+        )
+    return method
+
+
+def _validate_torch_optimizer_name(value: Any, name: str) -> str:
+    """Accept supported torch.optim names and reject blocked or unknown names."""
+    optimizer = _non_empty_str(value, name)
+    if optimizer in _TORCH_BLOCKED_OPTIMIZERS:
+        raise not_implemented_error(
+            f"{name}={optimizer!r}",
+            f"torch.optim.{optimizer} is blocked in curobo-optim "
+            f"(RUST_BLOCKED_ALGORITHM): {_TORCH_BLOCKED_OPTIMIZERS[optimizer]}; "
+            f"supported optimizers: {', '.join(_TORCH_SUPPORTED_OPTIMIZERS)}. The "
+            "optimizer is never substituted.",
+        )
+    if optimizer not in _TORCH_SUPPORTED_OPTIMIZERS:
+        raise value_error(
+            name,
+            f"unknown torch optimizer {optimizer!r}; supported optimizers: "
+            f"{', '.join(_TORCH_SUPPORTED_OPTIMIZERS)}",
+        )
+    return optimizer
+
+
+def _pair_field(value: Any, name: str) -> List[float]:
+    """Validate a two-number sequence option."""
+    if isinstance(value, (str, bytes, dict)):
+        raise value_error(
+            name, f"expected a 2-element sequence, got {type(value).__name__}"
+        )
+    try:
+        items = list(value)
+    except TypeError as error:
+        raise value_error(
+            name, f"expected a 2-element sequence, got {type(value).__name__}"
+        ) from error
+    if len(items) != 2:
+        raise value_error(name, f"expected 2 values, got {len(items)}")
+    return [
+        _float_field(item, f"{name}[{index}]", minimum=0.0)
+        for index, item in enumerate(items)
+    ]
+
+
+def _normalize_scipy_minimize_kwargs(value: Any, name: str) -> Dict[str, Any]:
+    """Validate and normalize the supported scipy_minimize_kwargs options."""
+    if not isinstance(value, dict):
+        raise value_error(name, f"expected a dict, got {type(value).__name__}")
+    normalized: Dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or key not in _SCIPY_MINIMIZE_KWARGS_KEYS:
+            raise value_error(
+                name,
+                f"unknown option {key!r}; supported options: "
+                f"{', '.join(_SCIPY_MINIMIZE_KWARGS_KEYS)}",
+            )
+        if key == "maxiter":
+            normalized[key] = _int_field(item, f"{name}.{key}", minimum=1)
+        else:
+            normalized[key] = _float_field(item, f"{name}.{key}", minimum=0.0)
+    return normalized
+
+
+def _normalize_torch_optim_kwargs(value: Any, name: str) -> Dict[str, Any]:
+    """Validate and normalize the supported torch_optim_kwargs options."""
+    if not isinstance(value, dict):
+        raise value_error(name, f"expected a dict, got {type(value).__name__}")
+    normalized: Dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or key not in _TORCH_OPTIM_KWARGS_KEYS:
+            raise value_error(
+                name,
+                f"unknown option {key!r}; supported options: "
+                f"{', '.join(_TORCH_OPTIM_KWARGS_KEYS)}",
+            )
+        if key in _TORCH_OPTIM_KWARGS_FLOATS:
+            normalized[key] = _float_field(item, f"{name}.{key}", minimum=0.0)
+        elif key in _TORCH_OPTIM_KWARGS_PAIRS:
+            normalized[key] = _pair_field(item, f"{name}.{key}")
+        elif key in _TORCH_OPTIM_KWARGS_BOOLS:
+            normalized[key] = _bool_field(item, f"{name}.{key}")
+        elif key == "history_size":
+            normalized[key] = _int_field(item, f"{name}.{key}", minimum=1)
+        else:
+            normalized[key] = (
+                None
+                if item is None
+                else _int_field(item, f"{name}.{key}", minimum=0)
+            )
+    return normalized
+
+
+def _validate_adapter_config_common(
+    config: Any, cls_name: str, *, solver_type: str
+) -> None:
+    """Validate the shared config fields of the SciPy and torch adapters."""
+    config.num_iters = _int_field(config.num_iters, f"{cls_name}.num_iters", minimum=1)
+    config.solver_type = _non_empty_str(config.solver_type, f"{cls_name}.solver_type")
+    if config.solver_type != solver_type:
+        raise value_error(
+            f"{cls_name}.solver_type",
+            f"expected {solver_type!r} for {cls_name}, got {config.solver_type!r}",
+        )
+    config.solver_name = _non_empty_str(config.solver_name, f"{cls_name}.solver_name")
+    if not isinstance(config.device_cfg, DeviceCfg):
+        raise value_error(
+            f"{cls_name}.device_cfg",
+            f"expected DeviceCfg, got {type(config.device_cfg).__name__}",
+        )
+    config.store_debug = _bool_field(config.store_debug, f"{cls_name}.store_debug")
+    if config.store_debug:
+        _unsupported(
+            cls_name,
+            "store_debug",
+            "no debug trace recorder in the stage-1 Rust optimizer adapter",
+        )
+    config.num_problems = _int_field(
+        config.num_problems, f"{cls_name}.num_problems", minimum=1
+    )
+    if config.num_particles is None:
+        config.num_particles = 1
+    else:
+        config.num_particles = _int_field(
+            config.num_particles, f"{cls_name}.num_particles", minimum=1
+        )
+    config.sync_cuda_time = _bool_field(
+        config.sync_cuda_time, f"{cls_name}.sync_cuda_time"
+    )
+    config.use_coo_sparse = _bool_field(
+        config.use_coo_sparse, f"{cls_name}.use_coo_sparse"
+    )
+    if not config.use_coo_sparse:
+        _unsupported(
+            cls_name,
+            "use_coo_sparse",
+            "no sparse COO kernel path in the Rust optimizer adapter",
+        )
+    config.step_scale = _float_field(
+        config.step_scale,
+        f"{cls_name}.step_scale",
+        minimum=0.0,
+        exclusive_minimum=True,
+    )
+    config.inner_iters = _int_field(
+        config.inner_iters, f"{cls_name}.inner_iters", minimum=1
+    )
+    config._num_rollout_instances = _int_field(
+        config._num_rollout_instances,
+        f"{cls_name}._num_rollout_instances",
+        minimum=1,
+    )
+
+
+class _AdapterCfgMixin:
+    """Shared derived properties and helpers of the SciPy and torch configs."""
+
+    @property
+    def num_rollout_instances(self) -> int:
+        """Number of rollout instances the optimizer construction expects."""
+        return int(self._num_rollout_instances)  # type: ignore[attr-defined]
+
+    @property
+    def outer_iters(self) -> int:
+        """Number of outer optimization rounds."""
+        return math.ceil(self.num_iters / self.inner_iters)  # type: ignore[attr-defined]
+
+    @classmethod
+    def create_data_dict(
+        cls,
+        data_dict: Dict[str, Any],
+        device_cfg: DeviceCfg = DeviceCfg(),
+        child_dict: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build a config dict filtered to the dataclass fields."""
+        if not isinstance(data_dict, dict):
+            raise value_error(
+                f"{cls.__name__}.create_data_dict",
+                f"data_dict must be a dict, got {type(data_dict).__name__}",
+            )
+        if child_dict is None:
+            child_dict = copy.deepcopy(data_dict)
+        child_dict["device_cfg"] = device_cfg
+        if "num_particles" not in child_dict:
+            child_dict["num_particles"] = None
+        field_names = {item.name for item in fields(cls)}
+        for key in [key for key in child_dict if key not in field_names]:
+            child_dict.pop(key)
+        return child_dict
+
+    def update_niters(self, niters: int) -> None:
+        """Replace the total iteration budget."""
+        self.num_iters = _int_field(  # type: ignore[attr-defined]
+            niters, f"{type(self).__name__}.update_niters", minimum=1
+        )
+
+
+@dataclass
+class ScipyOptCfg(_AdapterCfgMixin):
+    """Flat configuration for the SciPy optimizer adapter."""
+
+    num_iters: int = 100
+    solver_type: str = "scipy"
+    solver_name: str = "scipy"
+    device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
+    store_debug: bool = False
+    debug_info: Any = None
+    num_problems: int = 1
+    num_particles: Optional[int] = None
+    sync_cuda_time: bool = True
+    use_coo_sparse: bool = True
+    step_scale: float = 1.0
+    inner_iters: int = 1
+    _num_rollout_instances: int = 1
+    scipy_minimize_method: str = "SLSQP"
+    scipy_minimize_kwargs: dict = field(default_factory=dict)
+    use_float64_on_cpu: bool = False
+
+    def __post_init__(self) -> None:
+        cls = type(self).__name__
+        _validate_adapter_config_common(self, cls, solver_type="scipy")
+        self.scipy_minimize_method = _validate_scipy_minimize_method(
+            self.scipy_minimize_method, f"{cls}.scipy_minimize_method"
+        )
+        _normalize_scipy_minimize_kwargs(
+            self.scipy_minimize_kwargs, f"{cls}.scipy_minimize_kwargs"
+        )
+        self.use_float64_on_cpu = _bool_field(
+            self.use_float64_on_cpu, f"{cls}.use_float64_on_cpu"
+        )
+        if self.scipy_minimize_method == "SLSQP" and not self.use_float64_on_cpu:
+            self.use_float64_on_cpu = True
+
+
+@dataclass
+class TorchOptCfg(_AdapterCfgMixin):
+    """Flat configuration for the torch.optim adapter."""
+
+    num_iters: int = 100
+    solver_type: str = "torch"
+    solver_name: str = "torch"
+    device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
+    store_debug: bool = False
+    debug_info: Any = None
+    num_problems: int = 1
+    num_particles: Optional[int] = None
+    sync_cuda_time: bool = True
+    use_coo_sparse: bool = True
+    step_scale: float = 1.0
+    inner_iters: int = 1
+    _num_rollout_instances: int = 1
+    torch_optim_name: str = "Adam"
+    torch_optim_kwargs: dict = field(default_factory=dict)
+    torch_optim_class: Optional[Any] = None
+
+    def __post_init__(self) -> None:
+        cls = type(self).__name__
+        _validate_adapter_config_common(self, cls, solver_type="torch")
+        self.torch_optim_name = _validate_torch_optimizer_name(
+            self.torch_optim_name, f"{cls}.torch_optim_name"
+        )
+        _normalize_torch_optim_kwargs(
+            self.torch_optim_kwargs, f"{cls}.torch_optim_kwargs"
+        )
+        if self.torch_optim_class is not None:
+            raise not_implemented_error(
+                f"{cls}.torch_optim_class",
+                "custom Python torch optimizer classes are an unsupported extension "
+                "seam (IS-10); set torch_optim_name to a supported torch.optim name "
+                "instead (the class is never imported or substituted)",
+            )
+
+
+def _scipy_native_config(config: ScipyOptCfg) -> Dict[str, Any]:
+    """Map a SciPyOptCfg onto the native ScipyOptConfig dictionary."""
+    return {
+        "num_iters": int(config.num_iters),
+        "solver_type": config.solver_type,
+        "solver_name": config.solver_name,
+        "store_debug": bool(config.store_debug),
+        "num_problems": int(config.num_problems),
+        "num_particles": int(config.num_particles),
+        "sync_cuda_time": bool(config.sync_cuda_time),
+        "use_coo_sparse": bool(config.use_coo_sparse),
+        "step_scale": float(config.step_scale),
+        "inner_iters": int(config.inner_iters),
+        "num_rollout_instances": int(config._num_rollout_instances),
+        "scipy_minimize_method": config.scipy_minimize_method,
+        "scipy_minimize_kwargs": _normalize_scipy_minimize_kwargs(
+            config.scipy_minimize_kwargs, "ScipyOptCfg.scipy_minimize_kwargs"
+        ),
+        "use_float64_on_cpu": bool(config.use_float64_on_cpu),
+    }
+
+
+def _torch_native_config(config: TorchOptCfg) -> Dict[str, Any]:
+    """Map a TorchOptCfg onto the native TorchOptConfig dictionary."""
+    return {
+        "num_iters": int(config.num_iters),
+        "solver_type": config.solver_type,
+        "solver_name": config.solver_name,
+        "store_debug": bool(config.store_debug),
+        "num_problems": int(config.num_problems),
+        "num_particles": int(config.num_particles),
+        "sync_cuda_time": bool(config.sync_cuda_time),
+        "use_coo_sparse": bool(config.use_coo_sparse),
+        "step_scale": float(config.step_scale),
+        "inner_iters": int(config.inner_iters),
+        "num_rollout_instances": int(config._num_rollout_instances),
+        "torch_optim_name": config.torch_optim_name,
+        "torch_optim_kwargs": _normalize_torch_optim_kwargs(
+            config.torch_optim_kwargs, "TorchOptCfg.torch_optim_kwargs"
+        ),
+    }
+
+
+def _resolve_adapter_rollout(rollout: Any) -> _ResolvedRollout:
+    """Resolve a rollout and attach the numpy objective bridge if needed."""
+    resolved = _resolve_rollout(rollout)
+    if resolved.bridge is not None:
+        return resolved
+    bridge = _RolloutBridge(
+        rollout,
+        resolved.action_dim,
+        resolved.action_horizon,
+        resolved.horizon,
+        resolved.lows,
+        resolved.highs,
+    )
+    return _ResolvedRollout(
+        rollout=resolved.rollout,
+        action_dim=resolved.action_dim,
+        action_horizon=resolved.action_horizon,
+        horizon=resolved.horizon,
+        lows=resolved.lows,
+        highs=resolved.highs,
+        rosenbrock=resolved.rosenbrock,
+        bridge=bridge,
+    )
+
+
+class _AdapterOptimizerBase:
+    """Shared facade for the SciPy and torch.optim adapters."""
+
+    _NATIVE_CLASS = ""
+    _CONFIG_CLASS: type = ScipyOptCfg
+    _CONTEXT = "Optimizer"
+
+    def __init__(
+        self,
+        config: Any,
+        rollout_list: List[Any],
+        use_cuda_graph: bool = False,
+    ) -> None:
+        if not isinstance(config, self._CONFIG_CLASS):
+            raise value_error(
+                self._CONTEXT,
+                f"config must be {self._CONFIG_CLASS.__name__}, got "
+                f"{type(config).__name__}",
+            )
+        self.config = config
+        self.device_cfg = config.device_cfg
+        self.opt_dt = 0.0
+        self.use_cuda_graph = _bool_field(
+            use_cuda_graph, f"{self._CONTEXT}.use_cuda_graph"
+        )
+        self._enabled = True
+        self._orig_num_iters = int(config.num_iters)
+        self._rollout_list = _rollout_instances(
+            rollout_list, config, self._CONTEXT
+        )
+        self._resolved = [
+            _resolve_adapter_rollout(rollout) for rollout in self._rollout_list
+        ]
+        primary = self._resolved[0]
+        self._action_dim = primary.action_dim
+        self._action_horizon = primary.action_horizon
+        self._horizon = primary.horizon
+        self._lows = primary.lows
+        self._highs = primary.highs
+        self.rollout_fn = self._rollout_list[0]
+        self._native = self._build_native()
+        self._init_buffers()
+
+    def _native_config(self) -> Dict[str, Any]:
+        raise NotImplementedError(
+            f"{type(self).__name__} must provide a native configuration mapping"
+        )
+
+    def _build_native(self) -> Any:
+        native_class = getattr(_native, self._NATIVE_CLASS)
+        return native_class(self._native_config(), self._resolved[0].bridge)
+
+    def _init_buffers(self) -> None:
+        count = int(self.config.num_problems)
+        particles = int(self.config.num_particles)
+        self.l_vec = np.ones((count, particles, 1), dtype=np.float32)
+
+    def _after_optimize(self, shaped: np.ndarray) -> None:
+        return None
+
+    def _reinitialize_native(
+        self, clear_optimizer_state: bool, reset_num_iters: bool
+    ) -> None:
+        return None
+
+    @property
+    def enabled(self) -> bool:
+        """Whether this optimizer shares a stage name."""
+        return self._enabled
+
+    def enable(self) -> None:
+        """Enable the optimizer."""
+        self._enabled = True
+
+    def disable(self) -> None:
+        """Disable the optimizer."""
+        self._enabled = False
+
+    @property
+    def action_horizon(self) -> int:
+        """Number of action steps in one action sequence."""
+        return int(self._action_horizon)
+
+    @property
+    def action_dim(self) -> int:
+        """Action dimension of one step."""
+        return int(self._action_dim)
+
+    @property
+    def opt_dim(self) -> int:
+        """Flat optimization dimension of one action sequence."""
+        return self.action_horizon * self.action_dim
+
+    @property
+    def outer_iters(self) -> int:
+        """Number of outer optimization rounds."""
+        return self.config.outer_iters
+
+    @property
+    def horizon(self) -> int:
+        """Number of cost steps per action sequence."""
+        return int(self._horizon)
+
+    @property
+    def action_bound_lows(self) -> np.ndarray:
+        """Per-dimension lower action bounds."""
+        return np.ascontiguousarray(self._lows, dtype=np.float32)
+
+    @property
+    def action_bound_highs(self) -> np.ndarray:
+        """Per-dimension upper action bounds."""
+        return np.ascontiguousarray(self._highs, dtype=np.float32)
+
+    @property
+    def action_horizon_bounds_lows(self) -> np.ndarray:
+        """Lower bounds tiled across the action horizon."""
+        return np.ascontiguousarray(
+            np.tile(self._lows, self._action_horizon), dtype=np.float32
+        )
+
+    @property
+    def action_horizon_bounds_highs(self) -> np.ndarray:
+        """Upper bounds tiled across the action horizon."""
+        return np.ascontiguousarray(
+            np.tile(self._highs, self._action_horizon), dtype=np.float32
+        )
+
+    @property
+    def solve_time(self) -> float:
+        """Wall-clock duration of the most recent solve in seconds."""
+        return float(self.opt_dt)
+
+    @property
+    def solver_names(self) -> List[str]:
+        """Solver names of this optimizer."""
+        return [self.config.solver_name]
+
+    def _require_plane(self, value: Any, name: str) -> np.ndarray:
+        array = as_numpy(value, name=name)
+        expected = (
+            int(self.config.num_problems) * self._action_horizon * self._action_dim
+        )
+        if array.size != expected:
+            raise value_error(
+                name,
+                f"expected {expected} values for shape "
+                f"({self.config.num_problems}, {self._action_horizon}, "
+                f"{self._action_dim}), got shape {tuple(array.shape)}",
+            )
+        return np.ascontiguousarray(array.reshape(-1), dtype=np.float32)
+
+    def _reshaped(self, values: Any) -> np.ndarray:
+        array = np.asarray(values, dtype=np.float32)
+        count = int(self.config.num_problems)
+        expected = count * self._action_horizon * self._action_dim
+        if array.size != expected:
+            raise value_error(
+                f"{self._CONTEXT}.optimize",
+                f"native optimizer returned {array.size} values, expected {expected}",
+            )
+        return np.ascontiguousarray(
+            array.reshape(count, self._action_horizon, self._action_dim),
+            dtype=np.float32,
+        )
+
+    def optimize(self, seed_action: Any) -> np.ndarray:
+        """Optimize from ``seed_action`` and return the best action."""
+        flat = self._require_plane(
+            seed_action, f"{self._CONTEXT}.optimize.seed_action"
+        )
+        started = time.perf_counter()
+        action = self._native.optimize(flat)
+        self.opt_dt = time.perf_counter() - started
+        shaped = self._reshaped(action)
+        self._after_optimize(shaped)
+        return shaped.copy()
+
+    def reinitialize(
+        self,
+        action: Any,
+        mask: Optional[Any] = None,
+        clear_optimizer_state: bool = True,
+        reset_num_iters: bool = False,
+    ) -> None:
+        """Reset optimizer state before a fresh solve."""
+        self._require_plane(action, f"{self._CONTEXT}.reinitialize.action")
+        clear = _bool_field(
+            clear_optimizer_state,
+            f"{self._CONTEXT}.reinitialize.clear_optimizer_state",
+        )
+        reset = _bool_field(
+            reset_num_iters, f"{self._CONTEXT}.reinitialize.reset_num_iters"
+        )
+        if mask is not None:
+            raise not_implemented_error(
+                f"{self._CONTEXT}.reinitialize.mask",
+                "partial per-problem reinitialization is not mapped by the Rust "
+                "optimizer adapter",
+            )
+        if reset:
+            self.config.num_iters = self._orig_num_iters
+        self._reinitialize_native(clear, reset)
+
+    def shift(self, shift_steps: int = 0) -> bool:
+        """Shift the optimizer horizon; the adapters have no shifted state."""
+        _int_field(
+            shift_steps, f"{self._CONTEXT}.shift.shift_steps", minimum=0
+        )
+        return True
+
+    def update_rollout_params(self, goal: Any) -> None:
+        """Forward ``goal`` parameters to every rollout instance."""
+        for rollout in self._rollout_list:
+            update = getattr(rollout, "update_params")
+            update(goal, num_particles=self.config.num_particles)
+
+    def update_goal_dt(self, goal: Any) -> None:
+        """Forward the goal timestamp update to every rollout instance."""
+        for rollout in self._rollout_list:
+            update = getattr(rollout, "update_goal_dt")
+            update(goal)
+
+    def get_all_rollout_instances(self) -> List[Any]:
+        """Return all rollout instances owned by this optimizer."""
+        return list(self._rollout_list)
+
+    def compute_metrics(self, action: Any) -> Any:
+        """Evaluate full metrics for ``action`` through the primary rollout."""
+        method = getattr(self.rollout_fn, "compute_metrics_from_action", None)
+        if not callable(method):
+            raise not_implemented_error(
+                f"{self._CONTEXT}.compute_metrics",
+                "primary rollout does not provide compute_metrics_from_action",
+            )
+        return method(action)
+
+    def reset_shape(self) -> None:
+        """Reset cached rollout shapes."""
+        for rollout in self._rollout_list:
+            reset = getattr(rollout, "reset_shape", None)
+            if callable(reset):
+                reset()
+
+    def reset_seed(self) -> bool:
+        """Reset the optimizer seed state."""
+        return True
+
+    def reset_cuda_graph(self) -> None:
+        """Reset CUDA graph state; stage 1 has no CUDA graph capture."""
+        for rollout in self._rollout_list:
+            reset = getattr(rollout, "reset_cuda_graph", None)
+            if callable(reset):
+                reset()
+
+    def get_recorded_trace(self) -> Dict[str, Any]:
+        """Recorded optimization trace; debug tracing is disabled in stage 1."""
+        return {"debug": [], "debug_cost": []}
+
+    def update_solver_params(self, solver_params: Any) -> bool:
+        """Apply solver parameters for this optimizer's ``solver_name``."""
+        if not isinstance(solver_params, dict) or not solver_params:
+            raise value_error(
+                f"{self._CONTEXT}.update_solver_params",
+                "solver_params must be a non-empty dict of solver-name dicts",
+            )
+        if self.config.solver_name not in solver_params:
+            raise value_error(
+                f"{self._CONTEXT}.update_solver_params",
+                f"Optimizer {self.config.solver_name} not found in {solver_params}",
+            )
+        updates = solver_params[self.config.solver_name]
+        if not isinstance(updates, dict):
+            raise value_error(
+                f"{self._CONTEXT}.update_solver_params",
+                "solver_params must be a dictionary of dictionaries",
+            )
+        field_names = {item.name for item in fields(self.config)}
+        for key in updates:
+            if key not in field_names:
+                raise value_error(
+                    f"{self._CONTEXT}.update_solver_params",
+                    f"unknown config field {key!r}",
+                )
+        current = {
+            item.name: getattr(self.config, item.name) for item in fields(self.config)
+        }
+        current.update(updates)
+        candidate = type(self.config)(**current)
+        for item in fields(self.config):
+            setattr(self.config, item.name, getattr(candidate, item.name))
+        self._native = self._build_native()
+        self._init_buffers()
+        return True
+
+    def update_niters(self, niters: int) -> None:
+        """Replace the total iteration budget."""
+        self.config.update_niters(niters)
+        self._native = self._build_native()
+        self._init_buffers()
+
+    def debug_dump(self, file_path: str = "") -> None:
+        """Dump debug state; stage 1 keeps no CUDA graph or debug trace."""
+        if not isinstance(file_path, str):
+            raise value_error(
+                f"{self._CONTEXT}.debug_dump",
+                f"file_path must be a str, got {type(file_path).__name__}",
+            )
+        return None
+
+
+class ScipyOpt(_AdapterOptimizerBase):
+    """SciPy minimize adapter over ``curobo-optim::ScipyOpt``."""
+
+    _NATIVE_CLASS = "ScipyOptimizer"
+    _CONFIG_CLASS = ScipyOptCfg
+    _CONTEXT = "ScipyOpt"
+
+    def __init__(
+        self,
+        config: ScipyOptCfg,
+        rollout_list: List[Any],
+        use_cuda_graph: bool = False,
+    ) -> None:
+        super().__init__(config, rollout_list, use_cuda_graph)
+
+    def _native_config(self) -> Dict[str, Any]:
+        return _scipy_native_config(self.config)
+
+    def update_num_problems(self, num_problems: int) -> None:
+        """ScipyOpt solves a single optimization problem."""
+        count = _int_field(
+            num_problems, "ScipyOpt.update_num_problems.num_problems", minimum=1
+        )
+        if count > 1:
+            raise value_error(
+                "ScipyOpt.update_num_problems",
+                "ScipyOpt only supports solving 1 optimization problem.",
+            )
+        self.config.num_problems = count
+        self._native = self._build_native()
+        self._init_buffers()
+        for rollout in self._rollout_list:
+            update = getattr(rollout, "update_batch_size", None)
+            if callable(update):
+                update(count * int(self.config.num_particles))
+
+
+class TorchOpt(_AdapterOptimizerBase):
+    """torch.optim adapter over ``curobo-optim::TorchOpt``."""
+
+    _NATIVE_CLASS = "TorchOptimizer"
+    _CONFIG_CLASS = TorchOptCfg
+    _CONTEXT = "TorchOpt"
+
+    def __init__(
+        self,
+        config: TorchOptCfg,
+        rollout_list: List[Any],
+        use_cuda_graph: bool = False,
+    ) -> None:
+        super().__init__(config, rollout_list, use_cuda_graph)
+
+    def _native_config(self) -> Dict[str, Any]:
+        return _torch_native_config(self.config)
+
+    def _init_buffers(self) -> None:
+        super()._init_buffers()
+        count = int(self.config.num_problems)
+        self.best_cost = np.ascontiguousarray(
+            np.asarray(self._native.best_cost_values(), dtype=np.float32).reshape(
+                count
+            ),
+            dtype=np.float32,
+        )
+        self.best_q = np.zeros((count, self.opt_dim), dtype=np.float32)
+
+    def _after_optimize(self, shaped: np.ndarray) -> None:
+        count = int(self.config.num_problems)
+        self.best_cost = np.ascontiguousarray(
+            np.asarray(self._native.best_cost_values(), dtype=np.float32).reshape(
+                count
+            ),
+            dtype=np.float32,
+        )
+        self.best_q = np.ascontiguousarray(
+            shaped.reshape(count, self.opt_dim), dtype=np.float32
+        ).copy()
+
+    def _reinitialize_native(
+        self, clear_optimizer_state: bool, reset_num_iters: bool
+    ) -> None:
+        self._native.reinitialize()
+        self._init_buffers()
+
+    def update_num_problems(self, num_problems: int) -> None:
+        """Resize the batch to ``num_problems`` independent problems."""
+        count = _int_field(
+            num_problems, "TorchOpt.update_num_problems.num_problems", minimum=1
+        )
+        self.config.num_problems = count
+        self._native = self._build_native()
+        self._init_buffers()
+        for rollout in self._rollout_list:
+            update = getattr(rollout, "update_batch_size", None)
+            if callable(update):
+                update(count * int(self.config.num_particles))
+

@@ -352,9 +352,9 @@ class TestT1Surface(unittest.TestCase):
             self.assertTrue(hasattr(optim_module, name))
         self.assertEqual(
             [name for name in expected_all if name in optim_module.__all__],
-            sorted(TARGET_SYMBOLS),
+            sorted(expected_all),
         )
-        self.assertEqual(list(optim_module.__all__), sorted(TARGET_SYMBOLS))
+        self.assertEqual(list(optim_module.__all__), sorted(expected_all))
 
     def test_config_field_counts_match_t1(self) -> None:
         self.assertEqual(
