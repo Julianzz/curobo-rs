@@ -550,12 +550,112 @@ def _probe_spline_trajectory_interpolate_cuda_only(ctx: ProbeContext) -> None:
     trajectory.interpolate(0.01)
 
 
+def _probe_sphere_fit_surface_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj):
+        raise ProbeSetupError(
+            "expected enum class symbol for sphere_fit_surface_unsupported probe; "
+            f"actual {type(ctx.symbol_obj).__name__}"
+        )
+    if ctx.member_name is None:
+        raise ProbeSetupError(
+            "sphere_fit_surface_unsupported requires a 'member' target"
+        )
+    fit_spheres_to_mesh = getattr(ctx.module_obj, "fit_spheres_to_mesh", None)
+    if not callable(fit_spheres_to_mesh):
+        raise ProbeSetupError(
+            "expected curobo_py.sphere_fit.fit_spheres_to_mesh callable; "
+            f"actual {fit_spheres_to_mesh!r}"
+        )
+    vertices = [
+        [-0.05, -0.05, -0.05],
+        [0.05, -0.05, -0.05],
+        [0.05, 0.05, -0.05],
+        [-0.05, 0.05, -0.05],
+        [-0.05, -0.05, 0.05],
+        [0.05, -0.05, 0.05],
+        [0.05, 0.05, 0.05],
+        [-0.05, 0.05, 0.05],
+    ]
+    faces = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 6, 2],
+        [3, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 6, 5],
+        [1, 2, 6],
+    ]
+    fit_type = getattr(ctx.symbol_obj, ctx.member_name)
+    fit_spheres_to_mesh((vertices, faces), num_spheres=4, fit_type=fit_type)
+
+
+def _probe_config_create_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj):
+        raise ProbeSetupError(
+            "expected config class symbol for config_create_unsupported probe; "
+            f"actual {type(ctx.symbol_obj).__name__}"
+        )
+    create = getattr(ctx.symbol_obj, "create", None)
+    if not callable(create):
+        raise ProbeSetupError(
+            f"expected callable create on {ctx.symbol_name}; actual {create!r}"
+        )
+    kwargs = _probe_kwargs(ctx.entry)
+    if ctx.member_name is not None and ctx.member_name != "create":
+        if "value" not in ctx.entry:
+            raise ProbeSetupError(
+                "config_create_unsupported requires a 'value' for a non-create member "
+                f"target; actual missing"
+            )
+        kwargs[ctx.member_name] = ctx.entry["value"]
+    create(*_probe_args(ctx.entry), **kwargs)
+
+
+def _probe_optim_custom_rollout_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj) or ctx.symbol_name != "MPPI":
+        raise ProbeSetupError(
+            "expected MPPI class symbol for optim_custom_rollout_unsupported probe; "
+            f"actual {type(ctx.symbol_obj).__name__}"
+        )
+    cfg_cls = getattr(ctx.module_obj, "MPPICfg", None)
+    if not callable(cfg_cls):
+        raise ProbeSetupError(
+            "optim_custom_rollout_unsupported probe requires curobo_py.optim.MPPICfg"
+        )
+
+    class _CustomRollout:
+        action_dim = 2
+        action_horizon = 1
+        horizon = 1
+
+        def evaluate_action(self, act_seq, **kwargs):
+            raise AssertionError("unsupported rollout must be rejected before evaluation")
+
+        @property
+        def action_bound_lows(self):
+            raise RuntimeError("custom Python Rollout bounds require torch")
+
+        @property
+        def action_bound_highs(self):
+            raise RuntimeError("custom Python Rollout bounds require torch")
+
+    ctx.symbol_obj(cfg_cls(num_iters=1, num_particles=2), [_CustomRollout()])
+
+
 PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "call_symbol": _probe_call_symbol,
     "instance_method_call": _probe_instance_method_call,
     "class_method_call": _probe_class_method_call,
     "config_field_construct": _probe_config_field_construct,
     "spline_trajectory_interpolate_cuda_only": _probe_spline_trajectory_interpolate_cuda_only,
+    "sphere_fit_surface_unsupported": _probe_sphere_fit_surface_unsupported,
+    "config_create_unsupported": _probe_config_create_unsupported,
+    "optim_custom_rollout_unsupported": _probe_optim_custom_rollout_unsupported,
 }
 
 

@@ -13,15 +13,25 @@ mod handle;
 #[cfg(feature = "python")]
 mod mapper;
 #[cfg(feature = "python")]
+mod optim;
+#[cfg(feature = "python")]
 mod planner;
 #[cfg(feature = "python")]
 mod robot;
+#[cfg(feature = "python")]
+mod robot_builder;
+#[cfg(feature = "python")]
+mod rollout;
 #[cfg(feature = "python")]
 mod scene;
 #[cfg(feature = "python")]
 mod servo;
 #[cfg(feature = "python")]
+mod sphere_fit;
+#[cfg(feature = "python")]
 mod thin_modules;
+#[cfg(feature = "python")]
+mod viewer;
 
 #[cfg(feature = "python")]
 #[pyo3::pyfunction]
@@ -37,17 +47,29 @@ mod _native {
     #[pymodule_export]
     use super::mapper::Mapper;
     #[pymodule_export]
+    use super::optim::{LbfgsOptimizer, MultiStageOptimizerHandle, ParticleOptimizer};
+    #[pymodule_export]
     use super::planner::{Planner, PlannerSolution};
     #[pymodule_export]
     use super::robot::{IkSolution, Robot};
     #[pymodule_export]
+    use super::robot_builder::{
+        KinematicsLoaderConfig, RobotBuilder, RobotDebugger, RobotModelView,
+    };
+    #[pymodule_export]
+    use super::rollout::RosenbrockRollout;
+    #[pymodule_export]
     use super::scene::Scene;
     #[pymodule_export]
     use super::servo::{JointTargetServo, ServoCommand, ServoEvent, ServoStep};
+    #[pymodule_export]
+    use super::sphere_fit::{estimate_sphere_count, fit_spheres_to_mesh};
     #[pymodule_export]
     use super::thin_modules::{
         HostClockTimer, config_load_file, config_write_file, log_message, runtime_snapshot,
     };
     #[pymodule_export]
     use super::version;
+    #[pymodule_export]
+    use super::viewer::{UsdWriter, ViewerPose, ViewerScene, ViewerSceneBuilder, parse_usda};
 }
