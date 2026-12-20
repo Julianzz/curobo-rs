@@ -1,7 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Motion retargeter configuration for curobo_py."""
+"""Motion retargeter configuration and axis-mapping binding for curobo_py.
+
+``curobo-retarget`` implements single-axis rotation mapping, not Python's
+global/local IK or MPC retargeting (T2/T26 divergence). ``MotionRetargeter``
+binds that axis-mapping path and labels the divergence; ``use_mpc=True`` and
+scene models raise ``NotImplementedError`` with ``[RUST_BLOCKED_ALGORITHM]``,
+and the Python config has no mapping specification, so the bound retargeter
+runs with no configured mappings and returns the default joint state.
+"""
 
 from __future__ import annotations
 
@@ -9,8 +17,13 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
+import numpy as np
+
+from . import _native
+from ._compat import as_numpy
 from ._errors import not_implemented_error, value_error
 from .kinematics import (
+    Kinematics,
     RobotCfg,
     _bool,
     _finite_float,
@@ -18,9 +31,15 @@ from .kinematics import (
     _string,
     resolve_robot_config,
 )
-from .types import DeviceCfg, ToolPoseCriteria
+from .types import DeviceCfg, GoalToolPose, JointState, ToolPoseCriteria
 
-__all__ = ["MotionRetargeterCfg"]
+__all__ = [
+    "GoalToolPose",
+    "MotionRetargeter",
+    "MotionRetargeterCfg",
+    "RetargetResult",
+    "SequenceGoalToolPose",
+]
 
 _MIN_KNOTS = 12
 _MAX_KNOTS = 1024
@@ -517,3 +536,316 @@ RETARGETER_MEMBER_MAP: Dict[str, Dict[str, Any]] = {
         "status": "RUST_CAPABLE_UNBOUND",
     },
 }
+
+
+def _sequence_frames(frames: object, context: str) -> List[str]:
+    if not isinstance(frames, (list, tuple)):
+        raise value_error(context, f"expected a list of frame names, got {frames!r}")
+    names: List[str] = []
+    seen: set[str] = set()
+    for index, name in enumerate(frames):
+        if not isinstance(name, str) or not name:
+            raise value_error(
+                context,
+                f"frame name at index {index} must be a non-empty string, got {name!r}",
+            )
+        if name in seen:
+            raise value_error(context, f"duplicate frame name '{name}'")
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+@dataclass
+class SequenceGoalToolPose:
+    """Time-first sequence of goal tool poses ``[F,E,L,G,3/4]``."""
+
+    tool_frames: List[str]
+    position: Any
+    quaternion: Any
+
+    def __post_init__(self) -> None:
+        frames = _sequence_frames(
+            self.tool_frames, "SequenceGoalToolPose.tool_frames"
+        )
+        position = as_numpy(self.position, name="SequenceGoalToolPose.position")
+        quaternion = as_numpy(self.quaternion, name="SequenceGoalToolPose.quaternion")
+        if position.ndim != 5:
+            raise value_error(
+                "SequenceGoalToolPose.position",
+                "position must be 5D [num_frames, num_envs, num_links, num_goalset, 3], "
+                f"got shape {position.shape}",
+            )
+        if quaternion.ndim != 5:
+            raise value_error(
+                "SequenceGoalToolPose.quaternion",
+                "quaternion must be 5D [num_frames, num_envs, num_links, num_goalset, 4], "
+                f"got shape {quaternion.shape}",
+            )
+        if position.shape[-1] != 3:
+            raise value_error(
+                "SequenceGoalToolPose.position",
+                f"position trailing dimension must be 3, got {position.shape}",
+            )
+        if quaternion.shape[-1] != 4:
+            raise value_error(
+                "SequenceGoalToolPose.quaternion",
+                f"quaternion trailing dimension must be 4, got {quaternion.shape}",
+            )
+        if position.shape[2] != len(frames):
+            raise value_error(
+                "SequenceGoalToolPose.tool_frames",
+                f"num_links dim ({position.shape[2]}) != len(tool_frames) ({len(frames)})",
+            )
+        if position.shape[:4] != quaternion.shape[:4]:
+            raise value_error(
+                "SequenceGoalToolPose.shape",
+                f"position leading shape {position.shape[:4]} != quaternion leading "
+                f"shape {quaternion.shape[:4]}",
+            )
+        object.__setattr__(self, "tool_frames", frames)
+        object.__setattr__(self, "position", position)
+        object.__setattr__(self, "quaternion", quaternion)
+
+    @property
+    def num_frames(self) -> int:
+        return int(self.position.shape[0])
+
+    @property
+    def num_envs(self) -> int:
+        return int(self.position.shape[1])
+
+    @property
+    def num_links(self) -> int:
+        return int(self.position.shape[2])
+
+    @property
+    def num_goalset(self) -> int:
+        return int(self.position.shape[3])
+
+    def get_frame(self, t: int) -> GoalToolPose:
+        """Return frame ``t`` as a ``GoalToolPose`` with horizon 1."""
+        if isinstance(t, bool) or not isinstance(t, (int, np.integer)):
+            raise value_error(
+                "SequenceGoalToolPose.get_frame",
+                f"frame index must be an integer, got {t!r}",
+            )
+        index = int(t)
+        if index < 0 or index >= self.num_frames:
+            raise value_error(
+                "SequenceGoalToolPose.get_frame",
+                f"frame {index} outside sequence of {self.num_frames} frames",
+            )
+        position = np.expand_dims(np.asarray(self.position)[index], axis=0)
+        quaternion = np.expand_dims(np.asarray(self.quaternion)[index], axis=0)
+        return GoalToolPose(
+            tool_frames=list(self.tool_frames),
+            position=np.ascontiguousarray(position, dtype=np.float32),
+            quaternion=np.ascontiguousarray(quaternion, dtype=np.float32),
+        )
+
+    def clone(self) -> "SequenceGoalToolPose":
+        return SequenceGoalToolPose(
+            tool_frames=list(self.tool_frames),
+            position=np.ascontiguousarray(self.position, dtype=np.float32).copy(),
+            quaternion=np.ascontiguousarray(self.quaternion, dtype=np.float32).copy(),
+        )
+
+    @property
+    def device(self) -> Any:
+        if isinstance(self.position, np.ndarray):
+            return "cpu"
+        return getattr(self.position, "device", "cpu")
+
+
+@dataclass
+class RetargetResult:
+    """Result returned by ``MotionRetargeter.solve_frame`` / ``solve_sequence``."""
+
+    joint_state: JointState
+    trajectory: Optional[JointState] = None
+
+
+def _align_retarget_frames(
+    frames: List[str],
+    expected: List[str],
+    position: np.ndarray,
+    quaternion: np.ndarray,
+    context: str,
+) -> tuple[List[str], np.ndarray, np.ndarray]:
+    if frames == expected:
+        return list(expected), position, quaternion
+    if len(frames) == len(expected) and set(frames) == set(expected):
+        order = [frames.index(name) for name in expected]
+        return (
+            list(expected),
+            np.ascontiguousarray(position[:, :, order, :, :], dtype=np.float32),
+            np.ascontiguousarray(quaternion[:, :, order, :, :], dtype=np.float32),
+        )
+    raise value_error(
+        context,
+        f"tool_frames {frames} do not match motion retargeter tool frames {expected}",
+    )
+
+
+class MotionRetargeter:
+    """Axis-mapping retargeter over ``curobo-retarget``.
+
+    The Rust backend maps single-axis link rotations to configured joints; it
+    is not Python's warm-started global/local IK or MPC retargeter. The Python
+    ``MotionRetargeterCfg`` carries no mapping specification, so this binding
+    runs with no configured mappings and returns the default joint state for
+    every env/frame without claiming pose tracking or collision checking.
+    """
+
+    def __init__(self, config: MotionRetargeterCfg) -> None:
+        if not isinstance(config, MotionRetargeterCfg):
+            raise value_error(
+                "MotionRetargeter.config",
+                f"expected a MotionRetargeterCfg, got {type(config).__name__}",
+            )
+        if config.use_mpc:
+            raise not_implemented_error(
+                "MotionRetargeter.use_mpc",
+                "[RUST_BLOCKED_ALGORITHM] MPC retargeting mode is not implemented in "
+                "curobo-retarget (axis mapping only); use_mpc=False is accepted",
+            )
+        if config.scene_model is not None:
+            raise not_implemented_error(
+                "MotionRetargeter.scene_model",
+                "[RUST_BLOCKED_ALGORITHM] scene collision worlds are not wired into the "
+                "axis-mapping curobo-retarget backend; create the config with "
+                "scene_model=None",
+            )
+        self._config = config
+        robot_config = resolve_robot_config(
+            config.robot,
+            config.device_cfg,
+            load_collision_spheres=config.load_collision_spheres,
+            num_envs=config.num_envs,
+        )
+        self._robot_config = robot_config
+        kinematics_config = robot_config.kinematics.kinematics_config
+        cspace = kinematics_config.cspace
+        joint_names = list(kinematics_config.joint_names)
+        default_positions = (
+            np.zeros((len(joint_names),), dtype=np.float32)
+            if cspace is None or cspace.default_joint_position is None
+            else np.ascontiguousarray(cspace.default_joint_position, dtype=np.float32)
+        )
+        self._native = _native.NativeMotionRetargeter(
+            int(config.num_envs),
+            joint_names,
+            default_positions,
+            float(config.position_tolerance),
+            float(config.orientation_tolerance),
+        )
+        self._kinematics: Optional[Kinematics] = None
+        self._tool_frames = list(config.tool_frames)
+        self._prev_solution: Optional[np.ndarray] = None
+
+    def _check_tool_frames(
+        self,
+        frames: List[str],
+        position: Any,
+        quaternion: Any,
+        context: str,
+    ) -> tuple[List[str], np.ndarray, np.ndarray]:
+        position_array = as_numpy(position, name=f"{context}.position")
+        quaternion_array = as_numpy(quaternion, name=f"{context}.quaternion")
+        return _align_retarget_frames(
+            list(frames),
+            self._tool_frames,
+            position_array,
+            quaternion_array,
+            context,
+        )
+
+    @property
+    def joint_names(self) -> List[str]:
+        """Joint names in configured joint order."""
+        return list(self._native.joint_names())
+
+    @property
+    def action_dim(self) -> int:
+        """Number of commanded joints."""
+        return len(self.joint_names)
+
+    @property
+    def tool_frames(self) -> List[str]:
+        """Configured tracked tool frame names."""
+        return list(self._tool_frames)
+
+    @property
+    def kinematics(self) -> Kinematics:
+        """Forward-kinematics facade for the configured robot model."""
+        if self._kinematics is None:
+            self._kinematics = Kinematics(self._robot_config.kinematics)
+        return self._kinematics
+
+    @property
+    def default_joint_state(self) -> JointState:
+        """Default joint state from the bound ``RetargetConfig`` defaults."""
+        return JointState.from_position(
+            np.ascontiguousarray(self._native.default_positions(), dtype=np.float32),
+            joint_names=self.joint_names,
+        )
+
+    @property
+    def num_dof(self) -> int:
+        """Deprecated alias for ``action_dim``."""
+        return self.action_dim
+
+    @property
+    def config(self) -> MotionRetargeterCfg:
+        """Configuration passed to the constructor."""
+        return self._config
+
+    def reset(self) -> None:
+        """Clear the recorded previous output and the native retargeter state."""
+        self._native.reset()
+        self._prev_solution = None
+
+    def solve_frame(self, goal_tool_poses: GoalToolPose) -> RetargetResult:
+        """Solve one frame with the axis-mapping path and return ``[B, D]`` joints."""
+        if not isinstance(goal_tool_poses, GoalToolPose):
+            raise value_error(
+                "MotionRetargeter.solve_frame",
+                f"expected a GoalToolPose, got {type(goal_tool_poses).__name__}",
+            )
+        frames, position, quaternion = self._check_tool_frames(
+            list(goal_tool_poses.tool_frames),
+            goal_tool_poses.position,
+            goal_tool_poses.quaternion,
+            "MotionRetargeter.solve_frame",
+        )
+        raw = self._native.solve_frame(frames, position, quaternion)
+        joint_position = np.ascontiguousarray(raw, dtype=np.float32)
+        joint_state = JointState.from_position(
+            joint_position, joint_names=self.joint_names
+        )
+        self._prev_solution = joint_position.copy()
+        return RetargetResult(joint_state=joint_state)
+
+    def solve_sequence(self, tool_poses: SequenceGoalToolPose) -> RetargetResult:
+        """Solve a time-first sequence to ``[num_envs, num_frames, num_dof]`` joints."""
+        if not isinstance(tool_poses, SequenceGoalToolPose):
+            raise value_error(
+                "MotionRetargeter.solve_sequence",
+                f"expected a SequenceGoalToolPose, got {type(tool_poses).__name__}",
+            )
+        self.reset()
+        frames, position, quaternion = self._check_tool_frames(
+            list(tool_poses.tool_frames),
+            tool_poses.position,
+            tool_poses.quaternion,
+            "MotionRetargeter.solve_sequence",
+        )
+        raw = self._native.solve_sequence(frames, position, quaternion)
+        joint_position = np.ascontiguousarray(raw, dtype=np.float32)
+        joint_state = JointState.from_position(
+            joint_position, joint_names=self.joint_names
+        )
+        if joint_position.ndim == 3 and joint_position.shape[1] > 0:
+            self._prev_solution = joint_position[:, -1, :].copy()
+        return RetargetResult(joint_state=joint_state)
