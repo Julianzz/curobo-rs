@@ -19,6 +19,7 @@ name = "curobo_py"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+curobo-calibration.workspace = true
 curobo-collision.workspace = true
 curobo-core.workspace = true
 curobo-cost.workspace = true

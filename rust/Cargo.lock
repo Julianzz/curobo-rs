@@ -1592,6 +1592,7 @@ dependencies = [
 name = "curobo-py"
 version = "0.1.0"
 dependencies = [
+ "curobo-calibration",
  "curobo-collision",
  "curobo-core",
  "curobo-cost",
