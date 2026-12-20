@@ -933,7 +933,7 @@
    "rust_config": "MotionPlannerConfig",
    "rust_crate": "curobo-motion",
    "rust_path": "rust/crates/curobo-motion/src/planner.rs",
-   "rust_field_count": 14,
+   "rust_field_count": 16,
    "rust_fields": [
     "trajopt",
     "max_attempts",
@@ -948,7 +948,9 @@
     "graph_sampler_seed",
     "edge_validation_steps",
     "collision_margin",
-    "return_seeds"
+    "return_seeds",
+    "native_horizon",
+    "waypoint_padding"
    ],
    "todo": "T10",
    "notes": "T5 mapping: 43 create params vs 14 MotionPlannerConfig fields. MAPPED entries bind to existing fields/types; NEW_RUST_FIELD entries are RUST_MISSING and the owning todo adds them.",
@@ -2151,7 +2153,7 @@
    "rust_config": "MpcConfig",
    "rust_crate": "curobo-solver",
    "rust_path": "rust/crates/curobo-solver/src/mpc.rs",
-   "rust_field_count": 8,
+   "rust_field_count": 10,
    "rust_fields": [
     "horizon",
     "iterations",
@@ -2160,7 +2162,9 @@
     "goal_weight",
     "velocity_weight",
     "acceleration_weight",
-    "cost_limit"
+    "cost_limit",
+    "scene_collision_weight",
+    "self_collision_weight"
    ],
    "todo": "T10",
    "notes": "MPCSolverCfg.create: 36 explicit named parameters + **kwargs (37 T1 parameter entries) vs 8 MpcConfig fields; **kwargs accepts only documented MPCSolverCfg dataclass fields, unknown keys raise TypeError.",
