@@ -23,6 +23,8 @@ mod optim_adapters;
 #[cfg(feature = "python")]
 mod perception_mapper;
 #[cfg(feature = "python")]
+mod perception_pose;
+#[cfg(feature = "python")]
 mod perception_types;
 #[cfg(feature = "python")]
 mod planner;
@@ -46,6 +48,8 @@ mod sphere_fit;
 mod thin_modules;
 #[cfg(feature = "python")]
 mod timeopt;
+#[cfg(feature = "python")]
+mod trajopt_solver;
 #[cfg(feature = "python")]
 mod viewer;
 
@@ -72,6 +76,8 @@ mod _native {
     use super::optim_adapters::{ScipyOptimizer, TorchOptimizer};
     #[pymodule_export]
     use super::perception_mapper::PerceptionMapper;
+    #[pymodule_export]
+    use super::perception_pose::PerceptionPoseDetector;
     #[pymodule_export]
     use super::perception_types::{
         PerceptionDepthFilter, PerceptionRobotMesh, PerceptionRobotModel, PerceptionRobotSegmenter,
@@ -103,6 +109,8 @@ mod _native {
     };
     #[pymodule_export]
     use super::timeopt::TrajectoryTimeOpt;
+    #[pymodule_export]
+    use super::trajopt_solver::NativeTrajOptSolver;
     #[pymodule_export]
     use super::version;
     #[pymodule_export]
