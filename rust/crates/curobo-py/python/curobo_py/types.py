@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import math
+import os
+from dataclasses import InitVar, dataclass, field
+from enum import Enum, IntEnum
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -22,7 +25,7 @@ from ._compat import (
     require_torch,
     same_device,
 )
-from ._errors import not_implemented_error, value_error
+from ._errors import not_implemented_error, runtime_error, value_error
 
 __all__ = [
     "JointState",
@@ -30,7 +33,19 @@ __all__ = [
     "Pose",
     "ToolPose",
     "GoalToolPose",
+    "ToolRelativeTransformTarget",
+    "ToolRelativeTransformCriteria",
+    "ToolVelocityLimitCriteria",
+    "ToolPoseCriteria",
+    "PoseErrorFrame",
+    "CameraObservation",
+    "LidarObservation",
+    "ContentPath",
     "DeviceCfg",
+    "SplineLayout",
+    "SplineTrajectory",
+    "UniformTiming",
+    "TimeOptTiming",
 ]
 
 
@@ -3551,3 +3566,2774 @@ class JointState:
             ),
             control_space=self.control_space,
         )
+
+
+# ---------------------------------------------------------------------------
+# Criteria, observation, spline and content types (T8)
+# ---------------------------------------------------------------------------
+
+_PROJECTOR_ATOL = 1.0e-5
+_AXIS_DIRECTIONS: Dict[str, Tuple[float, float, float]] = {
+    "x": (1.0, 0.0, 0.0),
+    "y": (0.0, 1.0, 0.0),
+    "z": (0.0, 0.0, 1.0),
+}
+
+
+def _torch_array_to_numpy(value: Any, name: str) -> np.ndarray:
+    """Read a loaded torch tensor as a numpy array after stage-1 policy checks."""
+    if bool(getattr(value, "requires_grad", False)):
+        raise not_implemented_error(
+            name,
+            "torch tensors with requires_grad=True are not supported; autograd is not "
+            "implemented and gradients are never silently detached",
+        )
+    device = getattr(value, "device", None)
+    if device is not None:
+        label = device if isinstance(device, str) else getattr(device, "type", device)
+        kind = str(label).strip().lower().partition(":")[0]
+        if kind != "cpu":
+            raise runtime_error(
+                name,
+                f"torch tensor is on device '{label}', but stage 1 only supports CPU torch "
+                "tensors; refusing any implicit transfer or CPU fallback",
+            )
+    detached = _detach_array(value)
+    numpy_method = getattr(detached, "numpy", None)
+    if callable(numpy_method):
+        try:
+            array = np.asarray(numpy_method())
+        except (TypeError, RuntimeError) as exc:
+            raise value_error(name, f"could not read torch tensor data: {exc}") from exc
+    else:
+        array = np.asarray(detached)
+    dtype = getattr(value, "dtype", None)
+    dtype_name = getattr(dtype, "name", None)
+    if array.dtype.kind == "f" and isinstance(dtype_name, str):
+        normalize_dtype(dtype_name, context=name)
+    return array
+
+
+def _cfg_array(
+    values: Any, name: str, cfg: DeviceCfg, *, int32: bool = False
+) -> Any:
+    """Store a validated numpy value on the configured stage-1 backend."""
+    if cfg.tensor_backend == "numpy":
+        if int32:
+            return np.asarray(values, dtype=np.int32)
+        return np.array(values, dtype=np.float32, order="C", copy=True)
+    if int32:
+        torch = require_torch(name)
+        from_numpy = getattr(torch, "from_numpy", None)
+        array = np.ascontiguousarray(values, dtype=np.int32)
+        if callable(from_numpy):
+            try:
+                return from_numpy(array)
+            except (TypeError, RuntimeError) as exc:
+                raise value_error(name, f"could not build torch tensor: {exc}") from exc
+        as_tensor = getattr(torch, "as_tensor", None)
+        if callable(as_tensor):
+            return as_tensor(array)
+        raise value_error(name, "loaded torch module does not expose from_numpy")
+    return as_torch(
+        np.array(values, dtype=np.float32, order="C", copy=True),
+        device=cfg.device,
+        dtype=cfg.dtype,
+        name=name,
+    )
+
+
+def _as_float_array(value: Any, shape: Tuple[int, ...], name: str) -> np.ndarray:
+    array = as_numpy(value, name=name)
+    if array.shape != shape:
+        raise value_error(name, f"{name} must have shape {shape}, got {array.shape}")
+    return np.array(array, dtype=np.float32, order="C", copy=True)
+
+
+def _as_projector_array(value: Any, name: str) -> np.ndarray:
+    array = _as_float_array(value, (3, 3), name)
+    if not np.allclose(array, array.T, atol=_PROJECTOR_ATOL, rtol=0.0):
+        raise value_error(name, f"{name} must be symmetric")
+    if not np.allclose(array @ array, array, atol=_PROJECTOR_ATOL, rtol=0.0):
+        raise value_error(name, f"{name} must be idempotent")
+    return array
+
+
+def _as_axis_scale_array(value: Any, name: str) -> np.ndarray:
+    array = _as_float_array(value, (3,), name)
+    if not bool(np.all(array > 0.0)):
+        raise value_error(name, f"{name} must contain strictly positive values")
+    return array
+
+
+def _as_tolerance_array(value: Any, name: str) -> np.ndarray:
+    array = _as_float_array(value, (2,), name)
+    if not bool(np.all(array >= 0.0)):
+        raise value_error(name, f"{name} must contain nonnegative values")
+    return array
+
+
+def _as_flag_array(value: Any, name: str) -> np.ndarray:
+    if isinstance(value, (bool, np.bool_)):
+        array = np.asarray(1.0 if bool(value) else 0.0, dtype=np.float32)
+    else:
+        raw = (
+            _torch_array_to_numpy(value, name)
+            if _is_torch_array(value)
+            else np.asarray(value)
+        )
+        if raw.dtype.kind == "b":
+            raw = raw.astype(np.float32)
+        array = as_numpy(raw, name=name)
+    if array.size != 1:
+        raise value_error(name, f"{name} must be a boolean or a zero/one scalar")
+    array = np.asarray(array, dtype=np.float32).reshape(())
+    if not bool((array == 0.0) | (array == 1.0)):
+        raise value_error(name, f"{name} must be a boolean or a zero/one scalar")
+    return array
+
+
+def _as_nonnegative_scalar_array(value: Any, name: str) -> np.ndarray:
+    if isinstance(value, (bool, np.bool_)):
+        array = np.asarray(1.0 if bool(value) else 0.0, dtype=np.float32)
+    else:
+        if _is_torch_array(value):
+            raw = _torch_array_to_numpy(value, name)
+        else:
+            try:
+                raw = np.asarray(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise value_error(
+                    name, f"could not convert {name} to a scalar: {exc}"
+                ) from exc
+        if raw.dtype.kind not in ("i", "u", "f", "b"):
+            raise value_error(
+                name, f"{name} must be a real numeric scalar, got dtype {raw.dtype}"
+            )
+        array = as_numpy(raw, name=name)
+    if array.size != 1:
+        raise value_error(name, f"{name} must be a scalar, got shape {array.shape}")
+    array = np.asarray(array, dtype=np.float32).reshape(())
+    if not bool(np.isfinite(array)):
+        raise value_error(name, f"{name} must be finite")
+    if float(array) < 0.0:
+        raise value_error(name, f"{name} must be nonnegative")
+    return array
+
+
+def _tensor_scalar_item(value: Any, name: str) -> Any:
+    if _is_torch_array(value):
+        raw = _torch_array_to_numpy(value, name)
+        if raw.size != 1:
+            raise value_error(name, f"{name} must be a scalar, got shape {raw.shape}")
+        return raw.reshape(()).item()
+    if isinstance(value, np.ndarray):
+        if value.size != 1:
+            raise value_error(name, f"{name} must be a scalar, got shape {value.shape}")
+        return value.reshape(()).item()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _as_error_frame_value(value: Any, name: str = "error_frame") -> "PoseErrorFrame":
+    if _is_torch_array(value) or isinstance(value, np.ndarray):
+        value = _tensor_scalar_item(value, name)
+    if isinstance(value, PoseErrorFrame):
+        return value
+    if isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)):
+        try:
+            return PoseErrorFrame(int(value))
+        except ValueError as exc:
+            raise value_error(
+                name, f"error_frame must be WORLD or GOAL, got {value}"
+            ) from exc
+    raise value_error(name, f"error_frame must be a PoseErrorFrame or int, got {value}")
+
+
+def _legacy_bool_to_error_frame(value: Any) -> "PoseErrorFrame":
+    if _is_torch_array(value) or isinstance(value, np.ndarray):
+        raw = (
+            _torch_array_to_numpy(value, "project_distance_to_goal")
+            if _is_torch_array(value)
+            else value
+        )
+        if raw.size != 1:
+            raise value_error(
+                "project_distance_to_goal",
+                "project_distance_to_goal must be a bool or a scalar tensor, "
+                f"got shape {raw.shape}",
+            )
+        value = raw.reshape(()).item()
+    if isinstance(value, (bool, np.bool_)):
+        return PoseErrorFrame.GOAL if bool(value) else PoseErrorFrame.WORLD
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        numeric = float(value)
+        if numeric in (0.0, 1.0):
+            return PoseErrorFrame.GOAL if int(numeric) == 1 else PoseErrorFrame.WORLD
+    raise value_error(
+        "project_distance_to_goal",
+        f"project_distance_to_goal must be boolean, got {value}",
+    )
+
+
+def _direction_to_projector_array(direction: Any, name: str) -> np.ndarray:
+    if isinstance(direction, str):
+        if direction not in _AXIS_DIRECTIONS:
+            raise value_error(
+                name,
+                f"Invalid {name}: {direction}, must be one of {tuple(_AXIS_DIRECTIONS)}",
+            )
+        direction = _AXIS_DIRECTIONS[direction]
+    direction_tensor = _as_float_array(direction, (3,), name)
+    norm = float(np.sqrt(np.sum(direction_tensor * direction_tensor)))
+    if not norm > 1.0e-8:
+        raise value_error(name, f"{name} must be nonzero")
+    unit = (direction_tensor / np.float32(norm)).astype(np.float32)
+    identity = np.eye(3, dtype=np.float32)
+    return (identity - np.outer(unit, unit)).astype(np.float32)
+
+
+def _axis_factor_to_projector_and_scale(
+    factor: Any, name: str
+) -> Tuple[np.ndarray, np.ndarray]:
+    factor_tensor = _as_float_array(factor, (3,), name)
+    if not bool(np.all(factor_tensor >= 0.0)):
+        raise value_error(name, f"{name} must contain nonnegative values")
+    enabled = factor_tensor != 0.0
+    projector = np.diag(enabled.astype(np.float32))
+    scale = np.where(
+        enabled, np.abs(factor_tensor), np.float32(1.0)
+    ).astype(np.float32)
+    return projector, scale
+
+
+def _legacy_factor_to_projectors_and_scales(
+    factor: Any, name: str
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    factor_tensor = _as_float_array(factor, (6,), name)
+    if not bool(np.all(factor_tensor >= 0.0)):
+        raise value_error(name, f"{name} must contain nonnegative values")
+    position_projector, position_scale = _axis_factor_to_projector_and_scale(
+        factor_tensor[:3], name
+    )
+    rotation_projector, rotation_scale = _axis_factor_to_projector_and_scale(
+        factor_tensor[3:], name
+    )
+    return position_projector, rotation_projector, position_scale, rotation_scale
+
+
+def _scaled_factor_array(factor: Any, scale: Any, name: str) -> np.ndarray:
+    if isinstance(scale, (bool, np.bool_)) or not isinstance(
+        scale, (int, float, np.integer, np.floating)
+    ):
+        raise value_error(name, f"{name} must be finite and nonnegative, got {scale}")
+    if not math.isfinite(float(scale)) or float(scale) < 0.0:
+        raise value_error(name, f"{name} must be finite and nonnegative, got {scale}")
+    factor_tensor = _as_float_array(factor, (3,), name)
+    return (factor_tensor * np.float32(scale)).astype(np.float32)
+
+
+def _criteria_store(
+    value: Any,
+    name: str,
+    default: np.ndarray,
+    validator: Any,
+    cfg: DeviceCfg,
+) -> Any:
+    array = default if value is None else validator(value, name)
+    return _cfg_array(array, name, cfg)
+
+
+class PoseErrorFrame(IntEnum):
+    """Coordinate frame in which pose errors and their projectors are expressed."""
+
+    WORLD = 0
+    GOAL = 1
+
+
+@dataclass
+class ToolPoseCriteria:
+    """Projectors, scales, and tolerances for one tool-pose residual."""
+
+    terminal_position_projector: Optional[Any] = None
+    terminal_rotation_projector: Optional[Any] = None
+    path_position_projector: Optional[Any] = None
+    path_rotation_projector: Optional[Any] = None
+
+    terminal_position_axis_scale: Optional[Any] = None
+    terminal_rotation_axis_scale: Optional[Any] = None
+    path_position_axis_scale: Optional[Any] = None
+    path_rotation_axis_scale: Optional[Any] = None
+
+    terminal_tolerance: Optional[Any] = None
+    path_tolerance: Optional[Any] = None
+    enforce_path_tolerance: Any = field(default=False, kw_only=True)
+    enforce_terminal_tolerance: Any = field(default=False, kw_only=True)
+    error_frame: Optional[Any] = None
+
+    device_cfg: DeviceCfg = DeviceCfg()
+
+    terminal_pose_axes_weight_factor: InitVar[Optional[Any]] = None
+    non_terminal_pose_axes_weight_factor: InitVar[Optional[Any]] = None
+    terminal_pose_convergence_tolerance: InitVar[Optional[Any]] = None
+    non_terminal_pose_convergence_tolerance: InitVar[Optional[Any]] = None
+    project_distance_to_goal: InitVar[Optional[Any]] = None
+
+    _TENSOR_FIELD_NAMES: ClassVar[Tuple[str, ...]] = (
+        "terminal_position_projector",
+        "terminal_rotation_projector",
+        "path_position_projector",
+        "path_rotation_projector",
+        "terminal_position_axis_scale",
+        "terminal_rotation_axis_scale",
+        "path_position_axis_scale",
+        "path_rotation_axis_scale",
+        "terminal_tolerance",
+        "path_tolerance",
+        "enforce_path_tolerance",
+        "enforce_terminal_tolerance",
+        "error_frame",
+    )
+
+    def __post_init__(
+        self,
+        terminal_pose_axes_weight_factor: Optional[Any],
+        non_terminal_pose_axes_weight_factor: Optional[Any],
+        terminal_pose_convergence_tolerance: Optional[Any],
+        non_terminal_pose_convergence_tolerance: Optional[Any],
+        project_distance_to_goal: Optional[Any],
+    ) -> None:
+        cfg = _require_device_cfg(self.device_cfg, "ToolPoseCriteria.device_cfg")
+
+        terminal_fields = (
+            self.terminal_position_projector,
+            self.terminal_rotation_projector,
+            self.terminal_position_axis_scale,
+            self.terminal_rotation_axis_scale,
+        )
+        if terminal_pose_axes_weight_factor is not None:
+            if any(value is not None for value in terminal_fields):
+                raise value_error(
+                    "ToolPoseCriteria",
+                    "terminal_pose_axes_weight_factor cannot be combined with canonical "
+                    "terminal projector or axis-scale fields",
+                )
+            (
+                self.terminal_position_projector,
+                self.terminal_rotation_projector,
+                self.terminal_position_axis_scale,
+                self.terminal_rotation_axis_scale,
+            ) = _legacy_factor_to_projectors_and_scales(
+                terminal_pose_axes_weight_factor, "terminal_pose_axes_weight_factor"
+            )
+
+        path_fields = (
+            self.path_position_projector,
+            self.path_rotation_projector,
+            self.path_position_axis_scale,
+            self.path_rotation_axis_scale,
+        )
+        if non_terminal_pose_axes_weight_factor is not None:
+            if any(value is not None for value in path_fields):
+                raise value_error(
+                    "ToolPoseCriteria",
+                    "non_terminal_pose_axes_weight_factor cannot be combined with canonical "
+                    "path projector or axis-scale fields",
+                )
+            (
+                self.path_position_projector,
+                self.path_rotation_projector,
+                self.path_position_axis_scale,
+                self.path_rotation_axis_scale,
+            ) = _legacy_factor_to_projectors_and_scales(
+                non_terminal_pose_axes_weight_factor,
+                "non_terminal_pose_axes_weight_factor",
+            )
+
+        if terminal_pose_convergence_tolerance is not None:
+            if self.terminal_tolerance is not None:
+                raise value_error(
+                    "ToolPoseCriteria",
+                    "terminal_pose_convergence_tolerance cannot be combined with "
+                    "terminal_tolerance",
+                )
+            self.terminal_tolerance = terminal_pose_convergence_tolerance
+        if non_terminal_pose_convergence_tolerance is not None:
+            if self.path_tolerance is not None:
+                raise value_error(
+                    "ToolPoseCriteria",
+                    "non_terminal_pose_convergence_tolerance cannot be combined with "
+                    "path_tolerance",
+                )
+            self.path_tolerance = non_terminal_pose_convergence_tolerance
+        if project_distance_to_goal is not None:
+            if self.error_frame is not None:
+                raise value_error(
+                    "ToolPoseCriteria",
+                    "project_distance_to_goal cannot be combined with error_frame",
+                )
+            self.error_frame = _legacy_bool_to_error_frame(project_distance_to_goal)
+
+        self.terminal_position_projector = _criteria_store(
+            self.terminal_position_projector,
+            "terminal_position_projector",
+            np.eye(3, dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.terminal_rotation_projector = _criteria_store(
+            self.terminal_rotation_projector,
+            "terminal_rotation_projector",
+            np.eye(3, dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.path_position_projector = _criteria_store(
+            self.path_position_projector,
+            "path_position_projector",
+            np.zeros((3, 3), dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.path_rotation_projector = _criteria_store(
+            self.path_rotation_projector,
+            "path_rotation_projector",
+            np.zeros((3, 3), dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.terminal_position_axis_scale = _criteria_store(
+            self.terminal_position_axis_scale,
+            "terminal_position_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.terminal_rotation_axis_scale = _criteria_store(
+            self.terminal_rotation_axis_scale,
+            "terminal_rotation_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.path_position_axis_scale = _criteria_store(
+            self.path_position_axis_scale,
+            "path_position_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.path_rotation_axis_scale = _criteria_store(
+            self.path_rotation_axis_scale,
+            "path_rotation_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.terminal_tolerance = _criteria_store(
+            self.terminal_tolerance,
+            "terminal_tolerance",
+            np.zeros(2, dtype=np.float32),
+            _as_tolerance_array,
+            cfg,
+        )
+        self.path_tolerance = _criteria_store(
+            self.path_tolerance,
+            "path_tolerance",
+            np.zeros(2, dtype=np.float32),
+            _as_tolerance_array,
+            cfg,
+        )
+        self.enforce_path_tolerance = _cfg_array(
+            _as_flag_array(self.enforce_path_tolerance, "enforce_path_tolerance"),
+            "enforce_path_tolerance",
+            cfg,
+        )
+        self.enforce_terminal_tolerance = _cfg_array(
+            _as_flag_array(self.enforce_terminal_tolerance, "enforce_terminal_tolerance"),
+            "enforce_terminal_tolerance",
+            cfg,
+        )
+        frame = _as_error_frame_value(
+            PoseErrorFrame.WORLD if self.error_frame is None else self.error_frame,
+            "error_frame",
+        )
+        self.error_frame = _cfg_array(
+            np.asarray(int(frame), dtype=np.int32), "error_frame", cfg, int32=True
+        )
+
+    @classmethod
+    def tensor_field_names(cls) -> Tuple[str, ...]:
+        """Return canonical tensor fields in their stable copy order."""
+        return cls._TENSOR_FIELD_NAMES
+
+    def clone(self) -> "ToolPoseCriteria":
+        """Return an independent criteria value with the same canonical tensors."""
+        values = {
+            name: _clone_array(getattr(self, name)) for name in self.tensor_field_names()
+        }
+        return ToolPoseCriteria(device_cfg=self.device_cfg, **values)
+
+    def to(self, device_cfg: DeviceCfg) -> "ToolPoseCriteria":
+        """Return criteria on ``device_cfg``, preserving this object when already aligned."""
+        cfg = _require_device_cfg(device_cfg, "ToolPoseCriteria.to")
+        if self.device_cfg == cfg:
+            return self
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolPoseCriteria(device_cfg=cfg, **values)
+
+    def to_numpy(self) -> "ToolPoseCriteria":
+        """Return criteria with every canonical tensor stored as numpy."""
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolPoseCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "numpy"),
+            **values,
+        )
+
+    def to_torch(self) -> "ToolPoseCriteria":
+        """Return criteria with every canonical tensor stored as torch."""
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolPoseCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "torch"),
+            **values,
+        )
+
+    def copy_(self, other: "ToolPoseCriteria") -> "ToolPoseCriteria":
+        """Copy canonical values without changing any tensor address."""
+        if not isinstance(other, ToolPoseCriteria):
+            raise value_error("ToolPoseCriteria.copy_", "other must be a ToolPoseCriteria")
+        if self.device_cfg != other.device_cfg:
+            raise value_error(
+                "ToolPoseCriteria.copy_",
+                f"device_cfg mismatch: {self.device_cfg} != {other.device_cfg}",
+            )
+        for name in self.tensor_field_names():
+            _copy_into(
+                getattr(self, name),
+                getattr(other, name),
+                f"ToolPoseCriteria.{name}",
+            )
+        return self
+
+    def copy_path_constraint_(self, other: "ToolPoseCriteria") -> "ToolPoseCriteria":
+        """Copy ``other`` path fields into both fixed-address evaluation slots."""
+        if not isinstance(other, ToolPoseCriteria):
+            raise value_error(
+                "ToolPoseCriteria.copy_path_constraint_",
+                "other must be a ToolPoseCriteria",
+            )
+        if self.device_cfg != other.device_cfg:
+            raise value_error(
+                "ToolPoseCriteria.copy_path_constraint_",
+                f"device_cfg mismatch: {self.device_cfg} != {other.device_cfg}",
+            )
+        for terminal_name, path_name in (
+            ("terminal_position_projector", "path_position_projector"),
+            ("terminal_rotation_projector", "path_rotation_projector"),
+            ("terminal_position_axis_scale", "path_position_axis_scale"),
+            ("terminal_rotation_axis_scale", "path_rotation_axis_scale"),
+            ("terminal_tolerance", "path_tolerance"),
+            ("enforce_terminal_tolerance", "enforce_path_tolerance"),
+        ):
+            source = getattr(other, path_name)
+            _copy_into(
+                getattr(self, terminal_name),
+                source,
+                f"ToolPoseCriteria.{terminal_name}",
+            )
+            _copy_into(getattr(self, path_name), source, f"ToolPoseCriteria.{path_name}")
+        _copy_into(
+            self.error_frame, other.error_frame, "ToolPoseCriteria.error_frame"
+        )
+        return self
+
+    def as_path_constraint(self) -> "ToolPoseCriteria":
+        """Copy path criteria into terminal fields for horizon-one evaluation."""
+        return ToolPoseCriteria(
+            terminal_position_projector=self.path_position_projector,
+            terminal_rotation_projector=self.path_rotation_projector,
+            path_position_projector=self.path_position_projector,
+            path_rotation_projector=self.path_rotation_projector,
+            terminal_position_axis_scale=self.path_position_axis_scale,
+            terminal_rotation_axis_scale=self.path_rotation_axis_scale,
+            path_position_axis_scale=self.path_position_axis_scale,
+            path_rotation_axis_scale=self.path_rotation_axis_scale,
+            terminal_tolerance=self.path_tolerance,
+            path_tolerance=self.path_tolerance,
+            enforce_path_tolerance=self.enforce_path_tolerance,
+            enforce_terminal_tolerance=self.enforce_path_tolerance,
+            error_frame=self.error_frame,
+            device_cfg=self.device_cfg,
+        )
+
+    @staticmethod
+    def track_position(
+        xyz: Any = (1.0, 1.0, 1.0),
+        *,
+        error_frame: Any = PoseErrorFrame.WORLD,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolPoseCriteria":
+        """Track position at every state while leaving orientation unconstrained."""
+        position_projector, position_scale = _axis_factor_to_projector_and_scale(
+            xyz, "xyz"
+        )
+        zero = np.zeros((3, 3), dtype=np.float32)
+        return ToolPoseCriteria(
+            terminal_position_projector=position_projector,
+            terminal_rotation_projector=zero,
+            path_position_projector=position_projector,
+            path_rotation_projector=zero,
+            terminal_position_axis_scale=position_scale,
+            path_position_axis_scale=position_scale,
+            error_frame=error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def track_orientation(
+        rpy: Any = (0.001, 0.001, 0.001),
+        non_terminal_scale: float = 1.0,
+        *,
+        error_frame: Any = PoseErrorFrame.WORLD,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolPoseCriteria":
+        """Track orientation at every state while leaving position unconstrained."""
+        terminal_projector, terminal_scale = _axis_factor_to_projector_and_scale(
+            rpy, "rpy"
+        )
+        path_projector, path_scale = _axis_factor_to_projector_and_scale(
+            _scaled_factor_array(rpy, non_terminal_scale, "non_terminal_scale"),
+            "rpy",
+        )
+        zero = np.zeros((3, 3), dtype=np.float32)
+        return ToolPoseCriteria(
+            terminal_position_projector=zero,
+            terminal_rotation_projector=terminal_projector,
+            path_position_projector=zero,
+            path_rotation_projector=path_projector,
+            terminal_rotation_axis_scale=terminal_scale,
+            path_rotation_axis_scale=path_scale,
+            error_frame=error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def track_pose(
+        xyz: Any = (1.0, 1.0, 1.0),
+        rpy: Any = (1.0, 1.0, 1.0),
+        non_terminal_scale: float = 0.1,
+        *,
+        error_frame: Any = PoseErrorFrame.WORLD,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolPoseCriteria":
+        """Track position and orientation with independently scaled residual axes."""
+        terminal_position_projector, terminal_position_scale = (
+            _axis_factor_to_projector_and_scale(xyz, "xyz")
+        )
+        terminal_rotation_projector, terminal_rotation_scale = (
+            _axis_factor_to_projector_and_scale(rpy, "rpy")
+        )
+        path_position_projector, path_position_scale = (
+            _axis_factor_to_projector_and_scale(
+                _scaled_factor_array(xyz, non_terminal_scale, "non_terminal_scale"),
+                "xyz",
+            )
+        )
+        path_rotation_projector, path_rotation_scale = (
+            _axis_factor_to_projector_and_scale(
+                _scaled_factor_array(rpy, non_terminal_scale, "non_terminal_scale"),
+                "rpy",
+            )
+        )
+        return ToolPoseCriteria(
+            terminal_position_projector=terminal_position_projector,
+            terminal_rotation_projector=terminal_rotation_projector,
+            path_position_projector=path_position_projector,
+            path_rotation_projector=path_rotation_projector,
+            terminal_position_axis_scale=terminal_position_scale,
+            terminal_rotation_axis_scale=terminal_rotation_scale,
+            path_position_axis_scale=path_position_scale,
+            path_rotation_axis_scale=path_rotation_scale,
+            error_frame=error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def track_position_and_orientation(
+        xyz: Any = (1.0, 1.0, 1.0),
+        rpy: Any = (1.0, 1.0, 1.0),
+        non_terminal_scale: float = 0.1,
+        *,
+        error_frame: Any = PoseErrorFrame.WORLD,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolPoseCriteria":
+        """Compatibility alias for :meth:`track_pose`."""
+        return ToolPoseCriteria.track_pose(
+            xyz=xyz,
+            rpy=rpy,
+            non_terminal_scale=non_terminal_scale,
+            error_frame=error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def linear_motion(
+        axis: Optional[Any] = None,
+        non_terminal_scale: float = 1.0,
+        project_distance_to_goal: Optional[Any] = None,
+        *,
+        direction: Optional[Any] = None,
+        rotation_axis: Optional[Any] = None,
+        error_frame: Optional[Any] = None,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolPoseCriteria":
+        """Constrain path position to a line with optional free axial rotation."""
+        if axis is not None and direction is not None:
+            raise value_error(
+                "ToolPoseCriteria.linear_motion",
+                "axis and direction cannot both be provided",
+            )
+        uses_axis_compatibility = direction is None and (
+            axis is None or isinstance(axis, str)
+        )
+        if direction is None:
+            if axis is None:
+                direction = (0.0, 0.0, 1.0)
+            elif isinstance(axis, str):
+                if axis not in _AXIS_DIRECTIONS:
+                    raise value_error(
+                        "ToolPoseCriteria.linear_motion",
+                        f"Invalid axis: {axis}, must be 'x', 'y', or 'z'",
+                    )
+                direction = _AXIS_DIRECTIONS[axis]
+            else:
+                direction = axis
+        if project_distance_to_goal is not None and error_frame is not None:
+            raise value_error(
+                "ToolPoseCriteria.linear_motion",
+                "project_distance_to_goal and error_frame cannot both be provided",
+            )
+        if project_distance_to_goal is not None:
+            selected_error_frame: Any = _legacy_bool_to_error_frame(
+                project_distance_to_goal
+            )
+        elif error_frame is not None:
+            selected_error_frame = error_frame
+        elif uses_axis_compatibility:
+            selected_error_frame = PoseErrorFrame.GOAL
+        else:
+            selected_error_frame = PoseErrorFrame.WORLD
+        identity = np.eye(3, dtype=np.float32)
+        path_position_projector = _direction_to_projector_array(direction, "direction")
+        path_rotation_projector = (
+            identity
+            if rotation_axis is None
+            else _direction_to_projector_array(rotation_axis, "rotation_axis")
+        )
+        if isinstance(non_terminal_scale, (bool, np.bool_)) or not isinstance(
+            non_terminal_scale, (int, float, np.integer, np.floating)
+        ):
+            raise value_error(
+                "ToolPoseCriteria.linear_motion",
+                "non_terminal_scale must be finite and nonnegative, "
+                f"got {non_terminal_scale}",
+            )
+        if not math.isfinite(float(non_terminal_scale)) or float(non_terminal_scale) < 0.0:
+            raise value_error(
+                "ToolPoseCriteria.linear_motion",
+                "non_terminal_scale must be finite and nonnegative, "
+                f"got {non_terminal_scale}",
+            )
+        if float(non_terminal_scale) == 0.0:
+            path_position_projector = np.zeros_like(identity)
+            path_rotation_projector = np.zeros_like(identity)
+            path_scale = np.ones(3, dtype=np.float32)
+        else:
+            path_scale = np.full((3,), non_terminal_scale, dtype=np.float32)
+        return ToolPoseCriteria(
+            terminal_position_projector=identity,
+            terminal_rotation_projector=identity,
+            path_position_projector=path_position_projector,
+            path_rotation_projector=path_rotation_projector,
+            path_position_axis_scale=path_scale,
+            path_rotation_axis_scale=path_scale,
+            error_frame=selected_error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def disabled(*, device_cfg: DeviceCfg = DeviceCfg()) -> "ToolPoseCriteria":
+        """Disable terminal and path pose residuals while retaining valid scales."""
+        zero = np.zeros((3, 3), dtype=np.float32)
+        return ToolPoseCriteria(
+            terminal_position_projector=zero,
+            terminal_rotation_projector=zero,
+            path_position_projector=zero,
+            path_rotation_projector=zero,
+            device_cfg=device_cfg,
+        )
+
+
+@dataclass
+class ToolRelativeTransformTarget:
+    """Target transforms from one moving reference tool frame to each tool."""
+
+    reference_tool_frame: str
+    tool_frames: List[str]
+    position: Any
+    quaternion: Any
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reference_tool_frame, str) or not self.reference_tool_frame:
+            raise value_error(
+                "ToolRelativeTransformTarget.reference_tool_frame",
+                f"expected a non-empty string, got {self.reference_tool_frame!r}",
+            )
+        tool_frames = _validate_tool_frames(
+            self.tool_frames, "ToolRelativeTransformTarget.tool_frames"
+        )
+        position = as_numpy(
+            self.position, name="ToolRelativeTransformTarget.position"
+        )
+        quaternion = as_numpy(
+            self.quaternion, name="ToolRelativeTransformTarget.quaternion"
+        )
+        if position.ndim != 3:
+            raise value_error(
+                "ToolRelativeTransformTarget.position",
+                "ToolRelativeTransformTarget position must be 3D "
+                "[num_target_groups, num_tool_frames, 3], "
+                f"got {position.shape}",
+            )
+        if quaternion.ndim != 3:
+            raise value_error(
+                "ToolRelativeTransformTarget.quaternion",
+                "ToolRelativeTransformTarget quaternion must be 3D "
+                "[num_target_groups, num_tool_frames, 4], "
+                f"got {quaternion.shape}",
+            )
+        if position.shape[-1] != 3:
+            raise value_error(
+                "ToolRelativeTransformTarget.position",
+                "ToolRelativeTransformTarget position last dimension must be 3, "
+                f"got {position.shape[-1]}",
+            )
+        if quaternion.shape[-1] != 4:
+            raise value_error(
+                "ToolRelativeTransformTarget.quaternion",
+                "ToolRelativeTransformTarget quaternion last dimension must be 4, "
+                f"got {quaternion.shape[-1]}",
+            )
+        if position.shape[:2] != quaternion.shape[:2]:
+            raise value_error(
+                "ToolRelativeTransformTarget",
+                "ToolRelativeTransformTarget position and quaternion leading dimensions "
+                f"must match, got {position.shape[:2]} and {quaternion.shape[:2]}",
+            )
+        if position.shape[0] < 1:
+            raise value_error(
+                "ToolRelativeTransformTarget",
+                "ToolRelativeTransformTarget requires at least one target group",
+            )
+        if position.shape[1] != len(tool_frames):
+            raise value_error(
+                "ToolRelativeTransformTarget",
+                f"num_tool_frames dimension ({position.shape[1]}) does not match "
+                f"len(tool_frames) ({len(tool_frames)})",
+            )
+        if self.reference_tool_frame not in tool_frames:
+            raise value_error(
+                "ToolRelativeTransformTarget",
+                "ToolRelativeTransformTarget reference_tool_frame "
+                f"'{self.reference_tool_frame}' is not in tool_frames {tool_frames}",
+            )
+        quaternion_norm = np.sqrt(np.sum(quaternion * quaternion, axis=-1)).astype(
+            np.float32
+        )
+        eps = np.finfo(np.float32).eps
+        if bool(np.any(quaternion_norm <= eps)):
+            raise value_error(
+                "ToolRelativeTransformTarget.quaternion",
+                "ToolRelativeTransformTarget quaternion norm must be nonzero",
+            )
+        object.__setattr__(self, "tool_frames", tool_frames)
+        object.__setattr__(
+            self,
+            "position",
+            np.array(position, dtype=np.float32, order="C", copy=True),
+        )
+        object.__setattr__(
+            self,
+            "quaternion",
+            np.array(quaternion, dtype=np.float32, order="C", copy=True),
+        )
+
+    @classmethod
+    def from_tool_pose(
+        cls,
+        tool_pose: ToolPose,
+        reference_tool_frame: str,
+        horizon_index: int = 0,
+    ) -> "ToolRelativeTransformTarget":
+        """Create reference-relative targets from one FK horizon index."""
+        if not isinstance(tool_pose, ToolPose):
+            raise value_error(
+                "ToolRelativeTransformTarget.from_tool_pose",
+                "ToolRelativeTransformTarget.from_tool_pose requires a ToolPose input",
+            )
+        if isinstance(horizon_index, (bool, np.bool_)) or not isinstance(
+            horizon_index, (int, np.integer)
+        ):
+            raise value_error(
+                "ToolRelativeTransformTarget.from_tool_pose",
+                "horizon_index must be an integer",
+            )
+        horizon_index = int(horizon_index)
+        if reference_tool_frame not in tool_pose.tool_frames:
+            raise value_error(
+                "ToolRelativeTransformTarget.from_tool_pose",
+                "reference_tool_frame "
+                f"'{reference_tool_frame}' is not in tool_frames {tool_pose.tool_frames}",
+            )
+        position = _np_array(tool_pose.position, "ToolPose.position")
+        quaternion = _np_array(tool_pose.quaternion, "ToolPose.quaternion")
+        if position.shape[-1] != 3:
+            raise value_error(
+                "ToolPose.position",
+                f"ToolPose position last dimension must be 3, got {position.shape[-1]}",
+            )
+        if quaternion.shape[-1] != 4:
+            raise value_error(
+                "ToolPose.quaternion",
+                "ToolPose quaternion last dimension must be 4, "
+                f"got {quaternion.shape[-1]}",
+            )
+        if position.shape[:3] != quaternion.shape[:3]:
+            raise value_error(
+                "ToolPose",
+                "ToolPose position and quaternion leading dimensions must match, "
+                f"got {position.shape[:3]} and {quaternion.shape[:3]}",
+            )
+        if position.shape[2] != len(tool_pose.tool_frames):
+            raise value_error(
+                "ToolPose.tool_frames",
+                f"ToolPose num_links dimension ({position.shape[2]}) does not match "
+                f"len(tool_frames) ({len(tool_pose.tool_frames)})",
+            )
+        if position.shape[0] < 1:
+            raise value_error(
+                "ToolPose", "ToolPose requires at least one batch element"
+            )
+        if position.shape[1] < 1:
+            raise value_error(
+                "ToolPose", "ToolPose requires at least one horizon element"
+            )
+        if horizon_index < 0 or horizon_index >= position.shape[1]:
+            raise value_error(
+                "ToolRelativeTransformTarget.from_tool_pose",
+                f"horizon_index {horizon_index} is out of range for horizon {position.shape[1]}",
+            )
+        world_position = position[:, horizon_index]
+        world_quaternion_input = quaternion[:, horizon_index]
+        quaternion_norm = np.sqrt(
+            np.sum(world_quaternion_input * world_quaternion_input, axis=-1)
+        ).astype(np.float32)
+        if bool(np.any(quaternion_norm <= np.finfo(np.float32).eps)):
+            raise value_error(
+                "ToolPose.quaternion", "ToolPose quaternion norm must be nonzero"
+            )
+        world_quaternion = _normalize_wxyz(world_quaternion_input)
+        reference_index = tool_pose.tool_frames.index(reference_tool_frame)
+        reference_position = world_position[:, reference_index : reference_index + 1]
+        reference_quaternion = world_quaternion[:, reference_index : reference_index + 1]
+        reference_rotation = _quaternion_to_matrix(reference_quaternion[:, 0])
+        inverse_reference_rotation = np.transpose(reference_rotation, (0, 2, 1))
+        relative_position = np.einsum(
+            "bij,blj->bli",
+            inverse_reference_rotation,
+            world_position - reference_position,
+        ).astype(np.float32)
+        inverse_reference_quaternion = np.concatenate(
+            (reference_quaternion[..., :1], -reference_quaternion[..., 1:]), axis=-1
+        )
+        relative_quaternion = _quaternion_multiply(
+            np.broadcast_to(
+                inverse_reference_quaternion,
+                world_quaternion.shape,
+            ),
+            world_quaternion,
+        )
+        relative_quaternion = _normalize_wxyz(relative_quaternion)
+        return cls(
+            reference_tool_frame=reference_tool_frame,
+            tool_frames=list(tool_pose.tool_frames),
+            position=np.ascontiguousarray(relative_position, dtype=np.float32),
+            quaternion=np.ascontiguousarray(relative_quaternion, dtype=np.float32),
+        )
+
+    @property
+    def num_target_groups(self) -> int:
+        return int(self.position.shape[0])
+
+    @property
+    def num_tool_frames(self) -> int:
+        return int(self.position.shape[1])
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return tuple(int(dim) for dim in self.position.shape)
+
+    @property
+    def ndim(self) -> int:
+        return int(self.position.ndim)
+
+    @property
+    def device(self) -> Any:
+        return _array_device(self.position)
+
+    @property
+    def dtype(self) -> Any:
+        return self.position.dtype
+
+    def copy_(self, other: "ToolRelativeTransformTarget") -> None:
+        if not isinstance(other, ToolRelativeTransformTarget):
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "other must be a ToolRelativeTransformTarget",
+            )
+        if self.reference_tool_frame != other.reference_tool_frame:
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "Cannot copy ToolRelativeTransformTarget with a different "
+                f"reference_tool_frame: {self.reference_tool_frame} != "
+                f"{other.reference_tool_frame}",
+            )
+        if self.tool_frames != other.tool_frames:
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "Cannot copy ToolRelativeTransformTarget with different tool_frames: "
+                f"{self.tool_frames} != {other.tool_frames}",
+            )
+        if self.position.shape != other.position.shape:
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "Cannot copy ToolRelativeTransformTarget with a different shape: "
+                f"{self.position.shape} != {other.position.shape}",
+            )
+        if _array_device(self.position) != _array_device(other.position):
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "Cannot copy ToolRelativeTransformTarget from a different device: "
+                f"{_array_device(self.position)} != {_array_device(other.position)}",
+            )
+        if self.dtype != other.dtype:
+            raise value_error(
+                "ToolRelativeTransformTarget.copy_",
+                "Cannot copy ToolRelativeTransformTarget with a different dtype: "
+                f"{self.dtype} != {other.dtype}",
+            )
+        _copy_into(self.position, other.position, "ToolRelativeTransformTarget.position")
+        _copy_into(
+            self.quaternion, other.quaternion, "ToolRelativeTransformTarget.quaternion"
+        )
+
+    def clone(self) -> "ToolRelativeTransformTarget":
+        return _replace_fields(
+            self,
+            tool_frames=list(self.tool_frames),
+            position=_clone_array(self.position),
+            quaternion=_clone_array(self.quaternion),
+        )
+
+    def detach(self) -> "ToolRelativeTransformTarget":
+        return _replace_fields(
+            self,
+            tool_frames=list(self.tool_frames),
+            position=_detach_array(self.position),
+            quaternion=_detach_array(self.quaternion),
+        )
+
+    def contiguous(self) -> "ToolRelativeTransformTarget":
+        return _replace_fields(
+            self,
+            tool_frames=list(self.tool_frames),
+            position=_contiguous_storage(
+                self.position, "ToolRelativeTransformTarget.position"
+            ),
+            quaternion=_contiguous_storage(
+                self.quaternion, "ToolRelativeTransformTarget.quaternion"
+            ),
+        )
+
+    def requires_grad_(self, requires_grad: bool = True) -> "ToolRelativeTransformTarget":
+        raise not_implemented_error(
+            "ToolRelativeTransformTarget.requires_grad_",
+            "requires_grad is not supported in stage 1; autograd is not implemented",
+        )
+
+    def to_numpy(self) -> "ToolRelativeTransformTarget":
+        return _replace_fields(
+            self,
+            tool_frames=list(self.tool_frames),
+            position=as_numpy(
+                self.position, name="ToolRelativeTransformTarget.position"
+            ),
+            quaternion=as_numpy(
+                self.quaternion, name="ToolRelativeTransformTarget.quaternion"
+            ),
+        )
+
+    def to_torch(self) -> "ToolRelativeTransformTarget":
+        return _replace_fields(
+            self,
+            tool_frames=list(self.tool_frames),
+            position=as_torch(
+                self.position, name="ToolRelativeTransformTarget.position"
+            ),
+            quaternion=as_torch(
+                self.quaternion, name="ToolRelativeTransformTarget.quaternion"
+            ),
+        )
+
+
+def _normalize_wxyz(quaternion: np.ndarray) -> np.ndarray:
+    q = np.asarray(quaternion, dtype=np.float32)
+    norm = np.sqrt(np.sum(q * q, axis=-1, keepdims=True)).astype(np.float32)
+    if bool(np.any(norm <= np.finfo(np.float32).eps)):
+        raise value_error("quaternion", "quaternion norm must be nonzero")
+    normalized = (q / norm).astype(np.float32)
+    return np.where(normalized[..., :1] < 0.0, -normalized, normalized).astype(
+        np.float32
+    )
+
+
+def _contiguous_storage(value: Any, name: str) -> Any:
+    if isinstance(value, np.ndarray):
+        return np.ascontiguousarray(value, dtype=np.float32)
+    contiguous = getattr(value, "contiguous", None)
+    if callable(contiguous):
+        return contiguous()
+    return np.ascontiguousarray(_np_array(value, name), dtype=np.float32)
+
+
+@dataclass
+class ToolRelativeTransformCriteria:
+    """Projected residual policy for one reference-relative tool transform."""
+
+    position_projector: Optional[Any] = None
+    rotation_projector: Optional[Any] = None
+    position_axis_scale: Optional[Any] = None
+    rotation_axis_scale: Optional[Any] = None
+    tolerance: Optional[Any] = None
+    device_cfg: DeviceCfg = DeviceCfg()
+
+    _TENSOR_FIELD_NAMES: ClassVar[Tuple[str, ...]] = (
+        "position_projector",
+        "rotation_projector",
+        "position_axis_scale",
+        "rotation_axis_scale",
+        "tolerance",
+    )
+
+    def __post_init__(self) -> None:
+        cfg = _require_device_cfg(
+            self.device_cfg, "ToolRelativeTransformCriteria.device_cfg"
+        )
+        self.position_projector = _criteria_store(
+            self.position_projector,
+            "position_projector",
+            np.eye(3, dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.rotation_projector = _criteria_store(
+            self.rotation_projector,
+            "rotation_projector",
+            np.eye(3, dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.position_axis_scale = _criteria_store(
+            self.position_axis_scale,
+            "position_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.rotation_axis_scale = _criteria_store(
+            self.rotation_axis_scale,
+            "rotation_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.tolerance = _criteria_store(
+            self.tolerance,
+            "tolerance",
+            np.zeros(2, dtype=np.float32),
+            _as_tolerance_array,
+            cfg,
+        )
+
+    @classmethod
+    def tensor_field_names(cls) -> Tuple[str, ...]:
+        return cls._TENSOR_FIELD_NAMES
+
+    @property
+    def enabled(self) -> bool:
+        position = _np_array(self.position_projector, "ToolRelativeTransformCriteria.position_projector")
+        rotation = _np_array(self.rotation_projector, "ToolRelativeTransformCriteria.rotation_projector")
+        return bool(np.any(position != 0.0)) or bool(np.any(rotation != 0.0))
+
+    def clone(self) -> "ToolRelativeTransformCriteria":
+        values = {
+            name: _clone_array(getattr(self, name)) for name in self.tensor_field_names()
+        }
+        return ToolRelativeTransformCriteria(device_cfg=self.device_cfg, **values)
+
+    def to(self, device_cfg: DeviceCfg) -> "ToolRelativeTransformCriteria":
+        cfg = _require_device_cfg(device_cfg, "ToolRelativeTransformCriteria.to")
+        if self.device_cfg == cfg:
+            return self
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolRelativeTransformCriteria(device_cfg=cfg, **values)
+
+    def to_numpy(self) -> "ToolRelativeTransformCriteria":
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolRelativeTransformCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "numpy"),
+            **values,
+        )
+
+    def to_torch(self) -> "ToolRelativeTransformCriteria":
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolRelativeTransformCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "torch"),
+            **values,
+        )
+
+    def copy_(self, other: "ToolRelativeTransformCriteria") -> "ToolRelativeTransformCriteria":
+        if not isinstance(other, ToolRelativeTransformCriteria):
+            raise value_error(
+                "ToolRelativeTransformCriteria.copy_",
+                "other must be a ToolRelativeTransformCriteria",
+            )
+        if self.device_cfg != other.device_cfg:
+            raise value_error(
+                "ToolRelativeTransformCriteria.copy_",
+                f"device_cfg mismatch: {self.device_cfg} != {other.device_cfg}",
+            )
+        for name in self.tensor_field_names():
+            _copy_into(
+                getattr(self, name),
+                getattr(other, name),
+                f"ToolRelativeTransformCriteria.{name}",
+            )
+        return self
+
+    @staticmethod
+    def rigid(
+        *, device_cfg: DeviceCfg = DeviceCfg()
+    ) -> "ToolRelativeTransformCriteria":
+        return ToolRelativeTransformCriteria(device_cfg=device_cfg)
+
+    @staticmethod
+    def track_position(
+        *, device_cfg: DeviceCfg = DeviceCfg()
+    ) -> "ToolRelativeTransformCriteria":
+        return ToolRelativeTransformCriteria(
+            rotation_projector=np.zeros((3, 3), dtype=np.float32),
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def track_orientation(
+        *, device_cfg: DeviceCfg = DeviceCfg()
+    ) -> "ToolRelativeTransformCriteria":
+        return ToolRelativeTransformCriteria(
+            position_projector=np.zeros((3, 3), dtype=np.float32),
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def disabled(
+        *, device_cfg: DeviceCfg = DeviceCfg()
+    ) -> "ToolRelativeTransformCriteria":
+        zero = np.zeros((3, 3), dtype=np.float32)
+        return ToolRelativeTransformCriteria(
+            position_projector=zero,
+            rotation_projector=zero,
+            device_cfg=device_cfg,
+        )
+
+
+@dataclass
+class ToolVelocityLimitCriteria:
+    """Projected linear and angular speed limits for one tool frame."""
+
+    linear_projector: Optional[Any] = None
+    angular_projector: Optional[Any] = None
+    linear_axis_scale: Optional[Any] = None
+    angular_axis_scale: Optional[Any] = None
+    max_linear_speed: Any = 0.0
+    max_angular_speed: Any = 0.0
+    device_cfg: DeviceCfg = DeviceCfg()
+
+    _TENSOR_FIELD_NAMES: ClassVar[Tuple[str, ...]] = (
+        "linear_projector",
+        "angular_projector",
+        "linear_axis_scale",
+        "angular_axis_scale",
+        "max_linear_speed",
+        "max_angular_speed",
+    )
+
+    def __post_init__(self) -> None:
+        cfg = _require_device_cfg(
+            self.device_cfg, "ToolVelocityLimitCriteria.device_cfg"
+        )
+        self.linear_projector = _criteria_store(
+            self.linear_projector,
+            "linear_projector",
+            np.zeros((3, 3), dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.angular_projector = _criteria_store(
+            self.angular_projector,
+            "angular_projector",
+            np.zeros((3, 3), dtype=np.float32),
+            _as_projector_array,
+            cfg,
+        )
+        self.linear_axis_scale = _criteria_store(
+            self.linear_axis_scale,
+            "linear_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.angular_axis_scale = _criteria_store(
+            self.angular_axis_scale,
+            "angular_axis_scale",
+            np.ones(3, dtype=np.float32),
+            _as_axis_scale_array,
+            cfg,
+        )
+        self.max_linear_speed = _cfg_array(
+            _as_nonnegative_scalar_array(self.max_linear_speed, "max_linear_speed"),
+            "max_linear_speed",
+            cfg,
+        )
+        self.max_angular_speed = _cfg_array(
+            _as_nonnegative_scalar_array(self.max_angular_speed, "max_angular_speed"),
+            "max_angular_speed",
+            cfg,
+        )
+
+    @classmethod
+    def tensor_field_names(cls) -> Tuple[str, ...]:
+        return cls._TENSOR_FIELD_NAMES
+
+    @staticmethod
+    def limit(
+        max_linear_speed: Any,
+        max_angular_speed: Any,
+        *,
+        linear_projector: Optional[Any] = None,
+        angular_projector: Optional[Any] = None,
+        linear_axis_scale: Optional[Any] = None,
+        angular_axis_scale: Optional[Any] = None,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolVelocityLimitCriteria":
+        identity = np.eye(3, dtype=np.float32)
+        return ToolVelocityLimitCriteria(
+            linear_projector=identity if linear_projector is None else linear_projector,
+            angular_projector=(
+                identity if angular_projector is None else angular_projector
+            ),
+            linear_axis_scale=linear_axis_scale,
+            angular_axis_scale=angular_axis_scale,
+            max_linear_speed=max_linear_speed,
+            max_angular_speed=max_angular_speed,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def disabled(
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> "ToolVelocityLimitCriteria":
+        return ToolVelocityLimitCriteria(device_cfg=device_cfg)
+
+    def clone(self) -> "ToolVelocityLimitCriteria":
+        values = {
+            name: _clone_array(getattr(self, name)) for name in self.tensor_field_names()
+        }
+        return ToolVelocityLimitCriteria(device_cfg=self.device_cfg, **values)
+
+    def to(self, device_cfg: DeviceCfg) -> "ToolVelocityLimitCriteria":
+        cfg = _require_device_cfg(device_cfg, "ToolVelocityLimitCriteria.to")
+        if self.device_cfg == cfg:
+            return self
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolVelocityLimitCriteria(device_cfg=cfg, **values)
+
+    def to_numpy(self) -> "ToolVelocityLimitCriteria":
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolVelocityLimitCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "numpy"),
+            **values,
+        )
+
+    def to_torch(self) -> "ToolVelocityLimitCriteria":
+        values = {name: getattr(self, name) for name in self.tensor_field_names()}
+        return ToolVelocityLimitCriteria(
+            device_cfg=_device_cfg_with_backend(self.device_cfg, "torch"),
+            **values,
+        )
+
+    def copy_(self, other: "ToolVelocityLimitCriteria") -> "ToolVelocityLimitCriteria":
+        if not isinstance(other, ToolVelocityLimitCriteria):
+            raise value_error(
+                "ToolVelocityLimitCriteria.copy_",
+                "other must be a ToolVelocityLimitCriteria",
+            )
+        if self.device_cfg != other.device_cfg:
+            raise value_error(
+                "ToolVelocityLimitCriteria.copy_",
+                f"device_cfg mismatch: {self.device_cfg} != {other.device_cfg}",
+            )
+        for name in self.tensor_field_names():
+            _copy_into(
+                getattr(self, name),
+                getattr(other, name),
+                f"ToolVelocityLimitCriteria.{name}",
+            )
+        return self
+
+
+_CAMERA_TENSOR_FIELDS: Tuple[str, ...] = (
+    "rgb_image",
+    "depth_image",
+    "image_segmentation",
+    "projection_matrix",
+    "projection_rays",
+    "intrinsics",
+    "timestamp",
+    "feature_grid",
+    "instance_image",
+)
+_LIDAR_TENSOR_FIELDS: Tuple[str, ...] = (
+    "range_image",
+    "rgb_image",
+    "feature_grid",
+    "valid_range_m",
+    "elevation_range_rad",
+    "timestamp",
+)
+
+
+def _to_observation_array(value: Any, name: str) -> Optional[np.ndarray]:
+    if value is None:
+        return None
+    if _is_torch_array(value):
+        raw = _torch_array_to_numpy(value, name)
+    elif isinstance(value, np.ndarray):
+        raw = value
+    else:
+        try:
+            raw = np.asarray(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise value_error(
+                name, f"could not convert input to a numeric array: {exc}"
+            ) from exc
+    if raw.dtype.kind in ("i", "u"):
+        return np.ascontiguousarray(raw)
+    if raw.dtype.kind == "f":
+        return as_numpy(raw, name=name)
+    raise value_error(name, f"expected a real numeric array, got dtype {raw.dtype}")
+
+
+def _observation_raw_numpy(value: Any, name: str) -> np.ndarray:
+    if _is_torch_array(value):
+        return _torch_array_to_numpy(value, name)
+    if isinstance(value, np.ndarray):
+        return value
+    try:
+        return np.asarray(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise value_error(name, f"could not convert input to a numeric array: {exc}") from exc
+
+
+def _torch_from_numpy_raw(array: np.ndarray, name: str) -> Any:
+    torch = require_torch(name)
+    contiguous = np.ascontiguousarray(array)
+    from_numpy = getattr(torch, "from_numpy", None)
+    if callable(from_numpy):
+        try:
+            return from_numpy(contiguous)
+        except (TypeError, RuntimeError) as exc:
+            raise value_error(name, f"could not build torch tensor: {exc}") from exc
+    as_tensor = getattr(torch, "as_tensor", None)
+    if callable(as_tensor):
+        try:
+            return as_tensor(contiguous)
+        except (TypeError, RuntimeError) as exc:
+            raise value_error(name, f"could not build torch tensor: {exc}") from exc
+    raise value_error(name, "loaded torch module does not expose from_numpy or as_tensor")
+
+
+def _to_torch_preserving(value: Any, name: str) -> Any:
+    if value is None:
+        return None
+    if _is_torch_array(value):
+        return value
+    array = np.asarray(value)
+    if array.dtype.kind == "f":
+        return as_torch(array, name=name)
+    return _torch_from_numpy_raw(np.ascontiguousarray(array), name)
+
+
+def _observation_match_backend(original: Any, array: np.ndarray, name: str) -> Any:
+    if _is_torch_array(original):
+        return _to_torch_preserving(np.ascontiguousarray(array), name)
+    return np.asarray(array)
+
+
+def _object_has_torch_array(obj: object, names: Tuple[str, ...]) -> bool:
+    return any(_is_torch_array(getattr(obj, name, None)) for name in names)
+
+
+def _validate_observation_shape(
+    array: Optional[np.ndarray], name: str, allowed: Tuple[int, ...]
+) -> None:
+    if array is not None and array.ndim not in allowed:
+        raise value_error(
+            name, f"expected rank in {allowed}, got shape {array.shape}"
+        )
+
+
+def _projection_rays(
+    height: int,
+    width: int,
+    intrinsics: np.ndarray,
+    depth_to_meter: float,
+) -> np.ndarray:
+    fx = intrinsics[:, 0:1, 0:1]
+    fy = intrinsics[:, 1:2, 1:2]
+    cx = intrinsics[:, 0:1, 2:3]
+    cy = intrinsics[:, 1:2, 2:3]
+    batch = int(intrinsics.shape[0])
+    xs = np.arange(width, dtype=np.float32)
+    ys = np.arange(height, dtype=np.float32)
+    grid_x, grid_y = np.meshgrid(xs, ys, indexing="ij")
+    input_x = np.broadcast_to(
+        grid_x.T.astype(np.float32)[np.newaxis, :, :], (batch, height, width)
+    )
+    input_y = np.broadcast_to(
+        grid_y.T.astype(np.float32)[np.newaxis, :, :], (batch, height, width)
+    )
+    input_z = np.ones((batch, height, width), dtype=np.float32)
+    output_x = (input_x - cx) / fx
+    output_y = (input_y - cy) / fy
+    rays = np.stack([output_x, output_y, input_z], axis=-1).astype(np.float32)
+    rays = rays.reshape(batch, width * height, 3)
+    return (rays * np.float32(depth_to_meter)).astype(np.float32)
+
+
+@dataclass
+class CameraObservation:
+    """Camera observation with optional RGB, depth and projection buffers."""
+
+    name: str = "camera_image"
+    rgb_image: Optional[Any] = None
+    depth_image: Optional[Any] = None
+    image_segmentation: Optional[Any] = None
+    projection_matrix: Optional[Any] = None
+    projection_rays: Optional[Any] = None
+    resolution: Optional[List[int]] = None
+    pose: Optional[Pose] = None
+    intrinsics: Optional[Any] = None
+    timestamp: Optional[Any] = None
+    depth_to_meter: float = 0.001
+    feature_grid: Optional[Any] = None
+    instance_image: Optional[Any] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise value_error(
+                "CameraObservation.name", f"expected a string, got {self.name!r}"
+            )
+        if isinstance(self.depth_to_meter, (bool, np.bool_)) or not isinstance(
+            self.depth_to_meter, (int, float, np.integer, np.floating)
+        ):
+            raise value_error(
+                "CameraObservation.depth_to_meter",
+                f"expected a finite positive float, got {self.depth_to_meter!r}",
+            )
+        depth_to_meter = float(self.depth_to_meter)
+        if not math.isfinite(depth_to_meter) or depth_to_meter <= 0.0:
+            raise value_error(
+                "CameraObservation.depth_to_meter",
+                f"expected a finite positive float, got {self.depth_to_meter!r}",
+            )
+        resolution = self.resolution
+        if resolution is not None:
+            if not isinstance(resolution, (list, tuple)) or len(resolution) != 2:
+                raise value_error(
+                    "CameraObservation.resolution",
+                    f"expected a list of two positive integers, got {resolution!r}",
+                )
+            parsed: List[int] = []
+            for index, dim in enumerate(resolution):
+                if (
+                    isinstance(dim, (bool, np.bool_))
+                    or not isinstance(dim, (int, np.integer))
+                    or int(dim) <= 0
+                ):
+                    raise value_error(
+                        "CameraObservation.resolution",
+                        f"resolution[{index}] must be a positive integer, got {dim!r}",
+                    )
+                parsed.append(int(dim))
+            resolution = parsed
+        if self.pose is not None and not isinstance(self.pose, Pose):
+            raise value_error(
+                "CameraObservation.pose",
+                f"expected a Pose, got {type(self.pose).__name__}",
+            )
+        values = {
+            name: _to_observation_array(
+                getattr(self, name), f"CameraObservation.{name}"
+            )
+            for name in _CAMERA_TENSOR_FIELDS
+        }
+        _validate_observation_shape(
+            values["rgb_image"], "CameraObservation.rgb_image", (2, 3, 4)
+        )
+        _validate_observation_shape(
+            values["depth_image"], "CameraObservation.depth_image", (2, 3)
+        )
+        _validate_observation_shape(
+            values["image_segmentation"],
+            "CameraObservation.image_segmentation",
+            (2, 3),
+        )
+        matrix = values["projection_matrix"]
+        if matrix is not None and (
+            matrix.ndim < 2 or matrix.shape[-2:] not in ((3, 3), (3, 4), (4, 4))
+        ):
+            raise value_error(
+                "CameraObservation.projection_matrix",
+                "projection_matrix must have trailing shape (3, 3), (3, 4) or (4, 4), "
+                f"got {matrix.shape}",
+            )
+        rays = values["projection_rays"]
+        if rays is not None and (rays.ndim != 3 or rays.shape[-1] != 3):
+            raise value_error(
+                "CameraObservation.projection_rays",
+                f"projection_rays must have shape [B,H*W,3], got {rays.shape}",
+            )
+        intrinsics = values["intrinsics"]
+        if intrinsics is not None and (
+            intrinsics.ndim not in (2, 3) or intrinsics.shape[-2:] != (3, 3)
+        ):
+            raise value_error(
+                "CameraObservation.intrinsics",
+                "intrinsics must have shape [B,3,3] or [3,3], "
+                f"got {intrinsics.shape}",
+            )
+        feature_grid = values["feature_grid"]
+        if feature_grid is not None and feature_grid.ndim != 4:
+            raise value_error(
+                "CameraObservation.feature_grid",
+                f"feature_grid must have shape [B,fH,fW,C], got {feature_grid.shape}",
+            )
+        _validate_observation_shape(
+            values["instance_image"], "CameraObservation.instance_image", (2, 3)
+        )
+        for name in _CAMERA_TENSOR_FIELDS:
+            object.__setattr__(self, name, values[name])
+        object.__setattr__(self, "resolution", resolution)
+        object.__setattr__(self, "depth_to_meter", depth_to_meter)
+
+    def filter_depth(self, distance: float = 0.01) -> None:
+        if self.depth_image is None:
+            raise value_error(
+                "CameraObservation.filter_depth", "depth_image is None, cannot filter depth"
+            )
+        if isinstance(distance, (bool, np.bool_)) or not isinstance(
+            distance, (int, float, np.integer, np.floating)
+        ):
+            raise value_error(
+                "CameraObservation.filter_depth",
+                f"distance must be a finite number, got {distance!r}",
+            )
+        threshold = float(distance)
+        if not math.isfinite(threshold):
+            raise value_error(
+                "CameraObservation.filter_depth",
+                f"distance must be a finite number, got {distance!r}",
+            )
+        depth = _np_array(self.depth_image, "CameraObservation.depth_image")
+        filtered = np.where(depth < threshold, np.float32(0.0), depth).astype(
+            depth.dtype
+        )
+        self.depth_image = _observation_match_backend(
+            self.depth_image, filtered, "CameraObservation.filter_depth"
+        )
+
+    @property
+    def shape(self) -> Any:
+        if self.rgb_image is None:
+            raise value_error(
+                "CameraObservation.shape", "rgb_image is None, cannot get shape"
+            )
+        return self.rgb_image.shape
+
+    def copy_(self, new_data: "CameraObservation") -> None:
+        if not isinstance(new_data, CameraObservation):
+            raise value_error(
+                "CameraObservation.copy_", "new_data must be a CameraObservation"
+            )
+        for name in (
+            "rgb_image",
+            "depth_image",
+            "image_segmentation",
+            "projection_matrix",
+            "projection_rays",
+        ):
+            target = getattr(self, name)
+            if target is not None:
+                _copy_into(
+                    target, getattr(new_data, name), f"CameraObservation.{name}"
+                )
+        if self.pose is not None:
+            if new_data.pose is None:
+                raise value_error("CameraObservation.pose", "new_data.pose is None")
+            self.pose.copy_(new_data.pose)
+        if self.timestamp is not None:
+            _copy_into(
+                self.timestamp, new_data.timestamp, "CameraObservation.timestamp"
+            )
+        if self.feature_grid is not None and new_data.feature_grid is not None:
+            _copy_into(
+                self.feature_grid,
+                new_data.feature_grid,
+                "CameraObservation.feature_grid",
+            )
+        if self.instance_image is not None and new_data.instance_image is not None:
+            _copy_into(
+                self.instance_image,
+                new_data.instance_image,
+                "CameraObservation.instance_image",
+            )
+        self.depth_to_meter = new_data.depth_to_meter
+        self.resolution = new_data.resolution
+
+    def clone(self) -> "CameraObservation":
+        result = CameraObservation(
+            name=self.name,
+            rgb_image=_clone_array(self.rgb_image),
+            depth_image=_clone_array(self.depth_image),
+            image_segmentation=_clone_array(self.image_segmentation),
+            projection_matrix=_clone_array(self.projection_matrix),
+            projection_rays=_clone_array(self.projection_rays),
+            resolution=self.resolution,
+            pose=self.pose.clone() if self.pose is not None else None,
+            intrinsics=_clone_array(self.intrinsics),
+            timestamp=_clone_array(self.timestamp),
+            depth_to_meter=self.depth_to_meter,
+            feature_grid=_clone_array(self.feature_grid),
+            instance_image=_clone_array(self.instance_image),
+        )
+        if _object_has_torch_array(self, _CAMERA_TENSOR_FIELDS):
+            return result.to_torch()
+        return result
+
+    def to(self, device: Any) -> "CameraObservation":
+        normalize_device(device, context="CameraObservation.to")
+        for name in _CAMERA_TENSOR_FIELDS:
+            value = getattr(self, name)
+            if _is_torch_array(value):
+                to_method = getattr(value, "to", None)
+                if callable(to_method):
+                    setattr(self, name, to_method(device=device))
+        if self.pose is not None:
+            self.pose = self.pose.to(device=device)
+        return self
+
+    def get_pointcloud(self, project_to_pose: bool = False) -> Any:
+        if self.depth_image is None:
+            raise value_error(
+                "CameraObservation.get_pointcloud",
+                "depth_image is None, cannot generate pointcloud",
+            )
+        if self.projection_rays is None:
+            self.update_projection_rays()
+        depth = _np_array(self.depth_image, "CameraObservation.depth_image")
+        if depth.ndim == 2:
+            depth = depth[np.newaxis, :, :]
+        if depth.ndim != 3:
+            raise value_error(
+                "CameraObservation.get_pointcloud",
+                f"depth_image must have shape [B,H,W] or [H,W], got {depth.shape}",
+            )
+        rays = _np_array(self.projection_rays, "CameraObservation.projection_rays")
+        if rays.ndim != 3 or rays.shape[-1] != 3:
+            raise value_error(
+                "CameraObservation.get_pointcloud",
+                f"projection_rays must have shape [B,H*W,3], got {rays.shape}",
+            )
+        batch, height, width = int(depth.shape[0]), int(depth.shape[1]), int(depth.shape[2])
+        if rays.shape[0] != batch or rays.shape[1] != height * width:
+            raise value_error(
+                "CameraObservation.get_pointcloud",
+                f"projection_rays shape {rays.shape} does not match depth image shape "
+                f"{depth.shape}",
+            )
+        point_cloud = (
+            depth.reshape(batch, height * width, 1) * rays
+        ).astype(np.float32)
+        if project_to_pose and self.pose is not None:
+            transformed = self.pose.batch_transform_points(point_cloud)
+            point_cloud = _np_array(transformed, "CameraObservation.get_pointcloud")
+        return _observation_match_backend(
+            self.depth_image, point_cloud, "CameraObservation.get_pointcloud"
+        )
+
+    def extract_depth_from_structured_pointcloud(
+        self, pointcloud: Any, output_image: Optional[Any] = None
+    ) -> Any:
+        points = _np_array(
+            pointcloud,
+            "CameraObservation.extract_depth_from_structured_pointcloud.pointcloud",
+        )
+        if points.ndim == 3:
+            points = points[np.newaxis, :, :, :]
+        if points.ndim != 4 or points.shape[-1] != 3:
+            raise value_error(
+                "CameraObservation.extract_depth_from_structured_pointcloud",
+                "pointcloud must have shape [H,W,3] or [B,H,W,3], "
+                f"got {points.shape}",
+            )
+        batch, height, width = (
+            int(points.shape[0]),
+            int(points.shape[1]),
+            int(points.shape[2]),
+        )
+        if output_image is None:
+            output = np.zeros((batch, height, width), dtype=points.dtype)
+        else:
+            raw_output = _observation_raw_numpy(
+                output_image,
+                "CameraObservation.extract_depth_from_structured_pointcloud.output_image",
+            )
+            if raw_output.ndim == 2:
+                output = raw_output[np.newaxis, :, :]
+            elif raw_output.ndim == 3:
+                output = raw_output
+            else:
+                raise value_error(
+                    "CameraObservation.extract_depth_from_structured_pointcloud.output_image",
+                    "output_image must have shape [H,W] or [B,H,W], "
+                    f"got {raw_output.shape}",
+                )
+            if output.shape != (batch, height, width):
+                raise value_error(
+                    "CameraObservation.extract_depth_from_structured_pointcloud.output_image",
+                    f"output_image shape {output.shape} does not match pointcloud layout "
+                    f"{(batch, height, width)}",
+                )
+        output[...] = points[..., 2]
+        if output_image is not None:
+            return _observation_match_backend(
+                output_image,
+                output,
+                "CameraObservation.extract_depth_from_structured_pointcloud",
+            )
+        return _observation_match_backend(
+            pointcloud,
+            output,
+            "CameraObservation.extract_depth_from_structured_pointcloud",
+        )
+
+    def update_projection_rays(self) -> None:
+        if self.depth_image is None:
+            raise value_error(
+                "CameraObservation.update_projection_rays",
+                "depth_image is None, cannot update projection rays",
+            )
+        if self.intrinsics is None:
+            raise value_error(
+                "CameraObservation.update_projection_rays",
+                "intrinsics is None, cannot update projection rays",
+            )
+        intrinsics = _np_array(
+            self.intrinsics, "CameraObservation.intrinsics"
+        )
+        if intrinsics.ndim == 2:
+            intrinsics = intrinsics[np.newaxis, :, :]
+        if intrinsics.ndim != 3 or intrinsics.shape[-2:] != (3, 3):
+            raise value_error(
+                "CameraObservation.update_projection_rays",
+                f"intrinsics must have shape [B,3,3] or [3,3], got {intrinsics.shape}",
+            )
+        depth = _np_array(self.depth_image, "CameraObservation.depth_image")
+        height = int(depth.shape[-2])
+        width = int(depth.shape[-1])
+        project_rays = _projection_rays(
+            height, width, intrinsics, float(self.depth_to_meter)
+        )
+        if self.projection_rays is None:
+            self.projection_rays = _observation_match_backend(
+                self.intrinsics,
+                project_rays,
+                "CameraObservation.projection_rays",
+            )
+        else:
+            _copy_into(
+                self.projection_rays,
+                project_rays,
+                "CameraObservation.projection_rays",
+            )
+
+    def stack(
+        self, new_observation: "CameraObservation", dim: int = 0
+    ) -> "CameraObservation":
+        if not isinstance(new_observation, CameraObservation):
+            raise value_error(
+                "CameraObservation.stack",
+                "new_observation must be a CameraObservation",
+            )
+        if isinstance(dim, (bool, np.bool_)) or not isinstance(dim, (int, np.integer)):
+            raise value_error(
+                "CameraObservation.stack", f"dim must be an integer, got {dim!r}"
+            )
+        dim = int(dim)
+        stacked: Dict[str, Optional[np.ndarray]] = {}
+        for name in (
+            "rgb_image",
+            "depth_image",
+            "image_segmentation",
+            "projection_matrix",
+            "projection_rays",
+            "intrinsics",
+            "timestamp",
+            "instance_image",
+        ):
+            left = getattr(self, name)
+            if left is None:
+                stacked[name] = None
+                continue
+            right = getattr(new_observation, name)
+            if right is None:
+                raise value_error(
+                    f"CameraObservation.{name}",
+                    f"cannot stack missing {name}",
+                )
+            left_array = _observation_raw_numpy(left, f"CameraObservation.{name}")
+            right_array = _observation_raw_numpy(right, f"CameraObservation.{name}")
+            try:
+                stacked[name] = np.stack((left_array, right_array), axis=dim)
+            except (IndexError, ValueError) as exc:
+                raise value_error("CameraObservation.stack", str(exc)) from exc
+        pose = (
+            self.pose.stack(new_observation.pose) if self.pose is not None else None
+        )
+        result = CameraObservation(
+            name=self.name,
+            rgb_image=stacked["rgb_image"],
+            depth_image=stacked["depth_image"],
+            image_segmentation=stacked["image_segmentation"],
+            projection_matrix=stacked["projection_matrix"],
+            projection_rays=stacked["projection_rays"],
+            resolution=self.resolution,
+            pose=pose,
+            intrinsics=stacked["intrinsics"],
+            timestamp=stacked["timestamp"],
+            instance_image=stacked["instance_image"],
+        )
+        if _object_has_torch_array(self, _CAMERA_TENSOR_FIELDS):
+            return result.to_torch()
+        return result
+
+    def save_to_file(self, file_path: str) -> None:
+        torch = require_torch("CameraObservation.save_to_file")
+        if self.pose is None:
+            raise value_error(
+                "CameraObservation.save_to_file",
+                "pose is None, cannot save observation",
+            )
+        data = {
+            "rgb_image": self.rgb_image,
+            "depth_image": self.depth_image,
+            "intrinsics": self.intrinsics,
+            "pose": self.pose.tolist(),
+            "timestamp": self.timestamp,
+            "depth_to_meter": self.depth_to_meter,
+        }
+        save = getattr(torch, "save", None)
+        if not callable(save):
+            raise value_error(
+                "CameraObservation.save_to_file",
+                "loaded torch module does not expose save",
+            )
+        save(data, file_path)
+
+    def to_numpy(self) -> "CameraObservation":
+        values = {
+            name: _to_observation_array(
+                getattr(self, name), f"CameraObservation.{name}"
+            )
+            for name in _CAMERA_TENSOR_FIELDS
+        }
+        return CameraObservation(
+            name=self.name,
+            rgb_image=values["rgb_image"],
+            depth_image=values["depth_image"],
+            image_segmentation=values["image_segmentation"],
+            projection_matrix=values["projection_matrix"],
+            projection_rays=values["projection_rays"],
+            resolution=self.resolution,
+            pose=self.pose,
+            intrinsics=values["intrinsics"],
+            timestamp=values["timestamp"],
+            depth_to_meter=self.depth_to_meter,
+            feature_grid=values["feature_grid"],
+            instance_image=values["instance_image"],
+        )
+
+    def to_torch(self) -> "CameraObservation":
+        require_torch("CameraObservation.to_torch")
+        updates = {}
+        for name in _CAMERA_TENSOR_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            updates[name] = _to_torch_preserving(value, f"CameraObservation.{name}")
+        return _replace_fields(self, **updates)
+
+
+@dataclass
+class LidarObservation:
+    """Structured LiDAR range-image observation."""
+
+    name: str = "lidar_range_image"
+    range_image: Optional[Any] = None
+    rgb_image: Optional[Any] = None
+    feature_grid: Optional[Any] = None
+    pose: Optional[Pose] = None
+    valid_range_m: Optional[Any] = None
+    elevation_range_rad: Optional[Any] = None
+    timestamp: Optional[Any] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise value_error(
+                "LidarObservation.name", f"expected a string, got {self.name!r}"
+            )
+        if self.pose is not None and not isinstance(self.pose, Pose):
+            raise value_error(
+                "LidarObservation.pose",
+                f"expected a Pose, got {type(self.pose).__name__}",
+            )
+        values = {
+            name: _to_observation_array(
+                getattr(self, name), f"LidarObservation.{name}"
+            )
+            for name in _LIDAR_TENSOR_FIELDS
+        }
+        _validate_observation_shape(
+            values["range_image"], "LidarObservation.range_image", (2, 3)
+        )
+        _validate_observation_shape(
+            values["rgb_image"], "LidarObservation.rgb_image", (2, 3, 4)
+        )
+        feature_grid = values["feature_grid"]
+        if feature_grid is not None and feature_grid.ndim != 4:
+            raise value_error(
+                "LidarObservation.feature_grid",
+                f"feature_grid must have shape [B,fH,fW,C], got {feature_grid.shape}",
+            )
+        for name in ("valid_range_m", "elevation_range_rad"):
+            bounds = values[name]
+            if bounds is not None and (
+                bounds.ndim not in (1, 2) or bounds.shape[-1] != 2
+            ):
+                raise value_error(
+                    f"LidarObservation.{name}",
+                    f"{name} must have shape [B,2] or [2], got {bounds.shape}",
+                )
+        for name in _LIDAR_TENSOR_FIELDS:
+            object.__setattr__(self, name, values[name])
+
+    @property
+    def shape(self) -> Any:
+        if self.range_image is None:
+            raise value_error(
+                "LidarObservation.shape", "range_image is None, cannot get shape"
+            )
+        return self.range_image.shape
+
+    def copy_(self, new_data: "LidarObservation") -> "LidarObservation":
+        if not isinstance(new_data, LidarObservation):
+            raise value_error(
+                "LidarObservation.copy_", "new_data must be a LidarObservation"
+            )
+        if self.range_image is not None:
+            _copy_into(
+                self.range_image,
+                new_data.range_image,
+                "LidarObservation.range_image",
+            )
+        if self.rgb_image is not None and new_data.rgb_image is not None:
+            _copy_into(
+                self.rgb_image, new_data.rgb_image, "LidarObservation.rgb_image"
+            )
+        if self.feature_grid is not None and new_data.feature_grid is not None:
+            _copy_into(
+                self.feature_grid,
+                new_data.feature_grid,
+                "LidarObservation.feature_grid",
+            )
+        if self.pose is not None:
+            if new_data.pose is None:
+                raise value_error("LidarObservation.pose", "new_data.pose is None")
+            self.pose.copy_(new_data.pose)
+        if self.valid_range_m is not None:
+            _copy_into(
+                self.valid_range_m,
+                new_data.valid_range_m,
+                "LidarObservation.valid_range_m",
+            )
+        if self.elevation_range_rad is not None:
+            _copy_into(
+                self.elevation_range_rad,
+                new_data.elevation_range_rad,
+                "LidarObservation.elevation_range_rad",
+            )
+        if self.timestamp is not None and new_data.timestamp is not None:
+            _copy_into(
+                self.timestamp, new_data.timestamp, "LidarObservation.timestamp"
+            )
+        return self
+
+    def clone(self) -> "LidarObservation":
+        result = LidarObservation(
+            name=self.name,
+            range_image=_clone_array(self.range_image),
+            rgb_image=_clone_array(self.rgb_image),
+            feature_grid=_clone_array(self.feature_grid),
+            pose=self.pose.clone() if self.pose is not None else None,
+            valid_range_m=_clone_array(self.valid_range_m),
+            elevation_range_rad=_clone_array(self.elevation_range_rad),
+            timestamp=_clone_array(self.timestamp),
+        )
+        if _object_has_torch_array(self, _LIDAR_TENSOR_FIELDS):
+            return result.to_torch()
+        return result
+
+    def to(self, device: Any) -> "LidarObservation":
+        normalize_device(device, context="LidarObservation.to")
+        for name in _LIDAR_TENSOR_FIELDS:
+            value = getattr(self, name)
+            if _is_torch_array(value):
+                to_method = getattr(value, "to", None)
+                if callable(to_method):
+                    setattr(self, name, to_method(device=device))
+        if self.pose is not None:
+            self.pose = self.pose.to(device=device)
+        return self
+
+    def to_numpy(self) -> "LidarObservation":
+        values = {
+            name: _to_observation_array(getattr(self, name), f"LidarObservation.{name}")
+            for name in _LIDAR_TENSOR_FIELDS
+        }
+        return LidarObservation(
+            name=self.name,
+            range_image=values["range_image"],
+            rgb_image=values["rgb_image"],
+            feature_grid=values["feature_grid"],
+            pose=self.pose,
+            valid_range_m=values["valid_range_m"],
+            elevation_range_rad=values["elevation_range_rad"],
+            timestamp=values["timestamp"],
+        )
+
+    def to_torch(self) -> "LidarObservation":
+        require_torch("LidarObservation.to_torch")
+        updates = {}
+        for name in _LIDAR_TENSOR_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            updates[name] = _to_torch_preserving(value, f"LidarObservation.{name}")
+        return _replace_fields(self, **updates)
+
+
+class ControlSpace(Enum):
+    """Control space used by the fixed B-spline optimization grid."""
+
+    POSITION = 0
+    VELOCITY = 1
+    ACCELERATION = 2
+    BSPLINE_3 = 3
+    BSPLINE_4 = 4
+    BSPLINE_5 = 5
+
+    @staticmethod
+    def bspline_types() -> List["ControlSpace"]:
+        return [
+            ControlSpace.BSPLINE_3,
+            ControlSpace.BSPLINE_4,
+            ControlSpace.BSPLINE_5,
+        ]
+
+    @staticmethod
+    def position_types() -> List["ControlSpace"]:
+        return [ControlSpace.POSITION] + ControlSpace.bspline_types()
+
+    @staticmethod
+    def spline_degree(control_space: "ControlSpace") -> int:
+        if control_space in ControlSpace.bspline_types():
+            if control_space == ControlSpace.BSPLINE_3:
+                return 3
+            if control_space == ControlSpace.BSPLINE_4:
+                return 4
+            if control_space == ControlSpace.BSPLINE_5:
+                return 5
+        return 0
+
+    @staticmethod
+    def spline_total_knots(control_space: "ControlSpace", action_knots: int) -> int:
+        if control_space not in ControlSpace.bspline_types():
+            return action_knots
+        return action_knots + ControlSpace.spline_degree(control_space) + 1
+
+    @staticmethod
+    def spline_total_interpolation_steps(
+        control_space: "ControlSpace", action_knots: int, interpolation_steps: int
+    ) -> int:
+        return (
+            ControlSpace.spline_total_knots(control_space, action_knots)
+            * interpolation_steps
+            + 1
+        )
+
+
+def _reference_sample_indices(
+    native_horizon: int, padding: int, num_waypoints: int
+) -> List[int]:
+    intervals = native_horizon - 2 * padding - 1
+    if padding < 1 or not 1 <= num_waypoints <= intervals:
+        raise value_error(
+            "SplineLayout.waypoint_indices",
+            f"reference grid cannot preserve {num_waypoints} targets; "
+            f"it supports 1 to {intervals} with the configured native horizon and padding",
+        )
+    return [
+        padding + round(intervals * index / num_waypoints)
+        for index in range(1, num_waypoints + 1)
+    ]
+
+
+@dataclass(frozen=True)
+class SplineLayout:
+    """Geometry shared by spline optimization, reference construction, and dense output."""
+
+    num_knots: int
+    control_space: ControlSpace = ControlSpace.BSPLINE_3
+    interpolation_steps: int = 4
+
+    @property
+    def degree(self) -> int:
+        return ControlSpace.spline_degree(self.control_space)
+
+    @property
+    def native_horizon(self) -> int:
+        return ControlSpace.spline_total_interpolation_steps(
+            self.control_space, self.num_knots, self.interpolation_steps
+        )
+
+    @property
+    def padding(self) -> int:
+        return self.interpolation_steps
+
+    @property
+    def reference_intervals(self) -> int:
+        return self.native_horizon - 2 * self.padding - 1
+
+    def dense_horizon(self, maximum_dt: float, interpolation_dt: float) -> int:
+        if (
+            isinstance(maximum_dt, (bool, np.bool_))
+            or not isinstance(maximum_dt, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(maximum_dt))
+            or float(maximum_dt) <= 0.0
+            or isinstance(interpolation_dt, (bool, np.bool_))
+            or not isinstance(
+                interpolation_dt, (int, float, np.integer, np.floating)
+            )
+            or not math.isfinite(float(interpolation_dt))
+            or float(interpolation_dt) <= 0.0
+        ):
+            raise value_error(
+                "SplineLayout.dense_horizon",
+                "dense sampling timesteps must be finite and positive",
+            )
+        steps = (
+            math.ceil(float(maximum_dt) * self.interpolation_steps / float(interpolation_dt))
+            + 1
+        )
+        return ControlSpace.spline_total_interpolation_steps(
+            self.control_space, self.num_knots, steps
+        )
+
+    def waypoint_indices(self, num_waypoints: int) -> List[int]:
+        if isinstance(num_waypoints, (bool, np.bool_)) or not isinstance(
+            num_waypoints, (int, np.integer)
+        ):
+            raise value_error(
+                "SplineLayout.waypoint_indices",
+                f"num_waypoints must be an integer, got {num_waypoints!r}",
+            )
+        return _reference_sample_indices(
+            self.native_horizon, self.padding, int(num_waypoints)
+        )
+
+
+@dataclass
+class UniformTiming:
+    """Physical seconds per cardinal spatial span."""
+
+    knot_dt: Any
+
+    def __post_init__(self) -> None:
+        _reject_scalar_tensor(self.knot_dt, "UniformTiming.knot_dt")
+        knot_dt = as_numpy(self.knot_dt, name="UniformTiming.knot_dt")
+        if knot_dt.ndim != 1 or knot_dt.shape[0] < 1:
+            raise value_error(
+                "UniformTiming.knot_dt",
+                f"knot_dt must have shape [B] with B >= 1, got {knot_dt.shape}",
+            )
+        object.__setattr__(self, "knot_dt", knot_dt)
+
+    def to_numpy(self) -> "UniformTiming":
+        return _replace_fields(
+            self,
+            knot_dt=np.array(
+                as_numpy(self.knot_dt, name="UniformTiming.knot_dt"),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            ),
+        )
+
+    def to_torch(self) -> "UniformTiming":
+        require_torch("UniformTiming.to_torch")
+        return _replace_fields(
+            self,
+            knot_dt=as_torch(self.knot_dt, name="UniformTiming.knot_dt"),
+        )
+
+
+@dataclass
+class TimeOptTiming:
+    """Clamped cubic squared speed x(s)=(ds/dt)^2 on normalized progress."""
+
+    controls: Any
+    time: Any
+
+    def __post_init__(self) -> None:
+        _reject_scalar_tensor(self.controls, "TimeOptTiming.controls")
+        _reject_scalar_tensor(self.time, "TimeOptTiming.time")
+        controls = as_numpy(self.controls, name="TimeOptTiming.controls")
+        time = as_numpy(self.time, name="TimeOptTiming.time")
+        if controls.ndim != 2 or controls.shape[1] != 32 or controls.shape[0] < 1:
+            raise value_error(
+                "TimeOptTiming.controls",
+                f"controls must have shape [B,32] with B >= 1, got {controls.shape}",
+            )
+        if (
+            time.ndim != 2
+            or time.shape[0] != controls.shape[0]
+            or time.shape[1] < 2
+        ):
+            raise value_error(
+                "TimeOptTiming.time",
+                f"time must have shape [B,G] with G >= 2, got {time.shape}",
+            )
+        object.__setattr__(self, "controls", controls)
+        object.__setattr__(self, "time", time)
+
+    def to_numpy(self) -> "TimeOptTiming":
+        return _replace_fields(
+            self,
+            controls=np.array(
+                as_numpy(self.controls, name="TimeOptTiming.controls"),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            ),
+            time=np.array(
+                as_numpy(self.time, name="TimeOptTiming.time"),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            ),
+        )
+
+    def to_torch(self) -> "TimeOptTiming":
+        require_torch("TimeOptTiming.to_torch")
+        return _replace_fields(
+            self,
+            controls=as_torch(self.controls, name="TimeOptTiming.controls"),
+            time=as_torch(self.time, name="TimeOptTiming.time"),
+        )
+
+
+def _timing_torch_backed(timing: Any) -> bool:
+    if isinstance(timing, UniformTiming):
+        return _is_torch_array(timing.knot_dt)
+    if isinstance(timing, TimeOptTiming):
+        return _is_torch_array(timing.controls) or _is_torch_array(timing.time)
+    return False
+
+
+def _clone_timing(timing: Any) -> Any:
+    if isinstance(timing, UniformTiming):
+        return _replace_fields(timing, knot_dt=_clone_array(timing.knot_dt))
+    return _replace_fields(
+        timing,
+        controls=_clone_array(timing.controls),
+        time=_clone_array(timing.time),
+    )
+
+
+@dataclass
+class SplineTrajectory:
+    """Complete cubic trajectory with physical timing."""
+
+    control_points: Any
+    joint_names: Any
+    timing: Any
+    degree: int = 3
+
+    def __post_init__(self) -> None:
+        points = as_numpy(
+            self.control_points, name="SplineTrajectory.control_points"
+        )
+        if points.ndim != 3:
+            raise value_error(
+                "SplineTrajectory.control_points",
+                f"control_points must have shape [B,C,D], got {points.shape}",
+            )
+        degree = self.degree
+        if (
+            type(degree) is not int
+            or degree != 3
+            or min(points.shape) < 1
+            or points.shape[1] < 4
+        ):
+            raise value_error(
+                "SplineTrajectory",
+                "SplineTrajectory requires degree=3 and at least four controls",
+            )
+        joint_names = _validate_joint_names(
+            self.joint_names,
+            int(points.shape[-1]),
+            "SplineTrajectory.joint_names",
+        )
+        if joint_names is None:
+            raise value_error(
+                "SplineTrajectory.joint_names", "joint_names must contain nonempty strings"
+            )
+        if not isinstance(self.timing, (UniformTiming, TimeOptTiming)):
+            raise value_error(
+                "SplineTrajectory.timing",
+                "timing must be UniformTiming or TimeOptTiming",
+            )
+        batch = int(points.shape[0])
+        tensors: List[np.ndarray] = [points]
+        if isinstance(self.timing, UniformTiming):
+            knot_dt = _np_array(
+                self.timing.knot_dt, "SplineTrajectory.timing.knot_dt"
+            )
+            if knot_dt.shape != (batch,):
+                raise value_error(
+                    "SplineTrajectory.timing",
+                    "knot_dt must have shape [B]",
+                )
+            tensors.append(knot_dt)
+        else:
+            controls = _np_array(
+                self.timing.controls, "SplineTrajectory.timing.controls"
+            )
+            time = _np_array(self.timing.time, "SplineTrajectory.timing.time")
+            if controls.shape != (batch, 32):
+                raise value_error(
+                    "SplineTrajectory.timing",
+                    "TimeOpt controls must have shape [B,32]",
+                )
+            if time.ndim != 2 or time.shape[0] != batch or time.shape[1] < 2:
+                raise value_error(
+                    "SplineTrajectory.timing",
+                    "TimeOpt time must have shape [B,G] with G >= 2",
+                )
+            tensors.extend((controls, time))
+        if any(
+            tensor.dtype != np.float32 or not tensor.flags.c_contiguous
+            for tensor in tensors
+        ):
+            raise value_error(
+                "SplineTrajectory",
+                "All spline buffers must be contiguous float32 on the same device",
+            )
+        object.__setattr__(self, "control_points", points)
+        object.__setattr__(self, "joint_names", joint_names)
+
+    @property
+    def duration(self) -> Any:
+        points = _np_array(
+            self.control_points, "SplineTrajectory.control_points"
+        )
+        if isinstance(self.timing, UniformTiming):
+            knot_dt = _np_array(
+                self.timing.knot_dt, "SplineTrajectory.timing.knot_dt"
+            )
+            result = (
+                knot_dt * np.float32(points.shape[1] - self.degree)
+            ).astype(np.float32)
+        else:
+            time = _np_array(self.timing.time, "SplineTrajectory.timing.time")
+            result = np.ascontiguousarray(time[:, -1], dtype=np.float32)
+        if _is_torch_array(self.control_points) or _timing_torch_backed(self.timing):
+            return as_torch(result, name="SplineTrajectory.duration")
+        return result
+
+    def clone(self) -> "SplineTrajectory":
+        return _replace_fields(
+            self,
+            control_points=_clone_array(self.control_points),
+            joint_names=list(self.joint_names),
+            timing=_clone_timing(self.timing),
+            degree=self.degree,
+        )
+
+    def to(self, device: Any) -> "SplineTrajectory":
+        normalize_device(device, context="SplineTrajectory.to")
+        return self
+
+    def interpolate(self, dt: float) -> JointState:
+        if (
+            isinstance(dt, (bool, np.bool_))
+            or not isinstance(dt, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(dt))
+            or float(dt) <= 0.0
+        ):
+            raise value_error(
+                "SplineTrajectory.interpolate", "dt must be finite and positive"
+            )
+        raise not_implemented_error(
+            "SplineTrajectory.interpolate",
+            "interpolation requires the CUDA backend; CPU spline values support "
+            "controller handoff only",
+        )
+
+    def to_numpy(self) -> "SplineTrajectory":
+        timing = self.timing
+        if isinstance(timing, UniformTiming):
+            numpy_timing: Any = UniformTiming(
+                as_numpy(timing.knot_dt, name="UniformTiming.knot_dt")
+            )
+        else:
+            numpy_timing = TimeOptTiming(
+                as_numpy(timing.controls, name="TimeOptTiming.controls"),
+                as_numpy(timing.time, name="TimeOptTiming.time"),
+            )
+        return SplineTrajectory(
+            control_points=as_numpy(
+                self.control_points, name="SplineTrajectory.control_points"
+            ),
+            joint_names=list(self.joint_names),
+            timing=numpy_timing,
+            degree=self.degree,
+        )
+
+    def to_torch(self) -> "SplineTrajectory":
+        require_torch("SplineTrajectory.to_torch")
+        timing = self.timing
+        if isinstance(timing, UniformTiming):
+            torch_timing: Any = _replace_fields(
+                timing,
+                knot_dt=as_torch(timing.knot_dt, name="UniformTiming.knot_dt"),
+            )
+        else:
+            torch_timing = _replace_fields(
+                timing,
+                controls=as_torch(timing.controls, name="TimeOptTiming.controls"),
+                time=as_torch(timing.time, name="TimeOptTiming.time"),
+            )
+        return _replace_fields(
+            self,
+            control_points=as_torch(
+                self.control_points, name="SplineTrajectory.control_points"
+            ),
+            joint_names=list(self.joint_names),
+            timing=torch_timing,
+            degree=self.degree,
+        )
+
+
+
+def _join_path(path1: Any, path2: Any) -> str:
+    first = os.fspath(path1) if isinstance(path1, os.PathLike) else str(path1)
+    second = os.fspath(path2) if isinstance(path2, os.PathLike) else str(path2)
+    return os.path.join(first, second)
+
+
+def _contentpath_robot_config_root_path() -> Any:
+    from .content import get_robot_configs_path
+
+    return get_robot_configs_path()
+
+
+def _contentpath_assets_path() -> Any:
+    from .content import get_assets_path
+
+    return get_assets_path()
+
+
+def _contentpath_scene_configs_path() -> Any:
+    from .content import get_scene_configs_path
+
+    return get_scene_configs_path()
+
+
+@dataclass(frozen=True)
+class ContentPath:
+    """Dataclass to store root path of configuration and assets."""
+
+    robot_config_root_path: str = field(
+        default_factory=_contentpath_robot_config_root_path
+    )
+    robot_xrdf_root_path: str = field(
+        default_factory=_contentpath_robot_config_root_path
+    )
+    robot_urdf_root_path: str = field(default_factory=_contentpath_assets_path)
+    robot_asset_root_path: str = field(default_factory=_contentpath_assets_path)
+    scene_config_root_path: str = field(
+        default_factory=_contentpath_scene_configs_path
+    )
+    world_asset_root_path: str = field(default_factory=_contentpath_assets_path)
+    robot_config_absolute_path: Optional[str] = None
+    robot_xrdf_absolute_path: Optional[str] = None
+    robot_urdf_absolute_path: Optional[str] = None
+    robot_asset_absolute_path: Optional[str] = None
+    scene_config_absolute_path: Optional[str] = None
+    robot_config_file: Optional[str] = None
+    robot_xrdf_file: Optional[str] = None
+    robot_urdf_file: Optional[str] = None
+    robot_asset_subroot_path: Optional[str] = None
+    scene_config_file: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "robot_config_root_path",
+            "robot_xrdf_root_path",
+            "robot_urdf_root_path",
+            "robot_asset_root_path",
+            "scene_config_root_path",
+            "world_asset_root_path",
+            "robot_config_absolute_path",
+            "robot_xrdf_absolute_path",
+            "robot_urdf_absolute_path",
+            "robot_asset_absolute_path",
+            "scene_config_absolute_path",
+            "robot_config_file",
+            "robot_xrdf_file",
+            "robot_urdf_file",
+            "robot_asset_subroot_path",
+            "scene_config_file",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and not isinstance(value, (str, os.PathLike)):
+                raise value_error(
+                    "ContentPath",
+                    f"{field_name} must be a path string, got {value!r}",
+                )
+        if self.robot_config_file is not None:
+            if self.robot_config_absolute_path is not None:
+                raise value_error(
+                    "ContentPath",
+                    "robot_config_file and robot_config_absolute_path cannot be "
+                    "provided together.",
+                )
+            object.__setattr__(
+                self,
+                "robot_config_absolute_path",
+                _join_path(self.robot_config_root_path, self.robot_config_file),
+            )
+        if self.robot_xrdf_file is not None:
+            if self.robot_xrdf_absolute_path is not None:
+                raise value_error(
+                    "ContentPath",
+                    "robot_xrdf_file and robot_xrdf_absolute_path cannot be "
+                    "provided together.",
+                )
+            object.__setattr__(
+                self,
+                "robot_xrdf_absolute_path",
+                _join_path(self.robot_xrdf_root_path, self.robot_xrdf_file),
+            )
+        if self.robot_urdf_file is not None:
+            if self.robot_urdf_absolute_path is not None:
+                raise value_error(
+                    "ContentPath",
+                    "robot_urdf_file and robot_urdf_absolute_path cannot be "
+                    "provided together.",
+                )
+            object.__setattr__(
+                self,
+                "robot_urdf_absolute_path",
+                _join_path(self.robot_urdf_root_path, self.robot_urdf_file),
+            )
+        if self.robot_asset_subroot_path is not None:
+            if self.robot_asset_absolute_path is not None:
+                raise value_error(
+                    "ContentPath",
+                    "robot_asset_subroot_path and robot_asset_absolute_path cannot be "
+                    "provided together.",
+                )
+            object.__setattr__(
+                self,
+                "robot_asset_absolute_path",
+                _join_path(
+                    self.robot_asset_root_path, self.robot_asset_subroot_path
+                ),
+            )
+        if self.scene_config_file is not None:
+            if self.scene_config_absolute_path is not None:
+                raise value_error(
+                    "ContentPath",
+                    "scene_config_file and scene_config_absolute_path cannot be "
+                    "provided together.",
+                )
+            object.__setattr__(
+                self,
+                "scene_config_absolute_path",
+                _join_path(self.scene_config_root_path, self.scene_config_file),
+            )
+
+    def get_robot_configuration_path(self) -> Any:
+        """Get the robot configuration path."""
+        if self.robot_config_absolute_path is None:
+            if self.robot_xrdf_absolute_path is None:
+                raise value_error(
+                    "ContentPath.get_robot_configuration_path",
+                    "No Robot configuration file found",
+                )
+            return self.robot_xrdf_absolute_path
+        return self.robot_config_absolute_path

@@ -529,11 +529,33 @@ def _probe_config_field_construct(ctx: ProbeContext) -> None:
     ctx.symbol_obj(**kwargs)
 
 
+def _probe_spline_trajectory_interpolate_cuda_only(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj):
+        raise ProbeSetupError(
+            "expected class symbol for spline_trajectory_interpolate_cuda_only probe; "
+            f"actual {type(ctx.symbol_obj).__name__}"
+        )
+    uniform_timing = getattr(ctx.module_obj, "UniformTiming", None)
+    if not inspect.isclass(uniform_timing):
+        raise ProbeSetupError(
+            "expected spline_trajectory_interpolate_cuda_only probe to find UniformTiming; "
+            f"actual {uniform_timing!r}"
+        )
+    timing = uniform_timing([0.1])
+    trajectory = ctx.symbol_obj(
+        control_points=[[[0.0], [0.0], [0.0], [0.0]]],
+        joint_names=["joint_a"],
+        timing=timing,
+    )
+    trajectory.interpolate(0.01)
+
+
 PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "call_symbol": _probe_call_symbol,
     "instance_method_call": _probe_instance_method_call,
     "class_method_call": _probe_class_method_call,
     "config_field_construct": _probe_config_field_construct,
+    "spline_trajectory_interpolate_cuda_only": _probe_spline_trajectory_interpolate_cuda_only,
 }
 
 
@@ -3638,7 +3660,15 @@ class ApiContractSelfTests(unittest.TestCase):
         _SELFTEST_TMP_ROOT = Path(tempfile.mkdtemp(prefix=SELF_TEST_TEMP_PREFIX))
         print(f"api_contract self-test temp root: {_SELFTEST_TMP_ROOT}", flush=True)
         cls.surface = json.loads(DEFAULT_SURFACE.read_text(encoding="utf-8"))
-        cls.registry = json.loads(DEFAULT_REGISTRY.read_text(encoding="utf-8"))
+        cls.registry = {
+            "schema_version": 1,
+            "description": (
+                "Isolated empty registry fixture for fake-package self-test cases; "
+                "live module registry entries target real stubs, not generated fakes."
+            ),
+            "allowed_categories": list(CATEGORY_ORDER),
+            "unsupported": [],
+        }
 
     def _build_case(
         self,
