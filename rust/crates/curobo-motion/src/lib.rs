@@ -16,6 +16,7 @@ pub mod planner;
 
 pub use batch::{BatchMotionPlanner, BatchPlanResult, BatchProblem, BatchProblemOutcome};
 pub use planner::{
-    AttemptKind, MotionPlanner, MotionPlannerConfig, MotionPlannerError, MotionPlannerResult,
-    MotionPlannerStatus, PlannerError, PlannerTelemetry,
+    AttemptKind, GoalsetSelection, GraphCallTelemetry, MotionPlanner, MotionPlannerConfig,
+    MotionPlannerError, MotionPlannerResult, MotionPlannerStatus, PlannerError, PlannerTelemetry,
+    WaypointPlanOptions,
 };
