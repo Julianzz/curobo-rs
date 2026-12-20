@@ -31,6 +31,36 @@ LEGACY_NAMES = (
     "version",
 )
 
+# D4 public submodules that Python may attach to the package on import.
+KNOWN_SUBMODULES = frozenset(
+    {
+        "kinematics",
+        "inverse_kinematics",
+        "trajectory_optimizer",
+        "trajectory_timeopt",
+        "motion_planner",
+        "batch_motion_planner",
+        "model_predictive_control",
+        "motion_retargeter",
+        "scene",
+        "types",
+        "collision_checking",
+        "servo",
+        "sphere_fit",
+        "perception",
+        "robot_builder",
+        "robot_parser",
+        "viewer",
+        "config_io",
+        "logging",
+        "profiling",
+        "runtime",
+        "optim",
+        "rollout",
+        "content",
+    }
+)
+
 # Captured from the pre-change legacy _native module before T13 edits.
 EXPECTED_CALL_SIGNATURES = {
     "Robot": "(robot_yaml, assets_root)",
@@ -101,7 +131,19 @@ class LegacyCompatibilityTest(unittest.TestCase):
     def test_top_level_exports_match_legacy_allowlist(self) -> None:
         self.assertEqual(set(curobo_py.__all__), set(LEGACY_NAMES) | {"__version__"})
         public = {name for name in vars(curobo_py) if not name.startswith("_")}
-        self.assertEqual(public, set(LEGACY_NAMES))
+        # Importing a known D4 submodule binds the submodule object on the package;
+        # tolerate only those attributes and reject every other public name.
+        imported_submodules = {
+            name
+            for name in public & KNOWN_SUBMODULES
+            if inspect.ismodule(vars(curobo_py)[name])
+        }
+        unexpected = public - imported_submodules - set(LEGACY_NAMES)
+        self.assertFalse(
+            unexpected,
+            f"unexpected public curobo_py attributes: {sorted(unexpected)}",
+        )
+        self.assertEqual(public - imported_submodules, set(LEGACY_NAMES))
 
     def test_legacy_symbols_are_native_objects(self) -> None:
         native = importlib.import_module("curobo_py._native")
