@@ -683,6 +683,51 @@ def _probe_kinematics_mesh_unsupported(ctx: ProbeContext) -> None:
     )
 
 
+def _probe_ik_solver_member_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj) or ctx.symbol_name != "InverseKinematics":
+        raise ProbeSetupError(
+            "expected InverseKinematics class symbol for ik_solver_member_unsupported probe; "
+            f"actual {ctx.symbol_name!r} ({type(ctx.symbol_obj).__name__})"
+        )
+    if ctx.member_name is None:
+        raise ProbeSetupError("ik_solver_member_unsupported requires a 'member' target")
+    kinematics_cls = getattr(ctx.module_obj, "KinematicsCfg", None)
+    robot_cls = getattr(ctx.module_obj, "RobotCfg", None)
+    cfg_cls = getattr(ctx.module_obj, "InverseKinematicsCfg", None)
+    if not (
+        inspect.isclass(kinematics_cls)
+        and inspect.isclass(robot_cls)
+        and inspect.isclass(cfg_cls)
+    ):
+        raise ProbeSetupError(
+            "ik_solver_member_unsupported requires KinematicsCfg, RobotCfg and "
+            "InverseKinematicsCfg on the module"
+        )
+    content = Path(__file__).resolve().parents[4] / "curobo" / "content"
+    kinematics = kinematics_cls.from_robot_yaml_file(
+        str(content / "configs" / "robot" / "franka.yml"),
+        urdf_path=str(
+            content
+            / "assets"
+            / "robot"
+            / "franka_description"
+            / "franka_panda.urdf"
+        ),
+    )
+    robot = robot_cls(kinematics=kinematics, device_cfg=kinematics.device_cfg)
+    cfg = cfg_cls.create(robot=robot)
+    instance = ctx.symbol_obj(cfg)
+    try:
+        member = getattr(instance, ctx.member_name)
+        if callable(member):
+            member(
+                *_probe_args(ctx.entry, "member_args"),
+                **_probe_kwargs(ctx.entry, "member_kwargs"),
+            )
+    finally:
+        instance.destroy()
+
+
 PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "call_symbol": _probe_call_symbol,
     "instance_method_call": _probe_instance_method_call,
@@ -693,6 +738,7 @@ PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "config_create_unsupported": _probe_config_create_unsupported,
     "optim_custom_rollout_unsupported": _probe_optim_custom_rollout_unsupported,
     "kinematics_mesh_unsupported": _probe_kinematics_mesh_unsupported,
+    "ik_solver_member_unsupported": _probe_ik_solver_member_unsupported,
 }
 
 

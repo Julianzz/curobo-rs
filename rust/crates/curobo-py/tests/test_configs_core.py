@@ -175,7 +175,10 @@ class T1SurfaceTests(unittest.TestCase):
         self.assertIs(TrajectoryOptimizerCfg, TrajOptSolverCfg)
         self.assertEqual(TrajOptSolverCfg.__name__, "TrajOptSolverCfg")
         self.assertFalse(hasattr(KinematicsCfg, "create"))
-        self.assertEqual(list(ik_module.__all__), ["InverseKinematicsCfg"])
+        self.assertEqual(
+            list(ik_module.__all__),
+            ["InverseKinematics", "InverseKinematicsCfg", "InverseKinematicsResult"],
+        )
         self.assertEqual(
             list(traj_module.__all__), ["TrajectoryOptimizerCfg"]
         )

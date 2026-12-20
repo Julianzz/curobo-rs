@@ -49,7 +49,7 @@ pub use mpc::{
     MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcReuseCounters, MpcStatus,
 };
 pub use result::IkResult;
-pub use solver::IkSolver;
+pub use solver::{IkSolver, LinkInertialUpdate};
 pub use trajopt::{
     SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
 };

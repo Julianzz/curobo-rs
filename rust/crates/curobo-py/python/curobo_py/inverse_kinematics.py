@@ -1,35 +1,55 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inverse-kinematics solver configuration for curobo_py.
+"""Inverse-kinematics solver facade and configuration for curobo_py.
 
-The module provides the public ``InverseKinematicsCfg`` alias (defined as
-``IKSolverCfg``) and the internal solver-core configs it composes, without
-constructing a solver or requiring torch.
+The module provides ``InverseKinematics`` (defined as ``IKSolver``),
+``InverseKinematicsCfg`` (defined as ``IKSolverCfg``) and
+``InverseKinematicsResult`` (defined as ``IKSolverResult``). Solves run in the
+reusable Rust ``curobo_solver::IkSolver`` through ``curobo_py._native`` and
+return NumPy arrays by default without requiring torch.
 """
 
 from __future__ import annotations
 
 import copy
 import math
+import time
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, Union
 
-from ._errors import not_implemented_error, value_error
+import numpy as np
+
+from . import _native
+from ._compat import as_numpy
+from ._errors import not_implemented_error, runtime_error, value_error
 from .config_io import load_yaml
 from .content import get_scene_configs_path, get_task_configs_path
 from .kinematics import (
+    Kinematics,
+    KinematicsCfg,
     RobotCfg,
     _bool,
     _finite_float,
     _integer,
+    _loader_config_json,
     _string,
     resolve_robot_config,
 )
-from .types import ControlSpace, DeviceCfg, SplineLayout
+from .types import (
+    ControlSpace,
+    DeviceCfg,
+    GoalToolPose,
+    JointState,
+    SplineLayout,
+    ToolPoseCriteria,
+    ToolRelativeTransformCriteria,
+    ToolVelocityLimitCriteria,
+)
 
-__all__ = ["InverseKinematicsCfg"]
+__all__ = ["InverseKinematics", "InverseKinematicsCfg", "InverseKinematicsResult"]
 
 
 @dataclass
@@ -995,6 +1015,1144 @@ class IKSolverCfg:
 
 
 InverseKinematicsCfg = IKSolverCfg
+
+
+def _robot_config_json(config: IKSolverCfg) -> str:
+    robot_config = config.robot_config
+    if not isinstance(robot_config, RobotCfg) or not isinstance(
+        robot_config.kinematics, KinematicsCfg
+    ):
+        raise value_error(
+            "InverseKinematics.config",
+            "robot_config must carry a KinematicsCfg",
+        )
+    loader = robot_config.kinematics.generator_config
+    if loader is None:
+        raise value_error(
+            "InverseKinematics.config",
+            "robot_config.kinematics.generator_config is required to build the native solver",
+        )
+    return _loader_config_json(loader)
+
+
+def _initial_scene_config(config: IKSolverCfg) -> Any:
+    scene_cfg = getattr(config.core_cfg, "scene_collision_cfg", None)
+    if scene_cfg is None:
+        return None
+    scene_model = getattr(scene_cfg, "scene_model", None)
+    if scene_model is None:
+        return None
+    if isinstance(scene_model, dict):
+        from .scene import Scene
+
+        return Scene.create(copy.deepcopy(scene_model))
+    return scene_model
+
+
+def _lbfgs_iterations(config: IKSolverCfg) -> int:
+    for optimizer in config.optimizer_configs:
+        solver_type = str(getattr(optimizer, "solver_type", "")).lower()
+        solver_name = str(getattr(optimizer, "solver_name", "")).lower()
+        if "lbfgs" in solver_type or "lbfgs" in solver_name:
+            return max(1, int(optimizer.num_iters))
+    return 30
+
+
+def _matrix_payload(value: Any, name: str) -> List[float]:
+    array = as_numpy(value, name=name)
+    if array.shape != (3, 3):
+        raise value_error(name, f"expected shape (3, 3), got {tuple(array.shape)}")
+    return array.reshape(-1).tolist()
+
+
+def _vector_payload(value: Any, name: str, length: int) -> List[float]:
+    array = as_numpy(value, name=name)
+    flat = array.reshape(-1)
+    if flat.size != length:
+        raise value_error(
+            name, f"expected {length} values, got shape {tuple(array.shape)}"
+        )
+    return flat.tolist()
+
+
+def _criteria_scalar(value: Any, name: str) -> float:
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise value_error(name, f"expected a finite scalar, got {value!r}") from error
+    if raw.dtype.kind not in ("b", "i", "u", "f"):
+        raise value_error(name, f"expected a numeric scalar, got dtype {raw.dtype}")
+    flat = raw.reshape(-1)
+    if flat.size != 1:
+        raise value_error(
+            name, f"expected a single value, got shape {tuple(raw.shape)}"
+        )
+    number = float(flat[0])
+    if not math.isfinite(number):
+        raise value_error(name, f"expected a finite value, got {value!r}")
+    return number
+
+
+def _tool_pose_criteria_payload(criteria: ToolPoseCriteria) -> List[float]:
+    payload: List[float] = []
+    for name in (
+        "terminal_position_projector",
+        "terminal_rotation_projector",
+        "path_position_projector",
+        "path_rotation_projector",
+    ):
+        payload.extend(
+            _matrix_payload(getattr(criteria, name), f"ToolPoseCriteria.{name}")
+        )
+    for name in (
+        "terminal_position_axis_scale",
+        "terminal_rotation_axis_scale",
+        "path_position_axis_scale",
+        "path_rotation_axis_scale",
+    ):
+        payload.extend(
+            _vector_payload(
+                getattr(criteria, name), f"ToolPoseCriteria.{name}", 3
+            )
+        )
+    for name in ("terminal_tolerance", "path_tolerance"):
+        payload.extend(
+            _vector_payload(getattr(criteria, name), f"ToolPoseCriteria.{name}", 2)
+        )
+    payload.append(
+        _flag_value(
+            criteria.enforce_terminal_tolerance,
+            "ToolPoseCriteria.enforce_terminal_tolerance",
+        )
+    )
+    payload.append(
+        _flag_value(
+            criteria.enforce_path_tolerance,
+            "ToolPoseCriteria.enforce_path_tolerance",
+        )
+    )
+    frame = _criteria_scalar(criteria.error_frame, "ToolPoseCriteria.error_frame")
+    frame_value = int(round(frame))
+    if frame_value not in (0, 1):
+        raise value_error(
+            "ToolPoseCriteria.error_frame",
+            f"expected 0 (world) or 1 (goal), got {frame_value}",
+        )
+    payload.append(float(frame_value))
+    return payload
+
+
+def _flag_value(value: Any, name: str) -> float:
+    return 1.0 if _criteria_scalar(value, name) > 0.5 else 0.0
+
+
+def _relative_criteria_payload(criteria: ToolRelativeTransformCriteria) -> List[float]:
+    payload: List[float] = []
+    for name in ("position_projector", "rotation_projector"):
+        payload.extend(
+            _matrix_payload(
+                getattr(criteria, name), f"ToolRelativeTransformCriteria.{name}"
+            )
+        )
+    for name in ("position_axis_scale", "rotation_axis_scale"):
+        payload.extend(
+            _vector_payload(
+                getattr(criteria, name), f"ToolRelativeTransformCriteria.{name}", 3
+            )
+        )
+    payload.extend(
+        _vector_payload(
+            criteria.tolerance, "ToolRelativeTransformCriteria.tolerance", 2
+        )
+    )
+    return payload
+
+
+def _velocity_limit_payload(criteria: ToolVelocityLimitCriteria) -> List[float]:
+    payload: List[float] = []
+    for name in ("linear_projector", "angular_projector"):
+        payload.extend(
+            _matrix_payload(
+                getattr(criteria, name), f"ToolVelocityLimitCriteria.{name}"
+            )
+        )
+    for name in ("linear_axis_scale", "angular_axis_scale"):
+        payload.extend(
+            _vector_payload(
+                getattr(criteria, name), f"ToolVelocityLimitCriteria.{name}", 3
+            )
+        )
+    payload.append(
+        _criteria_scalar(
+            criteria.max_linear_speed, "ToolVelocityLimitCriteria.max_linear_speed"
+        )
+    )
+    payload.append(
+        _criteria_scalar(
+            criteria.max_angular_speed,
+            "ToolVelocityLimitCriteria.max_angular_speed",
+        )
+    )
+    return payload
+
+
+def _clone_result_field(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    clone = getattr(value, "clone", None)
+    if callable(clone):
+        return clone()
+    if isinstance(value, dict):
+        return {key: _clone_result_field(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_result_field(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_result_field(item) for item in value)
+    return copy.deepcopy(value)
+
+
+@dataclass
+class IKSolverResult:
+    """Result of one inverse-kinematics solve."""
+
+    success: Any
+    solution: Optional[Any] = None
+    js_solution: Optional[JointState] = None
+    position_error: Optional[Any] = None
+    rotation_error: Optional[Any] = None
+    cspace_error: Optional[Any] = None
+    goalset_index: Optional[Any] = None
+    solve_time: float = 0.0
+    total_time: float = 0.0
+    debug_info: Dict[str, Any] = field(default_factory=dict)
+    optimized_seeds: Optional[Any] = None
+    metrics: Optional[Any] = None
+    position_tolerance: float = 0.0
+    orientation_tolerance: float = 0.0
+    seed_rank: Optional[Any] = None
+    seed_cost: Optional[Any] = None
+    batch_size: int = 0
+    num_seeds: int = 0
+    total_cost_reshaped: Optional[Any] = None
+    solution_state: Optional[Any] = None
+    feasible: Optional[Any] = None
+
+    def clone(self) -> "IKSolverResult":
+        """Return an independent copy of this result."""
+        values = {
+            item.name: _clone_result_field(getattr(self, item.name))
+            for item in dataclass_fields(self)
+        }
+        return IKSolverResult(**values)
+
+    def copy_successful_solutions(self, other: "IKSolverResult") -> None:
+        """Copy successful ``(batch, seed)`` entries from ``other`` into self."""
+        if not isinstance(other, IKSolverResult):
+            raise value_error(
+                "IKSolverResult.copy_successful_solutions",
+                f"expected an IKSolverResult, got {type(other).__name__}",
+            )
+        if self.success is None:
+            raise value_error(
+                "IKSolverResult.copy_successful_solutions", "success is not set"
+            )
+        if other.success is None:
+            raise value_error(
+                "IKSolverResult.copy_successful_solutions",
+                "other.success is not set",
+            )
+        self_success = np.asarray(self.success)
+        other_success = np.asarray(other.success).astype(bool)
+        if self_success.shape != other_success.shape or self_success.ndim != 2:
+            raise value_error(
+                "IKSolverResult.copy_successful_solutions",
+                f"success shapes must match as 2D, got {self_success.shape} and {other_success.shape}",
+            )
+        if self_success.dtype != np.bool_:
+            self_success = self_success.astype(bool)
+            self.success = self_success
+        rows, columns = np.nonzero(other_success)
+        self_success[rows, columns] = True
+        for name in (
+            "position_error",
+            "rotation_error",
+            "goalset_index",
+            "seed_cost",
+            "feasible",
+            "solution",
+            "optimized_seeds",
+            "seed_rank",
+            "total_cost_reshaped",
+        ):
+            destination = getattr(self, name)
+            source = getattr(other, name)
+            if destination is None or source is None:
+                continue
+            destination_array = np.asarray(destination)
+            source_array = np.asarray(source)
+            if destination_array.shape != source_array.shape:
+                raise value_error(
+                    "IKSolverResult.copy_successful_solutions",
+                    f"{name}.shape: {destination_array.shape} != {source_array.shape}",
+                )
+            if destination_array.ndim < 2:
+                raise value_error(
+                    "IKSolverResult.copy_successful_solutions",
+                    f"{name} must have at least two axes, got shape {destination_array.shape}",
+                )
+            destination_array[rows, columns] = source_array[rows, columns]
+        if self.js_solution is not None and other.js_solution is not None:
+            if not isinstance(self.js_solution, JointState) or not isinstance(
+                other.js_solution, JointState
+            ):
+                raise value_error(
+                    "IKSolverResult.copy_successful_solutions",
+                    "js_solution must be a JointState on both results",
+                )
+            for name in ("position", "velocity", "acceleration", "jerk"):
+                destination = getattr(self.js_solution, name, None)
+                source = getattr(other.js_solution, name, None)
+                if destination is None or source is None:
+                    continue
+                destination_array = np.asarray(destination)
+                source_array = np.asarray(source)
+                if destination_array.shape != source_array.shape:
+                    raise value_error(
+                        "IKSolverResult.copy_successful_solutions",
+                        f"js_solution.{name}.shape mismatch",
+                    )
+                if destination_array.ndim >= 2:
+                    destination_array[rows, columns] = source_array[rows, columns]
+        return None
+
+    def copy_at_batch_indices(self, other: "IKSolverResult", mask: Any) -> None:
+        """Overwrite batch slices selected by ``mask`` from ``other``."""
+        if not isinstance(other, IKSolverResult):
+            raise value_error(
+                "IKSolverResult.copy_at_batch_indices",
+                f"expected an IKSolverResult, got {type(other).__name__}",
+            )
+        mask_array = np.asarray(mask)
+        if mask_array.dtype != np.bool_:
+            if mask_array.dtype.kind in ("i", "u") and bool(
+                np.all((mask_array == 0) | (mask_array == 1))
+            ):
+                mask_array = mask_array.astype(bool)
+            else:
+                raise value_error(
+                    "IKSolverResult.copy_at_batch_indices.mask",
+                    f"mask must be boolean, got dtype {mask_array.dtype}",
+                )
+        if mask_array.ndim != 1:
+            raise value_error(
+                "IKSolverResult.copy_at_batch_indices.mask",
+                f"mask must be 1D, got shape {mask_array.shape}",
+            )
+        for name in (
+            "success",
+            "solution",
+            "position_error",
+            "rotation_error",
+            "cspace_error",
+            "goalset_index",
+            "feasible",
+            "optimized_seeds",
+            "total_cost_reshaped",
+            "seed_rank",
+            "seed_cost",
+        ):
+            destination = getattr(self, name)
+            source = getattr(other, name)
+            if destination is None or source is None:
+                continue
+            destination_array = np.asarray(destination)
+            source_array = np.asarray(source)
+            if (
+                destination_array.shape != source_array.shape
+                or destination_array.ndim == 0
+                or destination_array.shape[0] != mask_array.size
+            ):
+                continue
+            destination_array[mask_array] = source_array[mask_array]
+        if self.js_solution is not None and other.js_solution is not None:
+            if isinstance(self.js_solution, JointState) and isinstance(
+                other.js_solution, JointState
+            ):
+                for name in ("position", "velocity", "acceleration", "jerk", "dt"):
+                    destination = getattr(self.js_solution, name, None)
+                    source = getattr(other.js_solution, name, None)
+                    if destination is None or source is None:
+                        continue
+                    destination_array = np.asarray(destination)
+                    source_array = np.asarray(source)
+                    if (
+                        destination_array.shape == source_array.shape
+                        and destination_array.ndim >= 1
+                        and destination_array.shape[0] == mask_array.size
+                    ):
+                        destination_array[mask_array] = source_array[mask_array]
+        return None
+
+
+InverseKinematicsResult = IKSolverResult
+
+
+class _SolverCoreFacade:
+    """Attribute view over the native solver for the Python ``core`` attribute."""
+
+    def __init__(self, solver: "IKSolver") -> None:
+        self._solver = solver
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._solver, name)
+
+
+class _SeedIkSolverFacade:
+    """Native-backed view for the Python ``seed_ik_solver`` attribute."""
+
+    def __init__(self, solver: "IKSolver") -> None:
+        self._solver = solver
+
+    @property
+    def use_cuda_graph(self) -> bool:
+        return bool(self._solver.config.use_cuda_graph)
+
+    def reset_seed(self) -> None:
+        self._solver.reset_seed()
+
+    def update_tool_pose_criteria(self, tool_pose_criteria: Dict[str, ToolPoseCriteria]) -> None:
+        self._solver.update_tool_pose_criteria(tool_pose_criteria)
+
+    def destroy(self) -> None:
+        return None
+
+
+class IKSolver:
+    """Inverse-kinematics solver backed by the Rust solver core."""
+
+    def __init__(
+        self,
+        config: IKSolverCfg,
+        scene_collision_checker: Optional[Any] = None,
+    ) -> None:
+        if not isinstance(config, IKSolverCfg):
+            raise value_error(
+                "InverseKinematics.config",
+                f"expected an IKSolverCfg, got {type(config).__name__}",
+            )
+        if scene_collision_checker is not None:
+            raise not_implemented_error(
+                "InverseKinematics.scene_collision_checker",
+                "[OUT_OF_SCOPE_INTERNALS] external SceneCollision objects are not "
+                "supported in stage 1; configure scene_model or call update_world",
+            )
+        self._destroyed = True
+        self.config = config
+        self._kinematics: Optional[Kinematics] = None
+        self.core = _SolverCoreFacade(self)
+        self.seed_ik_solver = (
+            _SeedIkSolverFacade(self) if bool(config.use_lm_seed) else None
+        )
+        tool_count = len(config.robot_config.kinematics.tool_frames)
+        lm_iterations = 16 if tool_count <= 1 else (20 if tool_count == 2 else 30)
+        lbfgs_iterations = _lbfgs_iterations(config)
+        if (
+            config.override_iters_for_multi_link_ik is not None
+            and tool_count > 1
+        ):
+            lbfgs_iterations = max(
+                lbfgs_iterations, int(config.override_iters_for_multi_link_ik)
+            )
+        self._native = _native.NativeIkSolver(
+            _robot_config_json(config),
+            int(config.max_batch_size),
+            int(config.max_goalset),
+            int(config.num_seeds),
+            float(config.position_tolerance),
+            float(config.orientation_tolerance),
+            float(config.optimizer_collision_activation_distance),
+            float(config.seed_position_weight),
+            float(config.seed_orientation_weight),
+            bool(config.self_collision_check),
+            bool(config.success_requires_convergence),
+            bool(config.exit_early),
+            float(config.exit_early_batch_success_threshold),
+            float(config.position_rank_weight),
+            float(config.orientation_rank_weight),
+            float(config.cspace_rank_weight),
+            int(config.random_seed),
+            lm_iterations,
+            lbfgs_iterations,
+            5000.0,
+            5000.0,
+        )
+        self._destroyed = False
+        initial_scene = _initial_scene_config(config)
+        if initial_scene is not None:
+            self.update_world(initial_scene)
+
+    def _ensure_alive(self) -> None:
+        if self._destroyed:
+            raise runtime_error(
+                "InverseKinematics",
+                "native handle has been destroyed",
+            )
+
+    def _get_kinematics(self) -> Kinematics:
+        if self._kinematics is None:
+            self._kinematics = Kinematics(self.config.robot_config.kinematics)
+        return self._kinematics
+
+    def _build_result(self, raw: Dict[str, Any], elapsed: float) -> IKSolverResult:
+        success = np.ascontiguousarray(raw["success"], dtype=bool)
+        solution = np.ascontiguousarray(raw["solution"], dtype=np.float32)
+        full_solution = np.ascontiguousarray(raw["full_solution"], dtype=np.float32)
+        full_names = list(raw["full_joint_names"])
+        js_solution = JointState.from_position(full_solution, joint_names=full_names)
+        batch_size = int(raw["batch_size"])
+        num_seeds = int(raw["num_seeds"])
+        seed_index = np.ascontiguousarray(raw["seed_index"], dtype=np.int64)
+        batch_offsets = (np.arange(batch_size, dtype=np.int64) * num_seeds)[:, None]
+        debug_info: Dict[str, Any] = {
+            "seed_idx": seed_index + batch_offsets,
+            "seed_index": seed_index.copy(),
+        }
+        return IKSolverResult(
+            success=success,
+            solution=solution,
+            js_solution=js_solution,
+            position_error=np.ascontiguousarray(raw["position_error"], dtype=np.float32),
+            rotation_error=np.ascontiguousarray(raw["rotation_error"], dtype=np.float32),
+            cspace_error=None,
+            goalset_index=np.ascontiguousarray(raw["goalset_index"], dtype=np.int64),
+            solve_time=float(elapsed),
+            total_time=float(elapsed),
+            debug_info=debug_info,
+            optimized_seeds=np.ascontiguousarray(raw["optimized_seeds"], dtype=np.float32),
+            metrics=None,
+            position_tolerance=float(self.config.position_tolerance),
+            orientation_tolerance=float(self.config.orientation_tolerance),
+            seed_rank=None,
+            seed_cost=np.ascontiguousarray(raw["seed_cost"], dtype=np.float32),
+            batch_size=batch_size,
+            num_seeds=num_seeds,
+            total_cost_reshaped=None,
+            solution_state=None,
+            feasible=np.ascontiguousarray(raw["feasible"], dtype=bool),
+        )
+
+    @property
+    def kinematics(self) -> Kinematics:
+        self._ensure_alive()
+        return self._get_kinematics()
+
+    @property
+    def action_dim(self) -> int:
+        self._ensure_alive()
+        return int(self._native.dof)
+
+    @property
+    def action_horizon(self) -> int:
+        self._ensure_alive()
+        transition = getattr(self.config.core_cfg, "transition_model_cfg", None)
+        if transition is None:
+            return 1
+        return int(transition.native_horizon)
+
+    @property
+    def joint_names(self) -> List[str]:
+        self._ensure_alive()
+        return list(self._native.joint_names)
+
+    @property
+    def tool_frames(self) -> List[str]:
+        self._ensure_alive()
+        return list(self._native.tool_frames)
+
+    @property
+    def default_joint_position(self) -> np.ndarray:
+        self._ensure_alive()
+        return np.ascontiguousarray(
+            self._get_kinematics().default_joint_position, dtype=np.float32
+        )
+
+    @property
+    def default_joint_state(self) -> JointState:
+        self._ensure_alive()
+        return JointState.from_position(
+            self.default_joint_position, joint_names=self.joint_names
+        )
+
+    @property
+    def device_cfg(self) -> DeviceCfg:
+        self._ensure_alive()
+        return self.config.device_cfg
+
+    @property
+    def problem_batch_size(self) -> int:
+        self._ensure_alive()
+        return int(self._native.problem_batch_size)
+
+    def _unsupported_property(self, name: str) -> Any:
+        self._ensure_alive()
+        raise not_implemented_error(
+            f"InverseKinematics.{name}",
+            "[OUT_OF_SCOPE_INTERNALS] Python SolverCore and rollout objects are "
+            "not exposed by the stage-1 Rust IK solver",
+        )
+
+    @property
+    def optimizer(self) -> Any:
+        return self._unsupported_property("optimizer")
+
+    @property
+    def metrics_rollout(self) -> Any:
+        return self._unsupported_property("metrics_rollout")
+
+    @property
+    def auxiliary_rollout(self) -> Any:
+        return self._unsupported_property("auxiliary_rollout")
+
+    @property
+    def transition_model(self) -> Any:
+        return self._unsupported_property("transition_model")
+
+    @property
+    def scene_collision_checker(self) -> Any:
+        return self._unsupported_property("scene_collision_checker")
+
+    @property
+    def goal_registry_manager(self) -> Any:
+        return self._unsupported_property("goal_registry_manager")
+
+    @property
+    def solve_state(self) -> Any:
+        return self._unsupported_property("solve_state")
+
+    @property
+    def seed_manager(self) -> Any:
+        return self._unsupported_property("seed_manager")
+
+    def compute_kinematics(self, state: JointState) -> Any:
+        self._ensure_alive()
+        return self._get_kinematics().compute_kinematics(state)
+
+    def get_active_js(self, full_js: JointState) -> JointState:
+        self._ensure_alive()
+        return self._get_kinematics().get_active_js(full_js)
+
+    def get_full_js(self, active_js: JointState) -> JointState:
+        self._ensure_alive()
+        return self._get_kinematics().get_full_js(active_js)
+
+    def get_all_rollout_instances(self, **kwargs: Any) -> Any:
+        self._ensure_alive()
+        raise not_implemented_error(
+            "InverseKinematics.get_all_rollout_instances",
+            "[OUT_OF_SCOPE_INTERNALS] Python RobotRollout instances are not exposed "
+            "by the stage-1 Rust IK solver",
+        )
+
+    def sample_configs(
+        self, num_samples: int, rejection_ratio: int = 10
+    ) -> np.ndarray:
+        self._ensure_alive()
+        if isinstance(num_samples, bool) or not isinstance(
+            num_samples, (int, np.integer)
+        ):
+            raise value_error(
+                "InverseKinematics.sample_configs.num_samples",
+                f"expected an integer, got {num_samples!r}",
+            )
+        num_samples = int(num_samples)
+        rejection_ratio = _integer(
+            rejection_ratio,
+            "InverseKinematics.sample_configs.rejection_ratio",
+            minimum=1,
+        )
+        if num_samples <= 0:
+            return np.zeros((1, int(self._native.dof)), dtype=np.float32)
+        return np.ascontiguousarray(
+            self._native.sample_configs(num_samples, rejection_ratio),
+            dtype=np.float32,
+        )
+
+    def update_link_inertial(
+        self,
+        link_name: str,
+        mass: Optional[float] = None,
+        com: Optional[Any] = None,
+        inertia: Optional[Any] = None,
+    ) -> None:
+        self._ensure_alive()
+        if not isinstance(link_name, str) or not link_name.strip():
+            raise value_error(
+                "InverseKinematics.update_link_inertial.link_name",
+                f"expected a non-empty string, got {link_name!r}",
+            )
+        mass_value = None
+        if mass is not None:
+            mass_value = _finite_float(
+                mass, "InverseKinematics.update_link_inertial.mass"
+            )
+        com_value = None
+        if com is not None:
+            com_value = _vector_payload(
+                com, "InverseKinematics.update_link_inertial.com", 3
+            )
+        inertia_value = None
+        if inertia is not None:
+            inertia_value = _vector_payload(
+                inertia, "InverseKinematics.update_link_inertial.inertia", 6
+            )
+        self._native.update_link_inertial(link_name, mass_value, com_value, inertia_value)
+        return None
+
+    def update_links_inertial(
+        self, link_properties: Dict[str, Dict[str, Any]]
+    ) -> None:
+        self._ensure_alive()
+        if not isinstance(link_properties, dict):
+            raise value_error(
+                "InverseKinematics.update_links_inertial.link_properties",
+                f"expected a mapping, got {type(link_properties).__name__}",
+            )
+        if not link_properties:
+            raise value_error(
+                "InverseKinematics.update_links_inertial.link_properties",
+                "link_properties cannot be empty",
+            )
+        payload = []
+        for link_name, properties in link_properties.items():
+            if not isinstance(link_name, str) or not link_name.strip():
+                raise value_error(
+                    "InverseKinematics.update_links_inertial.link_properties",
+                    f"link names must be non-empty strings, got {link_name!r}",
+                )
+            if not isinstance(properties, dict):
+                raise value_error(
+                    "InverseKinematics.update_links_inertial.link_properties",
+                    f"properties for link '{link_name}' must be a mapping, got "
+                    f"{type(properties).__name__}",
+                )
+            if not properties:
+                raise value_error(
+                    "InverseKinematics.update_links_inertial.link_properties",
+                    f"No properties specified for link '{link_name}'",
+                )
+            unknown = sorted(set(properties) - {"mass", "com", "inertia"})
+            if unknown:
+                raise value_error(
+                    "InverseKinematics.update_links_inertial.link_properties",
+                    f"unknown inertial properties {unknown} for link '{link_name}'",
+                )
+            mass_val = properties.get("mass")
+            mass_value = (
+                None
+                if mass_val is None
+                else _finite_float(
+                    mass_val,
+                    f"InverseKinematics.update_links_inertial['{link_name}'].mass",
+                )
+            )
+            com_val = properties.get("com")
+            com_value = (
+                None
+                if com_val is None
+                else _vector_payload(
+                    com_val,
+                    f"InverseKinematics.update_links_inertial['{link_name}'].com",
+                    3,
+                )
+            )
+            inertia_val = properties.get("inertia")
+            inertia_value = (
+                None
+                if inertia_val is None
+                else _vector_payload(
+                    inertia_val,
+                    f"InverseKinematics.update_links_inertial['{link_name}'].inertia",
+                    6,
+                )
+            )
+            if mass_value is None and com_value is None and inertia_value is None:
+                raise value_error(
+                    "InverseKinematics.update_links_inertial.link_properties",
+                    f"No properties specified for link '{link_name}'",
+                )
+            payload.append((link_name, mass_value, com_value, inertia_value))
+        self._native.update_links_inertial(payload)
+        return None
+
+    def debug_dump(self, file_path: str) -> None:
+        self._ensure_alive()
+        raise not_implemented_error(
+            "InverseKinematics.debug_dump",
+            "[CUDA_ONLY] CUDA graph debug dump is not available on the stage-1 CPU "
+            "backend",
+        )
+
+    def prepare_action_seeds(
+        self,
+        batch_size: int,
+        num_seeds: int,
+        seed_config: Optional[Any] = None,
+        current_state: Optional[JointState] = None,
+        seed_traj: Optional[Any] = None,
+    ) -> np.ndarray:
+        self._ensure_alive()
+        batch_size = _integer(
+            batch_size,
+            "InverseKinematics.prepare_action_seeds.batch_size",
+            minimum=1,
+        )
+        num_seeds = _integer(
+            num_seeds,
+            "InverseKinematics.prepare_action_seeds.num_seeds",
+            minimum=1,
+        )
+        seed_array = None
+        if seed_config is not None:
+            seed_array = as_numpy(
+                seed_config,
+                name="InverseKinematics.prepare_action_seeds.seed_config",
+            )
+            if seed_array.ndim != 3:
+                raise value_error(
+                    "InverseKinematics.prepare_action_seeds.seed_config",
+                    f"expected a 3D seed tensor, got shape {seed_array.shape}",
+                )
+        return np.ascontiguousarray(
+            self._native.prepare_action_seeds(batch_size, num_seeds, seed_array),
+            dtype=np.float32,
+        )
+
+    def prepare_trajectory_seeds(
+        self,
+        batch_size: int,
+        num_seeds: int,
+        current_state: JointState,
+        seed_config: Optional[Any] = None,
+        seed_traj: Optional[Any] = None,
+    ) -> Any:
+        self._ensure_alive()
+        raise not_implemented_error(
+            "InverseKinematics.prepare_trajectory_seeds",
+            "[RUST_BLOCKED_ALGORITHM] trajectory seed generation is not implemented "
+            "in the stage-1 Rust IK solver; use prepare_action_seeds",
+        )
+
+    def _validate_tool_frames(self, tool_frames: Optional[Any]) -> Optional[List[str]]:
+        if tool_frames is None:
+            return None
+        if not isinstance(tool_frames, (list, tuple)):
+            raise value_error(
+                "InverseKinematics.tool_frames",
+                f"expected a list of tool frames or None, got {type(tool_frames).__name__}",
+            )
+        frames: List[str] = []
+        for frame in tool_frames:
+            if not isinstance(frame, str) or not frame:
+                raise value_error(
+                    "InverseKinematics.tool_frames",
+                    f"tool frame names must be non-empty strings, got {frame!r}",
+                )
+            frames.append(frame)
+        return frames
+
+    def enable_tool_pose_tracking(self, tool_frames: Optional[Any] = None) -> None:
+        self._ensure_alive()
+        self._native.enable_tool_pose_tracking(
+            self._validate_tool_frames(tool_frames)
+        )
+        return None
+
+    def disable_tool_pose_tracking(self, tool_frames: Optional[Any] = None) -> None:
+        self._ensure_alive()
+        self._native.disable_tool_pose_tracking(
+            self._validate_tool_frames(tool_frames)
+        )
+        return None
+
+    def enable_joint_position_tracking(self) -> None:
+        self._ensure_alive()
+        self._native.enable_joint_position_tracking()
+        return None
+
+    def disable_joint_position_tracking(self) -> None:
+        self._ensure_alive()
+        self._native.disable_joint_position_tracking()
+        return None
+
+    def reset_shape(self) -> None:
+        self._ensure_alive()
+        self._native.reset_shape()
+        return None
+
+    def reset_cuda_graph(self) -> None:
+        self._ensure_alive()
+        self._native.reset_cuda_graph()
+        return None
+
+    def update_tool_pose_criteria(
+        self, tool_pose_criteria: Dict[str, ToolPoseCriteria]
+    ) -> None:
+        self._ensure_alive()
+        if not isinstance(tool_pose_criteria, dict):
+            raise value_error(
+                "InverseKinematics.update_tool_pose_criteria",
+                f"expected a mapping of frame to ToolPoseCriteria, got "
+                f"{type(tool_pose_criteria).__name__}",
+            )
+        frames: List[str] = []
+        payloads: List[List[float]] = []
+        for frame, criteria in tool_pose_criteria.items():
+            if not isinstance(frame, str) or not frame:
+                raise value_error(
+                    "InverseKinematics.update_tool_pose_criteria",
+                    f"tool frame names must be non-empty strings, got {frame!r}",
+                )
+            if not isinstance(criteria, ToolPoseCriteria):
+                raise value_error(
+                    "InverseKinematics.update_tool_pose_criteria",
+                    f"criteria for '{frame}' must be a ToolPoseCriteria, got "
+                    f"{type(criteria).__name__}",
+                )
+            frames.append(frame)
+            payloads.append(_tool_pose_criteria_payload(criteria))
+        self._native.update_tool_pose_criteria(frames, payloads)
+        return None
+
+    def update_tool_relative_transform_criteria(
+        self, criteria: Dict[str, ToolRelativeTransformCriteria]
+    ) -> None:
+        self._ensure_alive()
+        if not isinstance(criteria, dict):
+            raise value_error(
+                "InverseKinematics.update_tool_relative_transform_criteria",
+                f"expected a mapping of frame to ToolRelativeTransformCriteria, got "
+                f"{type(criteria).__name__}",
+            )
+        frames: List[str] = []
+        payloads: List[List[float]] = []
+        for frame, item in criteria.items():
+            if not isinstance(frame, str) or not frame:
+                raise value_error(
+                    "InverseKinematics.update_tool_relative_transform_criteria",
+                    f"tool frame names must be non-empty strings, got {frame!r}",
+                )
+            if not isinstance(item, ToolRelativeTransformCriteria):
+                raise value_error(
+                    "InverseKinematics.update_tool_relative_transform_criteria",
+                    f"criteria for '{frame}' must be a ToolRelativeTransformCriteria, "
+                    f"got {type(item).__name__}",
+                )
+            frames.append(frame)
+            payloads.append(_relative_criteria_payload(item))
+        self._native.update_tool_relative_transform_criteria(frames, payloads)
+        return None
+
+    def update_tool_velocity_limit_criteria(
+        self, criteria: Dict[str, ToolVelocityLimitCriteria]
+    ) -> None:
+        self._ensure_alive()
+        if not isinstance(criteria, dict):
+            raise value_error(
+                "InverseKinematics.update_tool_velocity_limit_criteria",
+                f"expected a mapping of frame to ToolVelocityLimitCriteria, got "
+                f"{type(criteria).__name__}",
+            )
+        frames: List[str] = []
+        payloads: List[List[float]] = []
+        for frame, item in criteria.items():
+            if not isinstance(frame, str) or not frame:
+                raise value_error(
+                    "InverseKinematics.update_tool_velocity_limit_criteria",
+                    f"tool frame names must be non-empty strings, got {frame!r}",
+                )
+            if not isinstance(item, ToolVelocityLimitCriteria):
+                raise value_error(
+                    "InverseKinematics.update_tool_velocity_limit_criteria",
+                    f"criteria for '{frame}' must be a ToolVelocityLimitCriteria, got "
+                    f"{type(item).__name__}",
+                )
+            frames.append(frame)
+            payloads.append(_velocity_limit_payload(item))
+        self._native.update_tool_velocity_limit_criteria(frames, payloads)
+        return None
+
+    def reset_seed(self) -> None:
+        self._ensure_alive()
+        self._native.reset_seed()
+        return None
+
+    def destroy(self) -> None:
+        if not self._destroyed:
+            self._native.destroy()
+            self._destroyed = True
+        return None
+
+    def get_unique_solution(self, roundoff_decimals: int = 2) -> np.ndarray:
+        self._ensure_alive()
+        if isinstance(roundoff_decimals, bool) or not isinstance(
+            roundoff_decimals, (int, np.integer)
+        ):
+            raise value_error(
+                "InverseKinematics.get_unique_solution.roundoff_decimals",
+                f"expected an integer, got {roundoff_decimals!r}",
+            )
+        return np.ascontiguousarray(
+            self._native.get_unique_solution(int(roundoff_decimals)),
+            dtype=np.float32,
+        )
+
+    def _goal_inputs(
+        self, goal_tool_poses: GoalToolPose, context: str
+    ) -> Dict[str, Any]:
+        if not isinstance(goal_tool_poses, GoalToolPose):
+            raise value_error(
+                f"InverseKinematics.{context}.goal_tool_poses",
+                f"expected a GoalToolPose, got {type(goal_tool_poses).__name__}",
+            )
+        return {
+            "frames": list(goal_tool_poses.tool_frames),
+            "position": as_numpy(
+                goal_tool_poses.position,
+                name=f"InverseKinematics.{context}.goal_tool_poses.position",
+            ),
+            "quaternion": as_numpy(
+                goal_tool_poses.quaternion,
+                name=f"InverseKinematics.{context}.goal_tool_poses.quaternion",
+            ),
+        }
+
+    def _state_inputs(
+        self, current_state: Optional[JointState], context: str
+    ) -> tuple:
+        if current_state is None:
+            return None, None
+        if not isinstance(current_state, JointState):
+            raise value_error(
+                f"InverseKinematics.{context}.current_state",
+                f"expected a JointState or None, got {type(current_state).__name__}",
+            )
+        position = as_numpy(
+            current_state.position,
+            name=f"InverseKinematics.{context}.current_state.position",
+        )
+        names = (
+            None
+            if current_state.joint_names is None
+            else list(current_state.joint_names)
+        )
+        return position, names
+
+    def _seed_inputs(self, seed_config: Optional[Any], context: str) -> Optional[np.ndarray]:
+        if seed_config is None:
+            return None
+        seed_array = as_numpy(
+            seed_config, name=f"InverseKinematics.{context}.seed_config"
+        )
+        if seed_array.ndim != 3:
+            raise value_error(
+                f"InverseKinematics.{context}.seed_config",
+                f"expected a 3D seed tensor, got shape {seed_array.shape}",
+            )
+        return seed_array
+
+    def solve_pose(
+        self,
+        goal_tool_poses: GoalToolPose,
+        current_state: Optional[JointState] = None,
+        seed_config: Optional[Any] = None,
+        return_seeds: int = 1,
+        run_optimizer: bool = True,
+        tool_relative_transform_target: Optional[Any] = None,
+    ) -> IKSolverResult:
+        self._ensure_alive()
+        if tool_relative_transform_target is not None:
+            raise not_implemented_error(
+                "InverseKinematics.solve_pose.tool_relative_transform_target",
+                "[RUST_BLOCKED_ALGORITHM] relative tool-transform targets are not "
+                "implemented in the stage-1 Rust IK solver",
+            )
+        goal = self._goal_inputs(goal_tool_poses, "solve_pose")
+        current_position, current_names = self._state_inputs(
+            current_state, "solve_pose"
+        )
+        seed_array = self._seed_inputs(seed_config, "solve_pose")
+        return_seeds = _integer(
+            return_seeds,
+            "InverseKinematics.solve_pose.return_seeds",
+            minimum=1,
+        )
+        run_optimizer = _bool(
+            run_optimizer, "InverseKinematics.solve_pose.run_optimizer"
+        )
+        start = time.perf_counter()
+        raw = self._native.solve_pose(
+            goal["frames"],
+            goal["position"],
+            goal["quaternion"],
+            current_position,
+            current_names,
+            seed_array,
+            return_seeds,
+            run_optimizer,
+        )
+        elapsed = time.perf_counter() - start
+        return self._build_result(raw, elapsed)
+
+    def solve_goalset(
+        self,
+        goal_tool_poses: GoalToolPose,
+        current_state: Optional[JointState] = None,
+        seed_config: Optional[Any] = None,
+        return_seeds: int = 1,
+        run_optimizer: bool = True,
+    ) -> IKSolverResult:
+        self._ensure_alive()
+        goal = self._goal_inputs(goal_tool_poses, "solve_goalset")
+        current_position, current_names = self._state_inputs(
+            current_state, "solve_goalset"
+        )
+        seed_array = self._seed_inputs(seed_config, "solve_goalset")
+        return_seeds = _integer(
+            return_seeds,
+            "InverseKinematics.solve_goalset.return_seeds",
+            minimum=1,
+        )
+        run_optimizer = _bool(
+            run_optimizer, "InverseKinematics.solve_goalset.run_optimizer"
+        )
+        start = time.perf_counter()
+        raw = self._native.solve_goalset(
+            goal["frames"],
+            goal["position"],
+            goal["quaternion"],
+            current_position,
+            current_names,
+            seed_array,
+            return_seeds,
+            run_optimizer,
+        )
+        elapsed = time.perf_counter() - start
+        return self._build_result(raw, elapsed)
+
+    def update_world(self, scene_cfg: Any) -> None:
+        self._ensure_alive()
+        if scene_cfg is None:
+            raise value_error(
+                "InverseKinematics.update_world.scene_cfg",
+                "scene_cfg must be a Scene/SceneCfg, got None",
+            )
+        self._native.update_world(scene_cfg)
+        return None
+
+
+InverseKinematics = IKSolver
 
 IK_CREATE_PARAM_MAP: Dict[str, Dict[str, Any]] = {
     "robot": {"rust_target": "curobo_model::KinematicsModel::from_robot_file", "status": "BOUND_TESTED"},
