@@ -17,6 +17,10 @@ mod kinematics;
 #[cfg(feature = "python")]
 mod mapper;
 #[cfg(feature = "python")]
+mod motion_planner;
+#[cfg(feature = "python")]
+mod mpc;
+#[cfg(feature = "python")]
 mod optim;
 #[cfg(feature = "python")]
 mod optim_adapters;
@@ -70,6 +74,10 @@ mod _native {
     use super::kinematics::NativeKinematics;
     #[pymodule_export]
     use super::mapper::Mapper;
+    #[pymodule_export]
+    use super::motion_planner::NativeMotionPlanner;
+    #[pymodule_export]
+    use super::mpc::NativeMpcController;
     #[pymodule_export]
     use super::optim::{LbfgsOptimizer, MultiStageOptimizerHandle, ParticleOptimizer};
     #[pymodule_export]
