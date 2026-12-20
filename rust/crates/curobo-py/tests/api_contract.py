@@ -647,6 +647,42 @@ def _probe_optim_custom_rollout_unsupported(ctx: ProbeContext) -> None:
     ctx.symbol_obj(cfg_cls(num_iters=1, num_particles=2), [_CustomRollout()])
 
 
+def _probe_kinematics_mesh_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj) or ctx.symbol_name != "Kinematics":
+        raise ProbeSetupError(
+            "expected Kinematics class symbol for kinematics_mesh_unsupported probe; "
+            f"actual {ctx.symbol_name!r} ({type(ctx.symbol_obj).__name__})"
+        )
+    if ctx.member_name is None:
+        raise ProbeSetupError("kinematics_mesh_unsupported requires a 'member' target")
+    cfg_cls = getattr(ctx.module_obj, "KinematicsCfg", None)
+    if not callable(cfg_cls):
+        raise ProbeSetupError(
+            "kinematics_mesh_unsupported probe requires curobo_py.kinematics.KinematicsCfg"
+        )
+    content = Path(__file__).resolve().parents[4] / "curobo" / "content"
+    cfg = cfg_cls.from_robot_yaml_file(
+        str(content / "configs" / "robot" / "franka.yml"),
+        urdf_path=str(
+            content
+            / "assets"
+            / "robot"
+            / "franka_description"
+            / "franka_panda.urdf"
+        ),
+    )
+    instance = ctx.symbol_obj(cfg)
+    method = getattr(instance, ctx.member_name, None)
+    if not callable(method):
+        raise ProbeSetupError(
+            f"expected callable member '{ctx.member_name}'; actual {method!r}"
+        )
+    method(
+        *_probe_args(ctx.entry, "member_args"),
+        **_probe_kwargs(ctx.entry, "member_kwargs"),
+    )
+
+
 PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "call_symbol": _probe_call_symbol,
     "instance_method_call": _probe_instance_method_call,
@@ -656,6 +692,7 @@ PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "sphere_fit_surface_unsupported": _probe_sphere_fit_surface_unsupported,
     "config_create_unsupported": _probe_config_create_unsupported,
     "optim_custom_rollout_unsupported": _probe_optim_custom_rollout_unsupported,
+    "kinematics_mesh_unsupported": _probe_kinematics_mesh_unsupported,
 }
 
 

@@ -179,7 +179,10 @@ class T1SurfaceTests(unittest.TestCase):
         self.assertEqual(
             list(traj_module.__all__), ["TrajectoryOptimizerCfg"]
         )
-        self.assertEqual(list(kinematics_module.__all__), ["KinematicsCfg"])
+        self.assertEqual(
+            list(kinematics_module.__all__),
+            ["Kinematics", "KinematicsCfg", "KinematicsState"],
+        )
 
     def test_counts_match_t1(self) -> None:
         ik_record = SURFACE["symbols"][

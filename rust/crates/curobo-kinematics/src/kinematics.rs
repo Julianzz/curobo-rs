@@ -4,7 +4,7 @@
 //! Fused forward kinematics, tool-frame Jacobians, and collision spheres.
 
 use curobo_core::{Se3, Vec3};
-use curobo_model::KinematicsModel;
+use curobo_model::{KinematicsModel, ModelError};
 use curobo_types::{JointState, Pose, ShapeError, Tensor, ToolPose, TypeError};
 
 use crate::forward::{LinkSpec, jacobian_column, link_transforms};
@@ -188,6 +188,28 @@ impl Kinematics {
     /// The model this pass evaluates.
     pub fn model(&self) -> &KinematicsModel {
         &self.model
+    }
+
+    /// Copy already-locked joint values and their folded link transforms from a
+    /// freshly built model with the same layout.
+    ///
+    /// The pass keeps its model storage, link ordering, tool frames, and
+    /// precomputed Jacobian contributor tables; only the initial link
+    /// transforms change, so a caller holding this pass across an update never
+    /// sees moved buffer addresses or resized layouts. A model with a different
+    /// link, active-joint, locked-joint, tool-frame, or sphere layout is
+    /// rejected without changing this pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::TopologyChange`] when the fresh model layout
+    /// differs from this model.
+    pub fn update_locked_joints(&mut self, fresh: &KinematicsModel) -> Result<(), ModelError> {
+        self.model.copy_locked_state_from(fresh)?;
+        for (spec, link) in self.links.iter_mut().zip(self.model.links()) {
+            *spec = LinkSpec::new(link);
+        }
+        Ok(())
     }
 
     /// Active joint names, in the order of the joint dimension.
@@ -402,5 +424,114 @@ impl Kinematics {
             _ => (shape[0], shape[1]),
         };
         Ok((batch, horizon, position.data()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use curobo_model::{KinematicsModel, ModelError, RobotCfg, UrdfModel};
+
+    use super::*;
+
+    fn robot_files() -> (PathBuf, PathBuf) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        (
+            root.join("curobo/content/configs/robot/franka.yml"),
+            root.join("curobo/content/assets/robot/franka_description/franka_panda.urdf"),
+        )
+    }
+
+    fn model_from(cfg: &curobo_model::RobotCfg, urdf: &UrdfModel) -> KinematicsModel {
+        KinematicsModel::from_config(&cfg.kinematics, urdf).expect("the Franka model builds")
+    }
+
+    fn configuration(model: &KinematicsModel) -> JointState {
+        let shape = [1, 1, model.dof()];
+        let position = Tensor::new(&shape, vec![0.0; model.dof()]).unwrap();
+        JointState::from_position(position, Some(model.joint_names().to_vec())).unwrap()
+    }
+
+    #[test]
+    fn update_locked_joints_copies_values_without_changing_layout() {
+        let (robot_yaml, urdf_path) = robot_files();
+        let mut cfg = RobotCfg::from_file(&robot_yaml).unwrap();
+        cfg.kinematics
+            .tool_frames
+            .push("panda_leftfinger".to_owned());
+        let urdf = UrdfModel::from_file(&urdf_path).unwrap();
+        let model = model_from(&cfg, &urdf);
+        let mut kinematics = Kinematics::new(model.clone());
+        let before = kinematics.forward(&configuration(&model)).unwrap();
+
+        cfg.kinematics.lock_joints = Some(vec![
+            ("panda_finger_joint1".to_owned(), 0.02),
+            ("panda_finger_joint2".to_owned(), 0.02),
+        ]);
+        let fresh = model_from(&cfg, &urdf);
+        let shapes_before = (
+            before.link_poses().position().shape().to_vec(),
+            before.tool_poses().position().shape().to_vec(),
+            before.tool_jacobians().shape().to_vec(),
+            before.robot_spheres().shape().to_vec(),
+        );
+        let link_count = kinematics.num_links();
+        let tool_frames = kinematics.tool_frames().to_vec();
+
+        kinematics.update_locked_joints(&fresh).unwrap();
+        let after = kinematics.forward(&configuration(&fresh)).unwrap();
+        let fresh_direct = Kinematics::new(fresh)
+            .forward(&configuration(&model))
+            .unwrap();
+
+        assert_eq!(kinematics.num_links(), link_count);
+        assert_eq!(kinematics.tool_frames(), tool_frames.as_slice());
+        assert_eq!(
+            (
+                after.link_poses().position().shape().to_vec(),
+                after.tool_poses().position().shape().to_vec(),
+                after.tool_jacobians().shape().to_vec(),
+                after.robot_spheres().shape().to_vec(),
+            ),
+            shapes_before
+        );
+        let mut changed = false;
+        for axis in 0..3 {
+            let old = before
+                .tool_poses()
+                .position()
+                .get(&[0, 0, 1, axis])
+                .unwrap();
+            let new = after.tool_poses().position().get(&[0, 0, 1, axis]).unwrap();
+            changed |= old != new;
+            assert_eq!(
+                new,
+                fresh_direct
+                    .tool_poses()
+                    .position()
+                    .get(&[0, 0, 1, axis])
+                    .unwrap()
+            );
+        }
+        assert!(changed, "the locked finger value moves panda_leftfinger");
+    }
+
+    #[test]
+    fn update_locked_joints_rejects_layout_changes() {
+        let (robot_yaml, urdf_path) = robot_files();
+        let mut cfg = RobotCfg::from_file(&robot_yaml).unwrap();
+        let urdf = UrdfModel::from_file(&urdf_path).unwrap();
+        let model = model_from(&cfg, &urdf);
+        let mut kinematics = Kinematics::new(model);
+
+        cfg.kinematics.lock_joints = Some(vec![("panda_finger_joint1".to_owned(), 0.02)]);
+        let fresh = model_from(&cfg, &urdf);
+        let error = kinematics.update_locked_joints(&fresh).unwrap_err();
+        assert!(
+            matches!(error, ModelError::TopologyChange { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(kinematics.joint_names().len(), 7);
     }
 }
