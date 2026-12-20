@@ -16,7 +16,8 @@ use curobo_collision::Scene;
 use curobo_cost::{
     Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostOutput, JointLimits, PositionCSpaceCost,
     PositionCSpaceInputs, PositionCSpaceWorkspace, SceneCollisionCost, SceneCollisionCostCfg,
-    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria,
+    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolRelativeTransformCriteria,
+    ToolVelocityLimitCriteria,
 };
 use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_trajectory::{
@@ -29,7 +30,7 @@ use curobo_types::{
 };
 use std::sync::Arc;
 
-use crate::{IkSolver, IkSolverCfg};
+use crate::{IkSolver, IkSolverCfg, LinkInertialUpdate};
 
 impl From<ShapeError> for TrajOptError {
     fn from(error: ShapeError) -> Self {
@@ -336,6 +337,7 @@ pub struct TrajOptSolver {
     lower: Vec<f32>,
     upper: Vec<f32>,
     ik: IkSolver,
+    last_problem_batch_size: usize,
     workspace: TrajOptWorkspace,
 }
 
@@ -470,6 +472,7 @@ impl TrajOptSolver {
             lower,
             upper,
             ik,
+            last_problem_batch_size: 0,
             workspace,
         })
     }
@@ -525,6 +528,193 @@ impl TrajOptSolver {
         Ok(())
     }
 
+    /// Replace the tool-pose criteria of named frames in the pose cost and owned IK.
+    ///
+    /// Updates are applied atomically: every frame and criterion is validated
+    /// before either cost is rebuilt.
+    pub fn update_tool_pose_criteria(
+        &mut self,
+        updates: &[(String, ToolPoseCriteria)],
+    ) -> Result<(), TrajOptError> {
+        let mut criteria = self.pose_cost.cfg().criteria.clone();
+        let tool_frames = self.pose_cost.cfg().tool_frames.clone();
+        for (frame, update) in updates {
+            let index = tool_frames
+                .iter()
+                .position(|candidate| candidate == frame)
+                .ok_or(TrajOptError::InvalidInput(
+                    "tool_pose_criteria contains an unknown tool frame",
+                ))?;
+            update
+                .validate()
+                .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+            criteria[index] = update.clone();
+        }
+        self.ik
+            .update_tool_pose_criteria(updates)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))?;
+        self.pose_cost = ToolPoseCost::new(ToolPoseCostCfg {
+            base: self.pose_cost.cfg().base.clone(),
+            tool_frames,
+            criteria,
+        })
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        Ok(())
+    }
+
+    /// Enable or disable tool-pose tracking on the named frames; `None` selects all.
+    pub fn set_tool_pose_tracking(
+        &mut self,
+        frames: Option<&[String]>,
+        enabled: bool,
+    ) -> Result<(), TrajOptError> {
+        let enabled_criteria = ToolPoseCriteria::default().with_tolerance([1.0e-8; 2], [1.0e-8; 2]);
+        let disabled_criteria = ToolPoseCriteria::disabled();
+        let mut criteria = self.pose_cost.cfg().criteria.clone();
+        let tool_frames = self.pose_cost.cfg().tool_frames.clone();
+        let indices: Vec<usize> = match frames {
+            None => (0..criteria.len()).collect(),
+            Some(names) => {
+                let mut indices = Vec::with_capacity(names.len());
+                for name in names {
+                    let index = tool_frames
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .ok_or(TrajOptError::InvalidInput(
+                            "tool_pose_tracking contains an unknown tool frame",
+                        ))?;
+                    indices.push(index);
+                }
+                indices
+            }
+        };
+        for index in indices {
+            criteria[index] = if enabled {
+                enabled_criteria.clone()
+            } else {
+                disabled_criteria.clone()
+            };
+        }
+        self.ik
+            .set_tool_pose_tracking(frames, enabled)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))?;
+        self.pose_cost = ToolPoseCost::new(ToolPoseCostCfg {
+            base: self.pose_cost.cfg().base.clone(),
+            tool_frames,
+            criteria,
+        })
+        .map_err(|error| TrajOptError::Cost(format!("{error:?}")))?;
+        Ok(())
+    }
+
+    /// Replace relative-transform criteria for named tool frames.
+    ///
+    /// Criteria are validated and retained by the owned IK solver; the static
+    /// trajectory-optimizer objective does not evaluate relative targets.
+    pub fn update_tool_relative_transform_criteria(
+        &mut self,
+        updates: &[(String, ToolRelativeTransformCriteria)],
+    ) -> Result<(), TrajOptError> {
+        self.ik
+            .update_tool_relative_transform_criteria(updates)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))
+    }
+
+    /// Stored relative-transform criteria of a tool frame, when set.
+    pub fn relative_criteria(&self, frame: &str) -> Option<&ToolRelativeTransformCriteria> {
+        self.ik.relative_criteria(frame)
+    }
+
+    /// Replace tool velocity-limit criteria for named tool frames.
+    ///
+    /// Criteria are validated and retained by the owned IK solver; the static
+    /// trajectory-optimizer objective does not evaluate tool speed limits.
+    pub fn update_tool_velocity_limit_criteria(
+        &mut self,
+        updates: &[(String, ToolVelocityLimitCriteria)],
+    ) -> Result<(), TrajOptError> {
+        self.ik
+            .update_tool_velocity_limit_criteria(updates)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))
+    }
+
+    /// Stored tool velocity-limit criteria of a tool frame, when set.
+    pub fn velocity_limit_criteria(&self, frame: &str) -> Option<&ToolVelocityLimitCriteria> {
+        self.ik.velocity_limit_criteria(frame)
+    }
+
+    /// Whether joint-position tracking is active in the owned IK solver.
+    pub fn joint_position_tracking(&self) -> bool {
+        self.ik.joint_position_tracking()
+    }
+
+    /// Enable joint-position tracking in seeding and ranking.
+    pub fn enable_joint_position_tracking(&mut self) {
+        self.ik.enable_joint_position_tracking();
+    }
+
+    /// Disable joint-position tracking in seeding and ranking.
+    pub fn disable_joint_position_tracking(&mut self) {
+        self.ik.disable_joint_position_tracking();
+    }
+
+    /// Replace one link's mass, center of mass, and inertia selectively.
+    pub fn update_link_inertial(
+        &mut self,
+        link: &str,
+        mass: Option<f32>,
+        com: Option<[f32; 3]>,
+        inertia: Option<[f32; 6]>,
+    ) -> Result<(), TrajOptError> {
+        self.ik
+            .update_link_inertial(link, mass, com, inertia)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))
+    }
+
+    /// Replace several link inertials atomically.
+    pub fn update_links_inertial(
+        &mut self,
+        updates: &[LinkInertialUpdate],
+    ) -> Result<(), TrajOptError> {
+        self.ik
+            .update_links_inertial(updates)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))
+    }
+
+    /// Sample feasible joint configurations `[n <= num_samples, dof]`.
+    pub fn sample_configs(
+        &mut self,
+        num_samples: usize,
+        rejection_ratio: usize,
+    ) -> Result<Tensor, TrajOptError> {
+        self.ik
+            .sample_configs(num_samples, rejection_ratio)
+            .map_err(|error| TrajOptError::Ik(format!("{error:?}")))
+    }
+
+    /// Clear cached shape state; this CPU backend keeps no per-shape cache.
+    pub fn reset_shape(&mut self) {
+        self.ik.reset_shape();
+        self.last_problem_batch_size = 0;
+    }
+
+    /// Reset graph replay state; the CPU reference path has no CUDA graph to reset.
+    pub fn reset_cuda_graph(&mut self) {
+        self.ik.reset_cuda_graph();
+    }
+
+    /// Release cached solve state held by the wrapper-backed solver.
+    pub fn destroy(&mut self) {
+        self.scene = None;
+        self.last_problem_batch_size = 0;
+        self.ik.destroy();
+    }
+
+    /// Number of optimization problems in the last solve.
+    pub fn problem_batch_size(&self) -> usize {
+        self.last_problem_batch_size
+    }
+
     /// Replay the owned IK seed window from its first sample.
     pub fn reset_seed(&mut self) {
         self.ik.reset_seed();
@@ -546,6 +736,7 @@ impl TrajOptSolver {
     ) -> Result<TrajOptResult, TrajOptError> {
         let start_values = self.joint_vector(start, "start")?;
         let goal_values = self.joint_vector(goal, "goal")?;
+        self.last_problem_batch_size = 1;
         for (joint, value) in goal_values.iter().enumerate() {
             if *value < self.lower[joint] || *value > self.upper[joint] {
                 return Ok(TrajOptResult::no_solution(format!(
@@ -687,7 +878,18 @@ impl TrajOptSolver {
         for step in 0..count {
             let alpha = step as f32 / (count - 1) as f32;
             for joint in 0..dof {
-                controls[step * dof + joint] = start[joint] + alpha * (goal[joint] - start[joint]);
+                let linear = start[joint] + alpha * (goal[joint] - start[joint]);
+                controls[step * dof + joint] = if count >= 6 {
+                    if step < 3 {
+                        start[joint]
+                    } else if step + 3 >= count {
+                        goal[joint]
+                    } else {
+                        linear
+                    }
+                } else {
+                    linear
+                };
             }
         }
     }
@@ -696,7 +898,12 @@ impl TrajOptSolver {
         let controls = self.workspace.controls.data_mut();
         let horizon = self.cfg.trajectory_steps + 1;
         let dof = goal.len();
-        for step in 1..horizon.saturating_sub(1) {
+        let (first, end) = if horizon >= 6 {
+            (3, horizon - 3)
+        } else {
+            (1, horizon.saturating_sub(1))
+        };
+        for step in first..end {
             let alpha = 0.1 * (step as f32 / horizon as f32);
             for (joint, &target) in goal.iter().enumerate().take(dof) {
                 let index = step * dof + joint;
@@ -854,15 +1061,31 @@ impl TrajOptSolver {
             .control_points
             .as_ref()
             .ok_or(TrajOptError::InvalidInput("result has no spline controls"))?;
-        let mut requested = max_dt.min(result.knot_dt);
-        if !requested.is_finite() || requested <= 0.0 {
+        self.refine_controls_timestep(controls, result.knot_dt, max_dt)
+    }
+
+    /// Refine the dense time step of a control polygon and knot step.
+    ///
+    /// A `max_dt` no larger than the stored knot step yields the stored step;
+    /// a smaller request increases the sample count and is clamped by the
+    /// finetune iteration budget.
+    pub fn refine_controls_timestep(
+        &self,
+        controls: &Tensor,
+        knot_dt: f32,
+        max_dt: f32,
+    ) -> Result<f32, TrajOptError> {
+        if !knot_dt.is_finite() || knot_dt <= 0.0 || !max_dt.is_finite() || max_dt <= 0.0 {
             return Err(TrajOptError::InvalidInput(
-                "refined time step must be finite and positive",
+                "times must be finite and positive",
             ));
         }
+        let mut requested = max_dt.min(knot_dt);
         let mut dt = requested;
         for _ in 0..self.cfg.finetune_max_iters {
-            let plan = self.plan_for(controls, requested)?;
+            let spline = self.spline(controls, knot_dt)?;
+            let plan = InterpolationPlan::new(&spline, InterpolationRequest::new(requested))
+                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
             dt = plan.dt().ok_or(TrajOptError::Trajectory(
                 "the refined plan has no time step".to_owned(),
             ))?;
@@ -872,6 +1095,36 @@ impl TrajOptSolver {
             requested = dt;
         }
         Ok(dt)
+    }
+
+    /// Interpolate a control polygon into a dense joint state with derivatives.
+    ///
+    /// The returned state carries position, velocity, acceleration, jerk, and
+    /// the actual uniform time step; `max_dt` is an upper bound on that step.
+    pub fn interpolate_controls(
+        &self,
+        controls: &Tensor,
+        knot_dt: f32,
+        max_dt: f32,
+    ) -> Result<JointState, TrajOptError> {
+        if !knot_dt.is_finite() || knot_dt <= 0.0 {
+            return Err(TrajOptError::InvalidInput(
+                "knot_dt must be finite and positive",
+            ));
+        }
+        let spline = self.spline(controls, knot_dt)?;
+        let plan = InterpolationPlan::new(&spline, InterpolationRequest::new(max_dt))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let mut buffer = plan
+            .allocate()
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let mut workspace = InterpolationWorkspace::new(plan.dof())
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        buffer
+            .into_joint_state(Some(self.kinematics.joint_names().to_vec()))
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))
     }
 
     /// Time step used by the dense interpolation of a successful result.
@@ -894,19 +1147,7 @@ impl TrajOptSolver {
             .control_points
             .as_ref()
             .ok_or(TrajOptError::InvalidInput("result has no spline controls"))?;
-        let plan = self.plan_for(controls, max_dt)?;
-        let mut buffer = plan
-            .allocate()
-            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-        let mut workspace = InterpolationWorkspace::new(plan.dof())
-            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-        let spline = self.spline(controls, result.knot_dt)?;
-        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
-            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-        let state = buffer
-            .into_joint_state(Some(result.joint_names().to_vec()))
-            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-        Ok(state)
+        self.interpolate_controls(controls, result.knot_dt, max_dt)
     }
 
     fn joint_vector(
@@ -940,7 +1181,18 @@ impl TrajOptSolver {
         for step in 0..count {
             let alpha = step as f32 / (count - 1) as f32;
             for (index, from) in start.iter().enumerate() {
-                values.push(from + alpha * (goal[index] - from));
+                let linear = from + alpha * (goal[index] - from);
+                values.push(if count >= 6 {
+                    if step < 3 {
+                        *from
+                    } else if step + 3 >= count {
+                        goal[index]
+                    } else {
+                        linear
+                    }
+                } else {
+                    linear
+                });
             }
         }
         Tensor::new(&[1, count, start.len()], values)
@@ -951,7 +1203,12 @@ impl TrajOptSolver {
         let mut values = controls.data().to_vec();
         let horizon = controls.shape()[1];
         let dof = goal.len();
-        for step in 1..horizon.saturating_sub(1) {
+        let (first, end) = if horizon >= 6 {
+            (3, horizon - 3)
+        } else {
+            (1, horizon.saturating_sub(1))
+        };
+        for step in first..end {
             let alpha = 0.1 * (step as f32 / horizon as f32);
             for (joint, &target) in goal.iter().enumerate() {
                 let index = step * dof + joint;

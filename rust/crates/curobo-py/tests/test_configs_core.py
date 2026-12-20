@@ -180,7 +180,12 @@ class T1SurfaceTests(unittest.TestCase):
             ["InverseKinematics", "InverseKinematicsCfg", "InverseKinematicsResult"],
         )
         self.assertEqual(
-            list(traj_module.__all__), ["TrajectoryOptimizerCfg"]
+            list(traj_module.__all__),
+            [
+                "TrajectoryOptimizer",
+                "TrajectoryOptimizerCfg",
+                "TrajectoryOptimizerResult",
+            ],
         )
         self.assertEqual(
             list(kinematics_module.__all__),
