@@ -349,7 +349,14 @@ class T1SurfaceTests(unittest.TestCase):
                         )
         self.assertIs(ModelPredictiveControlCfg, MPCSolverCfg)
         self.assertEqual(MPCSolverCfg.__name__, "MPCSolverCfg")
-        self.assertEqual(list(mpc_module.__all__), ["ModelPredictiveControlCfg"])
+        self.assertEqual(
+            list(mpc_module.__all__),
+            [
+                "ModelPredictiveControl",
+                "ModelPredictiveControlCfg",
+                "ModelPredictiveControlResult",
+            ],
+        )
 
     def test_create_parameter_kinds_match_t1(self) -> None:
         record = SURFACE["symbols"][

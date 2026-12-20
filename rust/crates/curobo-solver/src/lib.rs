@@ -46,7 +46,8 @@ mod test_support;
 pub use config::IkSolverCfg;
 pub use error::IkError;
 pub use mpc::{
-    MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcReuseCounters, MpcStatus,
+    MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcRelativeTransformTarget,
+    MpcReuseCounters, MpcStatus,
 };
 pub use result::IkResult;
 pub use solver::{IkSolver, LinkInertialUpdate};

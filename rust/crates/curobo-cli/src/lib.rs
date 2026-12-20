@@ -606,6 +606,8 @@ pub fn run_mpc(bundle: &ArtifactBundle, backend: &BackendSelection) -> Result<()
         velocity_weight: 0.02,
         acceleration_weight: 0.001,
         cost_limit: f32::INFINITY,
+        scene_collision_weight: 10_000.0,
+        self_collision_weight: 100_000.0,
     };
     let mut controller = MpcController::setup(kinematics, config)?;
     controller.update_current_state(&joint_state(&model, &values)?)?;

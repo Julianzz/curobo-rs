@@ -14,7 +14,10 @@ use std::cell::Cell;
 
 use curobo_kinematics::Kinematics;
 use curobo_model::{KinematicsCfg, KinematicsModel, SphereBuffer, UrdfModel};
-use curobo_solver::{MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcStatus};
+use curobo_solver::{
+    MpcConfig, MpcController, MpcError, MpcFailure, MpcGoalSource, MpcRelativeTransformTarget,
+    MpcStatus,
+};
 use curobo_types::{GoalToolPose, JointState, Pose, Tensor};
 
 struct CountingAllocator;
@@ -158,6 +161,8 @@ fn golden_config() -> MpcConfig {
         velocity_weight: 0.02,
         acceleration_weight: 0.001,
         cost_limit: f32::INFINITY,
+        scene_collision_weight: 10_000.0,
+        self_collision_weight: 100_000.0,
     }
 }
 
@@ -357,4 +362,182 @@ fn mpc_golden_zero_allocations_after_warmup() {
     assert_eq!(after.hot_path_allocations, 0);
     assert_eq!(after.buffer_allocations, before.buffer_allocations);
     assert_eq!(after.shifts - before.shifts, 1000);
+}
+
+#[test]
+fn mpc_collision_weights_validate_and_surface() {
+    let mut cfg = golden_config();
+    cfg.scene_collision_weight = 123.0;
+    cfg.self_collision_weight = 456.0;
+    let mpc = controller(cfg);
+    assert_eq!(mpc.scene_collision_weight(), 123.0);
+    assert_eq!(mpc.self_collision_weight(), 456.0);
+
+    for invalid in [
+        MpcConfig {
+            scene_collision_weight: -1.0,
+            ..golden_config()
+        },
+        MpcConfig {
+            scene_collision_weight: f32::NAN,
+            ..golden_config()
+        },
+        MpcConfig {
+            self_collision_weight: -1.0,
+            ..golden_config()
+        },
+        MpcConfig {
+            self_collision_weight: f32::INFINITY,
+            ..golden_config()
+        },
+    ] {
+        assert!(matches!(
+            MpcController::setup(two_link_kinematics(), invalid),
+            Err(MpcError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn mpc_relative_target_validates_and_clears_on_reset() {
+    let mut mpc = controller(golden_config());
+    let target = MpcRelativeTransformTarget::new(
+        "tool".to_owned(),
+        vec!["tool".to_owned()],
+        Tensor::new(&[1, 1, 3], vec![0.0; 3]).unwrap(),
+        Tensor::new(&[1, 1, 4], vec![1.0, 0.0, 0.0, 0.0]).unwrap(),
+    )
+    .unwrap();
+    mpc.update_tool_relative_transform_target(&target).unwrap();
+    assert_eq!(mpc.tool_relative_transform_target(), Some(&target));
+
+    let unknown = MpcRelativeTransformTarget::new(
+        "ghost".to_owned(),
+        vec!["ghost".to_owned()],
+        Tensor::new(&[1, 1, 3], vec![0.0; 3]).unwrap(),
+        Tensor::new(&[1, 1, 4], vec![1.0, 0.0, 0.0, 0.0]).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        mpc.update_tool_relative_transform_target(&unknown),
+        Err(MpcError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        MpcRelativeTransformTarget::new(
+            "tool".to_owned(),
+            vec!["tool".to_owned()],
+            Tensor::new(&[1, 1, 3], vec![0.0; 3]).unwrap(),
+            Tensor::new(&[1, 1, 4], vec![0.0; 4]).unwrap(),
+        ),
+        Err(MpcError::InvalidInput(_))
+    ));
+    mpc.reset();
+    assert!(mpc.tool_relative_transform_target().is_none());
+}
+
+#[test]
+fn mpc_seed_goal_reset_and_default_goal() {
+    let mut mpc = controller(golden_config());
+    assert_eq!(
+        mpc.update_seed_trajectory_from_goal_state(&joint_state(&[0.4, -0.2])),
+        Err(MpcError::Uninitialized)
+    );
+    mpc.update_current_state(&joint_state(&[0.0, 0.0])).unwrap();
+    mpc.update_goal_joint_state(&joint_state(&[0.4, -0.2]))
+        .unwrap();
+    mpc.update_seed_trajectory_from_goal_state(&joint_state(&[0.4, -0.2]))
+        .unwrap();
+    assert!(mpc.optimize_action_sequence().unwrap().is_success());
+
+    mpc.reset_robot(&joint_state(&[0.1, 0.2])).unwrap();
+    assert_eq!(mpc.current_state().unwrap(), &[0.1, 0.2]);
+    assert_eq!(mpc.status(), MpcStatus::Uninitialized);
+    assert!(matches!(
+        mpc.reset_robot_id(&joint_state(&[0.1, 0.2]), &[1]),
+        Err(MpcError::InvalidInput(_))
+    ));
+    mpc.reset_robot_id(&joint_state(&[0.1, 0.2]), &[0]).unwrap();
+    assert!(mpc.optimize_action_sequence().unwrap().is_success());
+
+    let mut fresh = controller(golden_config());
+    assert_eq!(
+        fresh.set_default_goal_from_current_state(&joint_state(&[0.0, 0.0])),
+        Err(MpcError::Uninitialized)
+    );
+    fresh
+        .update_current_state(&joint_state(&[0.0, 0.0]))
+        .unwrap();
+    fresh
+        .set_default_goal_from_current_state(&joint_state(&[0.0, 0.0]))
+        .unwrap();
+    assert_eq!(fresh.goal_source(), MpcGoalSource::Cartesian);
+    assert!(fresh.step().unwrap().is_success());
+}
+
+#[test]
+fn mpc_safe_deceleration_is_finite_bounded_and_validated() {
+    let cfg = golden_config();
+    let horizon = cfg.horizon;
+    let mpc = controller(cfg);
+    let position = Tensor::new(&[1, 2], vec![0.0, 0.0]).unwrap();
+    let velocity = Tensor::new(&[1, 2], vec![0.5, -0.2]).unwrap();
+    let moving = JointState::new(position.clone(), Some(velocity), None, None, None, None).unwrap();
+    let trajectory = mpc
+        .prepare_safe_deceleration_trajectory(
+            &moving,
+            &[true],
+            Some(0.25),
+            Some("exponential"),
+            2.0,
+        )
+        .unwrap();
+    assert_eq!(trajectory.shape(), &[1, horizon, 2]);
+    assert!(trajectory.data().iter().all(|value| value.is_finite()));
+    let kinematics = two_link_kinematics();
+    let limits = kinematics.model().joint_limits();
+    for row in trajectory.data().chunks_exact(2).take(horizon) {
+        for (value, limit) in row.iter().zip(limits.iter()) {
+            assert!(*value >= limit.lower && *value <= limit.upper);
+        }
+    }
+    let hold = JointState::from_position(position, None).unwrap();
+    let held = mpc
+        .prepare_safe_deceleration_trajectory(&hold, &[true], None, None, 2.0)
+        .unwrap();
+    assert!(held.data().chunks_exact(2).all(|row| row == [0.0, 0.0]));
+    assert!(matches!(
+        mpc.prepare_safe_deceleration_trajectory(&moving, &[true], Some(0.2), Some("linear"), 2.0,),
+        Err(MpcError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        mpc.prepare_safe_deceleration_trajectory(&moving, &[true, false], None, None, 2.0),
+        Err(MpcError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        mpc.prepare_safe_deceleration_trajectory(&moving, &[true], Some(-0.1), None, 2.0),
+        Err(MpcError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn mpc_graph_seed_methods_report_unsupported_without_success() {
+    let mut mpc = controller(golden_config());
+    assert!(matches!(
+        mpc.warmup_graph_seed(2),
+        Err(MpcError::GraphSeedUnsupported(_))
+    ));
+    assert_eq!(mpc.graph_seed_warmup_requests(), 1);
+    assert!(matches!(
+        mpc.warmup_graph_seed(0),
+        Err(MpcError::InvalidInput(_))
+    ));
+    mpc.update_current_state(&joint_state(&[0.0, 0.0])).unwrap();
+    let target = tool_pose(&two_link_kinematics(), &[0.4, -0.2]);
+    let goal = GoalToolPose::from_poses(&[("tool".to_owned(), target)], 1).unwrap();
+    assert!(matches!(
+        mpc.update_goal_tool_poses_with_graph_seed(&goal, Some(&joint_state(&[0.0, 0.0])), true),
+        Err(MpcError::GraphSeedUnsupported(_))
+    ));
+    assert_eq!(mpc.graph_seed_update_requests(), 1);
+    assert!(mpc.next_action().is_none());
 }

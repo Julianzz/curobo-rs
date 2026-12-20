@@ -799,6 +799,102 @@ def _probe_trajopt_result_member_unsupported(ctx: ProbeContext) -> None:
         )
 
 
+def _mpc_config_and_robot(module_obj: Any) -> tuple[Any, Any, Any]:
+    kinematics_cls = getattr(module_obj, "KinematicsCfg", None)
+    robot_cls = getattr(module_obj, "RobotCfg", None)
+    cfg_cls = getattr(module_obj, "ModelPredictiveControlCfg", None)
+    if not (
+        inspect.isclass(kinematics_cls)
+        and inspect.isclass(robot_cls)
+        and inspect.isclass(cfg_cls)
+    ):
+        raise ProbeSetupError(
+            "mpc probes require KinematicsCfg, RobotCfg and ModelPredictiveControlCfg on the module"
+        )
+    content = Path(__file__).resolve().parents[4] / "curobo" / "content"
+    kinematics = kinematics_cls.from_robot_yaml_file(
+        str(content / "configs" / "robot" / "franka.yml"),
+        urdf_path=str(
+            content
+            / "assets"
+            / "robot"
+            / "franka_description"
+            / "franka_panda.urdf"
+        ),
+    )
+    robot = robot_cls(kinematics=kinematics, device_cfg=kinematics.device_cfg)
+    return kinematics, robot, cfg_cls
+
+
+def _probe_mpc_solver_member_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj) or ctx.symbol_name != "ModelPredictiveControl":
+        raise ProbeSetupError(
+            "expected ModelPredictiveControl class symbol for mpc_solver_member_unsupported probe; "
+            f"actual {ctx.symbol_name!r} ({type(ctx.symbol_obj).__name__})"
+        )
+    if ctx.member_name is None:
+        raise ProbeSetupError("mpc_solver_member_unsupported requires a 'member' target")
+    _, robot, cfg_cls = _mpc_config_and_robot(ctx.module_obj)
+    cfg = cfg_cls.create(robot=robot)
+    instance = ctx.symbol_obj(cfg)
+    try:
+        member = getattr(instance, ctx.member_name)
+        if callable(member):
+            member(
+                *_probe_args(ctx.entry, "member_args"),
+                **_probe_kwargs(ctx.entry, "member_kwargs"),
+            )
+    finally:
+        instance.destroy()
+
+
+def _probe_mpc_graph_seed_unsupported(ctx: ProbeContext) -> None:
+    if not inspect.isclass(ctx.symbol_obj) or ctx.symbol_name != "ModelPredictiveControl":
+        raise ProbeSetupError(
+            "expected ModelPredictiveControl class symbol for mpc_graph_seed_unsupported probe; "
+            f"actual {ctx.symbol_name!r} ({type(ctx.symbol_obj).__name__})"
+        )
+    if ctx.member_name is None:
+        raise ProbeSetupError("mpc_graph_seed_unsupported requires a 'member' target")
+    import numpy as np
+
+    _, robot, cfg_cls = _mpc_config_and_robot(ctx.module_obj)
+    cfg = cfg_cls.create(robot=robot, use_graph_seed=True)
+    instance = ctx.symbol_obj(cfg)
+    try:
+        state_cls = getattr(ctx.module_obj, "JointState", None)
+        if not inspect.isclass(state_cls):
+            raise ProbeSetupError(
+                "mpc_graph_seed_unsupported probe requires curobo_py.model_predictive_control.JointState"
+            )
+        state = state_cls.from_position(
+            instance.default_joint_position, joint_names=instance.joint_names
+        )
+        instance.setup(state)
+        member = getattr(instance, ctx.member_name)
+        if ctx.member_name == "update_goal_tool_poses_with_graph_seed":
+            types_mod = importlib.import_module("curobo_py.types")
+            kinematics_state = instance.compute_kinematics(state)
+            tool_poses = kinematics_state.tool_poses
+            position = np.asarray(tool_poses.position, dtype=np.float32)
+            quaternion = np.asarray(tool_poses.quaternion, dtype=np.float32)
+            goal = types_mod.GoalToolPose(
+                tool_frames=list(instance.tool_frames),
+                position=np.ascontiguousarray(position[:, :, :, None, :], dtype=np.float32),
+                quaternion=np.ascontiguousarray(
+                    quaternion[:, :, :, None, :], dtype=np.float32
+                ),
+            )
+            member(goal)
+        else:
+            member(
+                *_probe_args(ctx.entry, "member_args"),
+                **_probe_kwargs(ctx.entry, "member_kwargs"),
+            )
+    finally:
+        instance.destroy()
+
+
 PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "call_symbol": _probe_call_symbol,
     "instance_method_call": _probe_instance_method_call,
@@ -812,6 +908,8 @@ PROBE_DEFINITIONS: dict[str, Callable[[ProbeContext], None]] = {
     "ik_solver_member_unsupported": _probe_ik_solver_member_unsupported,
     "trajopt_solver_member_unsupported": _probe_trajopt_solver_member_unsupported,
     "trajopt_result_member_unsupported": _probe_trajopt_result_member_unsupported,
+    "mpc_solver_member_unsupported": _probe_mpc_solver_member_unsupported,
+    "mpc_graph_seed_unsupported": _probe_mpc_graph_seed_unsupported,
 }
 
 
