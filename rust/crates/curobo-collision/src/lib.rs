@@ -47,6 +47,7 @@ mod collision;
 mod error;
 mod mesh;
 mod primitive;
+mod robot_checker;
 mod scene;
 mod sphere_fit;
 mod sphere_fit_morphit;
@@ -63,6 +64,9 @@ pub use collision::{
 pub use error::{MeshError, SceneError};
 pub use mesh::{ClosestPoint, MeshObstacle, RayHit, TriangleMesh};
 pub use primitive::{Capsule, Cuboid, Cylinder, Sphere, VoxelGrid};
+pub use robot_checker::{
+    RobotCheckerError, RobotCheckerResult, RobotCollisionChecker, RobotCollisionCheckerCfg,
+};
 pub use scene::{MultiEnvScene, Scene};
 pub use sphere_fit::{
     MAX_GRID_POINTS, SphereFitConfig, SphereFitError, SphereFitMetricCfg, SphereFitMetrics,
