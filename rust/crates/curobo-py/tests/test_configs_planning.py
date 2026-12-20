@@ -1099,6 +1099,28 @@ class MotionPlannerCfgTests(unittest.TestCase):
         _assert_close(self, rank.ik_solver_config.position_rank_weight, 100.0)
         _assert_close(self, rank.ik_solver_config.orientation_rank_weight, 10.0)
 
+    def test_create_accepts_t5_collision_cache_keys(self) -> None:
+        cache = {
+            "cuboid": 1,
+            "mesh": 1,
+            "capsule": 1,
+            "cylinder": 1,
+            "sphere": 1,
+            "voxel": 1,
+        }
+        cfg = MotionPlannerCfg.create(robot="franka.yml", collision_cache=cache)
+        self.assertIsInstance(cfg.scene_collision_cfg, SceneCollisionCfg)
+        self.assertEqual(cfg.scene_collision_cfg.cache, cache)
+        sphere_cfg = MotionPlannerCfg.create(
+            robot="franka.yml", collision_cache={"sphere": 4}
+        )
+        self.assertIsInstance(sphere_cfg.scene_collision_cfg, SceneCollisionCfg)
+        self.assertEqual(sphere_cfg.scene_collision_cfg.cache, {"sphere": 4})
+        with self.assertRaises(ValueError):
+            MotionPlannerCfg.create(
+                robot="franka.yml", collision_cache={"unknown": 1}
+            )
+
     def test_create_accepts_robot_variants(self) -> None:
         data = _franka_dict()
         robot_cfg = RobotCfg.create(copy.deepcopy(data))

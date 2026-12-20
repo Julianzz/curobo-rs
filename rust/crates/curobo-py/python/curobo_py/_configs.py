@@ -46,7 +46,16 @@ _ROBOT_COST_MANAGER_CFG_FIELD_MAP: dict[str, str] = {
     ),
 }
 
-_SCENE_CACHE_KEYS = ("cuboid", "primitive", "obb", "capsule", "cylinder", "mesh", "voxel")
+_SCENE_CACHE_KEYS = (
+    "cuboid",
+    "primitive",
+    "obb",
+    "capsule",
+    "cylinder",
+    "mesh",
+    "sphere",
+    "voxel",
+)
 
 
 @dataclass
@@ -61,7 +70,7 @@ class SceneCollisionCfg:
     num_envs: int = 1
     #: Maximum distance for mesh collision queries.
     max_distance: float = 0.1
-    #: Cache sizes for cuboid, capsule, cylinder, mesh, and voxel storage.
+    #: Cache sizes for cuboid, primitive, obb, capsule, cylinder, mesh, sphere, and voxel storage.
     cache: Optional[Dict[str, int]] = None
 
     def __post_init__(self) -> None:

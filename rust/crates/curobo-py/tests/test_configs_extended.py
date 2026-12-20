@@ -590,6 +590,35 @@ class TestInternalConfigs(unittest.TestCase):
         with self.assertRaises(TypeError):
             SceneCollisionCfg(unknown=1)  # type: ignore[call-arg]
 
+    def test_scene_collision_cfg_accepts_sphere_cache_key(self) -> None:
+        t5_cache_keys = (
+            "cuboid",
+            "mesh",
+            "capsule",
+            "cylinder",
+            "sphere",
+            "voxel",
+        )
+        for key in t5_cache_keys:
+            self.assertIn(key, _configs._SCENE_CACHE_KEYS)
+        cfg = SceneCollisionCfg(cache={"sphere": 4})
+        self.assertEqual(cfg.cache, {"sphere": 4})
+        full = {
+            "cuboid": 1,
+            "mesh": 1,
+            "capsule": 1,
+            "cylinder": 1,
+            "sphere": 1,
+            "voxel": 1,
+        }
+        self.assertEqual(SceneCollisionCfg(cache=full).cache, full)
+        for invalid in ({"sphere": -1}, {"sphere": True}, {"sphere": 1.5}):
+            with self.subTest(cache=invalid):
+                with self.assertRaises(ValueError):
+                    SceneCollisionCfg(cache=invalid)
+        with self.assertRaises(ValueError):
+            SceneCollisionCfg(cache={"spheres": 1})
+
     def test_robot_cost_manager_cfg_defaults_and_validation(self) -> None:
         cfg = RobotCostManagerCfg()
         self.assertIsNone(cfg.class_type)
