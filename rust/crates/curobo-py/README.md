@@ -9,16 +9,30 @@ Python symbols, and `maturin` activates the `python` feature through
 
 This crate is a mixed maturin project: the native extension is the
 `curobo_py._native` module (built from `rust/crates/curobo-py/src`) and the
-Python package in `rust/crates/curobo-py/python/curobo_py/` re-exports the
-legacy top-level API.
+Python package in `rust/crates/curobo-py/python/curobo_py/` exposes the legacy
+top-level API plus the module API. The package needs only `numpy>=2,<3` and
+supports CPython 3.10 through 3.12 on macOS arm64 and Linux x86_64.
+
+Create and activate a Python 3.10 to 3.12 virtual environment (for example
+with `uv venv .venv-py`), then run these commands from the repository root:
 
 ```bash
-uv venv .venv-py
-source .venv-py/bin/activate
 maturin develop -m rust/crates/curobo-py/Cargo.toml
 python -c "import curobo_py; print(curobo_py.version())"
 python -c "import curobo_py._native"
+python -c "from curobo_py.content import list_available_robots; assert 'franka' in list_available_robots()"
 ```
+
+Run the API contract and migration checks with:
+
+```bash
+python rust/crates/curobo-py/tests/api_contract.py
+python rust/crates/curobo-py/tests/test_migration.py
+```
+
+See the [curobo_py API guide](../../../docs/guides/rust_python_api.rst) for
+per-module alignment status, known differences, and migration steps, and the
+[API gap matrix](docs/api_gap_matrix.md) for the per-symbol triage counts.
 
 Building this crate with Cargo alone (`cargo build -p curobo-py`, the workspace
 default) produces a shared library with no Python module initializer. Importing
@@ -204,6 +218,8 @@ remain blocked under G3.
 
 ## API
 
+The legacy top-level list API stays available:
+
 - `Robot(robot_yaml, assets_root)` loads one robot model and constructs one IK
   solver. `joint_names`, `tool_frames`, `forward(joint_positions)`,
   `solve_ik(frame, pose, seed=None)`, and `update_scene(scene)` operate on that
@@ -225,13 +241,23 @@ remain blocked under G3.
   `restore`, and `reset` for map lifecycle migration.
 - `version()` returns the crate version.
 
+The module API mirrors the public `curobo` layout. Import `curobo_py.<module>`
+for the matching classes, configs, and helpers, and `curobo_py.content` for the
+eight bundled configuration helpers. `curobo_py.__version__` is the wheel
+version (0.1.0). `DeviceCfg` defaults to CPU and NumPy float32, autograd is not
+supported, and CUDA behavior stays stage 6 work under gate G3. The optional
+`curobo` shim under `shim/` is a separate distribution that forwards imports to
+`curobo_py` and is mutually exclusive with `nvidia-curobo`.
+
 Invalid joint counts, non-finite values, bad tool frames, malformed obstacles,
 and solver errors are raised as Python `ValueError` with the Rust error text.
 No internal GPU or CubeCL types are re-exported.
 
 ## Parity status
 
+API alignment is checked by the contract test and the per-module gap matrix.
 Python cuRobo oracle parity for IK and planning requires CUDA, torch, and
-regenerated golden fixtures. That environment is unavailable here, so gate G3
-remains blocked. The smoke script verifies self-consistency only: FK at a known
-configuration supplies the IK target; it does not claim Python-oracle equality.
+regenerated golden fixtures on a matched-SHA host. That environment is
+unavailable here, so stage 6 and gate G3 remain blocked. The smoke script and
+migration flows verify self-consistency only: FK at a known configuration
+supplies the IK target; they do not claim Python-oracle equality.
