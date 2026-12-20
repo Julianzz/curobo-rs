@@ -11,6 +11,8 @@ mod error;
 #[cfg(feature = "python")]
 mod handle;
 #[cfg(feature = "python")]
+mod ik_solver;
+#[cfg(feature = "python")]
 mod kinematics;
 #[cfg(feature = "python")]
 mod mapper;
@@ -19,6 +21,8 @@ mod optim;
 #[cfg(feature = "python")]
 mod optim_adapters;
 #[cfg(feature = "python")]
+mod perception_mapper;
+#[cfg(feature = "python")]
 mod perception_types;
 #[cfg(feature = "python")]
 mod planner;
@@ -26,6 +30,8 @@ mod planner;
 mod robot;
 #[cfg(feature = "python")]
 mod robot_builder;
+#[cfg(feature = "python")]
+mod robot_collision;
 #[cfg(feature = "python")]
 mod robot_parser;
 #[cfg(feature = "python")]
@@ -55,6 +61,8 @@ mod _native {
     #[pymodule_export]
     use super::handle::NativeHandleProbe;
     #[pymodule_export]
+    use super::ik_solver::NativeIkSolver;
+    #[pymodule_export]
     use super::kinematics::NativeKinematics;
     #[pymodule_export]
     use super::mapper::Mapper;
@@ -62,6 +70,8 @@ mod _native {
     use super::optim::{LbfgsOptimizer, MultiStageOptimizerHandle, ParticleOptimizer};
     #[pymodule_export]
     use super::optim_adapters::{ScipyOptimizer, TorchOptimizer};
+    #[pymodule_export]
+    use super::perception_mapper::PerceptionMapper;
     #[pymodule_export]
     use super::perception_types::{
         PerceptionDepthFilter, PerceptionRobotMesh, PerceptionRobotModel, PerceptionRobotSegmenter,
@@ -75,6 +85,8 @@ mod _native {
     use super::robot_builder::{
         KinematicsLoaderConfig, RobotBuilder, RobotDebugger, RobotModelView,
     };
+    #[pymodule_export]
+    use super::robot_collision::NativeRobotCollisionChecker;
     #[pymodule_export]
     use super::robot_parser::UrdfRobotParser;
     #[pymodule_export]
