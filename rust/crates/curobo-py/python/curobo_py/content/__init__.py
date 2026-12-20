@@ -52,6 +52,12 @@ _DISTRIBUTION_NAME = "nvidia-curobo"
 _CONTENT_ROOT_ENV = "CUROBO_CONTENT_ROOT"
 _ROBOT_CONFIG_SUFFIXES = (".yml", ".yaml")
 
+_CONTENT_ROOT = Path(__file__).parent
+_CONFIGS_PATH = _CONTENT_ROOT / "configs"
+_ROBOT_CONFIGS_PATH = _CONFIGS_PATH / "robot"
+_TASK_CONFIGS_PATH = _CONFIGS_PATH / "task"
+_SCENE_CONFIGS_PATH = _CONFIGS_PATH / "scene"
+
 
 def get_content_root() -> Path:
     """Get the root directory of the bundled content package.
@@ -59,7 +65,7 @@ def get_content_root() -> Path:
     Returns:
         Path: Absolute path to this package's content directory.
     """
-    return Path(__file__).parent
+    return _CONTENT_ROOT
 
 
 def _find_distribution_assets() -> Path | None:
@@ -146,7 +152,7 @@ def get_configs_path() -> Path:
     Returns:
         Path: Path to the bundled configs/ directory.
     """
-    return get_content_root() / "configs"
+    return _CONFIGS_PATH
 
 
 def get_robot_configs_path() -> Path:
@@ -155,7 +161,7 @@ def get_robot_configs_path() -> Path:
     Returns:
         Path: Path to the bundled configs/robot/ directory.
     """
-    return get_configs_path() / "robot"
+    return _ROBOT_CONFIGS_PATH
 
 
 def get_task_configs_path() -> Path:
@@ -164,7 +170,7 @@ def get_task_configs_path() -> Path:
     Returns:
         Path: Path to the bundled configs/task/ directory.
     """
-    return get_configs_path() / "task"
+    return _TASK_CONFIGS_PATH
 
 
 def get_scene_configs_path() -> Path:
@@ -173,7 +179,7 @@ def get_scene_configs_path() -> Path:
     Returns:
         Path: Path to the bundled configs/scene/ directory.
     """
-    return get_configs_path() / "scene"
+    return _SCENE_CONFIGS_PATH
 
 
 def list_available_robots() -> List[str]:
