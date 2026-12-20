@@ -9,8 +9,9 @@ import itertools
 import math
 import os
 import tempfile
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as _SimpleNamespace
 from typing import Any, List, Optional, Tuple
@@ -38,15 +39,19 @@ from .types import (
 )
 
 __all__ = [
+    "DetectorCfg",
     "FilterDepth",
     "Mapper",
     "MapperCfg",
     "MatchedVoxels",
     "OccupiedPoints",
     "OccupiedVoxels",
+    "PoseDetector",
     "RenderedFeatures",
     "RobotMesh",
     "RobotSegmenter",
+    "SDFDetectorCfg",
+    "SDFPoseDetector",
     "SemanticFilter",
 ]
 
@@ -3499,4 +3504,626 @@ class Mapper:
         if single:
             return colors[0]
         return colors
+
+
+# ---------------------------------------------------------------------------
+# Pose detection and explicitly unsupported SDF pose detector
+# ---------------------------------------------------------------------------
+
+_DETECTOR_CFG_FIELD_MAP: dict[str, str] = {
+    "n_mesh_points_coarse": "coarse stage: geometry.sample_surface_points count",
+    "n_observed_points_coarse": "coarse stage: observed point resample count",
+    "n_rotation_samples": (
+        "coarse stage: rotation hypothesis count (identity + uniform SO(3) samples)"
+    ),
+    "n_iterations_coarse": "coarse native PoseDetectorConfig.max_iterations",
+    "distance_threshold_coarse": (
+        "coarse native PoseDetectorConfig.max_correspondence_distance"
+    ),
+    "n_mesh_points_fine": "fine stage: geometry.sample_surface_points count",
+    "n_observed_points_fine": "fine stage: observed point resample count",
+    "n_iterations_fine": "fine native PoseDetectorConfig.max_iterations",
+    "distance_threshold_fine": (
+        "fine native PoseDetectorConfig.max_correspondence_distance"
+    ),
+    "use_svd": (
+        "validated API-compatibility flag; the shared Rust LM refinement uses one "
+        "normal-equation solver (no SVD/Cholesky switch; documented divergence)"
+    ),
+    "use_huber_loss": (
+        "True passes huber_delta; False maps to an effectively unbounded Huber threshold"
+    ),
+    "huber_delta": "native PoseDetectorConfig.huber_delta when use_huber_loss is True",
+    "save_iterations": (
+        "rejected when True: per-iteration transform history is not exposed by the "
+        "Rust refinement (registered unsupported)"
+    ),
+    "device_cfg": "validated DeviceCfg label stored on PoseDetector.device_cfg (T6 policy)",
+}
+
+_DETECTOR_POSITION_TOLERANCE = 0.01
+_DETECTOR_ROTATION_TOLERANCE = 0.05
+_DETECTOR_MESH_HUBER_DELTA = 0.1
+_DETECTOR_MINIMUM_VALID_RATIO = 0.1
+_DETECTOR_NO_HUBER_DELTA = 1.0e30
+_DETECTOR_CONFIDENCE_SCALE = 0.1
+_DETECTOR_MIN_VALID_POINTS = 10
+_DETECTOR_MIN_OBSERVED_DEPTH = 0.1
+
+
+def _detector_int(value: Any, name: str, *, minimum: int = 1) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise value_error(
+            f"DetectorCfg.{name}",
+            f"expected an integer >= {minimum}, got {value!r}",
+        )
+    number = int(value)
+    if number < minimum:
+        raise value_error(f"DetectorCfg.{name}", f"must be >= {minimum}, got {value!r}")
+    return number
+
+
+def _detector_positive_float(value: Any, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise value_error(
+            f"DetectorCfg.{name}", f"must be positive and finite, got {value!r}"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        raise value_error(
+            f"DetectorCfg.{name}", f"must be positive and finite, got {value!r}"
+        )
+    return number
+
+
+def _detector_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise value_error(
+            f"DetectorCfg.{name}",
+            f"expected a bool, got {type(value).__name__} ({value!r})",
+        )
+    return bool(value)
+
+
+@dataclass
+class DetectorCfg:
+    """Configuration for point-cloud pose detection."""
+
+    #: Number of mesh surface samples used by the coarse stage.
+    n_mesh_points_coarse: int = 500
+    #: Number of observed points resampled for the coarse stage.
+    n_observed_points_coarse: int = 2000
+    #: Number of coarse-stage rotation hypotheses.
+    n_rotation_samples: int = 64
+    #: Iteration budget for each coarse-stage hypothesis.
+    n_iterations_coarse: int = 50
+    #: Maximum correspondence distance for the coarse stage in meters.
+    distance_threshold_coarse: float = 0.5
+    #: Number of mesh surface samples used by the fine stage.
+    n_mesh_points_fine: int = 2000
+    #: Number of observed points resampled for the fine stage.
+    n_observed_points_fine: int = 10000
+    #: Iteration budget for the fine stage.
+    n_iterations_fine: int = 50
+    #: Maximum correspondence distance for the fine stage in meters.
+    distance_threshold_fine: float = 0.01
+    #: Retained for API compatibility; the Rust refinement has one solver path.
+    use_svd: bool = False
+    #: Whether the shared Rust refinement uses the configured Huber threshold.
+    use_huber_loss: bool = True
+    #: Huber threshold in meters.
+    huber_delta: float = 0.02
+    #: Per-iteration debug history; True is rejected (registered unsupported).
+    save_iterations: bool = False
+    #: Device label configuration.
+    device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
+
+    def __post_init__(self) -> None:
+        """Validate configuration values at call time."""
+        for name in (
+            "n_mesh_points_coarse",
+            "n_observed_points_coarse",
+            "n_rotation_samples",
+            "n_iterations_coarse",
+            "n_mesh_points_fine",
+            "n_observed_points_fine",
+            "n_iterations_fine",
+        ):
+            _detector_int(getattr(self, name), name)
+        for name in (
+            "distance_threshold_coarse",
+            "distance_threshold_fine",
+            "huber_delta",
+        ):
+            _detector_positive_float(getattr(self, name), name)
+        for name in ("use_svd", "use_huber_loss", "save_iterations"):
+            _detector_bool(getattr(self, name), name)
+        if not isinstance(self.device_cfg, DeviceCfg):
+            raise value_error(
+                "DetectorCfg.device_cfg",
+                f"expected a DeviceCfg, got {type(self.device_cfg).__name__}",
+            )
+        normalize_device(
+            self.device_cfg.device, context="DetectorCfg.device_cfg.device"
+        )
+        if self.save_iterations:
+            raise not_implemented_error(
+                "DetectorCfg.save_iterations",
+                "per-iteration transform history is not exposed by the shared Rust "
+                "pose refinement; leave save_iterations=False (registered unsupported field)",
+            )
+
+
+@dataclass
+class DetectionResult:
+    """Result from pose detection."""
+
+    #: Refined object pose in the observed frame.
+    pose: Pose
+    #: Object configuration passed to the detector (joint angles or None).
+    config: Optional[Any]
+    #: Confidence in [0, 1] derived from the alignment error.
+    confidence: float
+    #: Alignment error reported by the refinement in meters.
+    alignment_error: float
+    #: Refinement iterations completed.
+    n_iterations: int
+    #: Wall-clock detection time in seconds.
+    compute_time: float = 0.0
+
+
+def _detector_native(
+    config: DetectorCfg, *, iterations: int, distance_threshold: float
+) -> Any:
+    huber_delta = (
+        float(config.huber_delta)
+        if config.use_huber_loss
+        else _DETECTOR_NO_HUBER_DELTA
+    )
+    return _native.PerceptionPoseDetector(
+        int(iterations),
+        float(_DETECTOR_POSITION_TOLERANCE),
+        float(_DETECTOR_ROTATION_TOLERANCE),
+        float(huber_delta),
+        float(_DETECTOR_MESH_HUBER_DELTA),
+        float(distance_threshold),
+        float(_DETECTOR_MINIMUM_VALID_RATIO),
+    )
+
+
+def _detector_vector_to_pose(values: Any, context: str) -> Pose:
+    array = np.asarray(values, dtype=np.float32).reshape(-1)
+    if array.shape[0] != 7:
+        raise value_error(
+            context, f"pose must contain 7 values (xyz, wxyz), got {array.shape[0]}"
+        )
+    if not np.isfinite(array).all():
+        raise value_error(context, "pose must contain only finite values")
+    quaternion_norm = float(np.linalg.norm(array[3:7]))
+    if not math.isfinite(quaternion_norm) or quaternion_norm <= 1e-8:
+        raise value_error(context, "pose quaternion must have non-zero length")
+    normalized = array.copy()
+    normalized[3:7] /= np.float32(quaternion_norm)
+    return Pose.from_list([float(value) for value in normalized])
+
+
+def _detector_pose_to_vector(pose: Pose, context: str) -> np.ndarray:
+    if not isinstance(pose, Pose):
+        raise value_error(context, f"expected a Pose, got {type(pose).__name__}")
+    if pose.position is None or pose.quaternion is None:
+        raise value_error(context, "pose.position and pose.quaternion are required")
+    position = np.asarray(pose.position, dtype=np.float32)
+    quaternion = np.asarray(pose.quaternion, dtype=np.float32)
+    if position.size != 3 or quaternion.size != 4:
+        raise value_error(
+            context,
+            "expected a single pose, got position shape "
+            f"{position.shape} and quaternion shape {quaternion.shape}",
+        )
+    vector = np.concatenate([position.reshape(3), quaternion.reshape(4)]).astype(
+        np.float32
+    )
+    if not np.isfinite(vector).all():
+        raise value_error(context, "pose must contain only finite values")
+    if float(np.linalg.norm(vector[3:7])) <= 1e-8:
+        raise value_error(context, "pose quaternion must have non-zero length")
+    return vector
+
+
+def _detector_sample_quaternions(count: int) -> np.ndarray:
+    quaternions = np.empty((count, 4), dtype=np.float32)
+    quaternions[0] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    if count > 1:
+        rng = np.random.default_rng(0)
+        u = rng.random((count - 1, 3)).astype(np.float32)
+        two_pi = np.float32(2.0 * math.pi)
+        r0 = np.sqrt(np.float32(1.0) - u[:, 0])
+        r1 = np.sqrt(u[:, 0])
+        w = r1 * np.cos(two_pi * u[:, 2])
+        x = r0 * np.sin(two_pi * u[:, 1])
+        y = r0 * np.cos(two_pi * u[:, 1])
+        z = r1 * np.sin(two_pi * u[:, 2])
+        quaternions[1:] = np.stack([w, x, y, z], axis=-1).astype(np.float32)
+    return quaternions
+
+
+def _detector_resample_points(
+    points: np.ndarray, target_count: int, seed: int = 0
+) -> np.ndarray:
+    count = int(points.shape[0])
+    target = int(target_count)
+    if count == target:
+        return np.ascontiguousarray(points, dtype=np.float32)
+    rng = np.random.default_rng(seed)
+    if count > target:
+        indices = rng.choice(count, size=target, replace=False)
+        return np.ascontiguousarray(points[indices], dtype=np.float32)
+    repeats = target // count + 1
+    repeated = np.tile(points, (repeats, 1))
+    indices = rng.choice(repeated.shape[0], size=target, replace=False)
+    return np.ascontiguousarray(repeated[indices], dtype=np.float32)
+
+
+def _detector_refine_point_cloud(
+    native: Any,
+    mesh_points: np.ndarray,
+    mesh_normals: np.ndarray,
+    observed: np.ndarray,
+    seed_python: np.ndarray,
+    context: str,
+) -> Tuple[np.ndarray, bool, str, int, float]:
+    seed_pose = _detector_vector_to_pose(seed_python, f"{context}.seed")
+    seed_rust = seed_pose.inverse()
+    seed_rust_vector = np.asarray(seed_rust.get_pose_vector(), dtype=np.float32).reshape(
+        7
+    )
+    pose_rust, success, status, iterations, error = native.refine_point_cloud(
+        np.ascontiguousarray(mesh_points, dtype=np.float32),
+        np.ascontiguousarray(mesh_normals, dtype=np.float32),
+        np.ascontiguousarray(observed, dtype=np.float32),
+        np.ascontiguousarray(seed_rust_vector[:3], dtype=np.float32),
+        np.ascontiguousarray(seed_rust_vector[3:], dtype=np.float32),
+    )
+    pose_python = _detector_vector_to_pose(pose_rust, f"{context}.pose").inverse()
+    pose_python_vector = np.asarray(
+        pose_python.get_pose_vector(), dtype=np.float32
+    ).reshape(7)
+    return pose_python_vector, bool(success), str(status), int(iterations), float(error)
+
+
+def _detector_subsample(
+    points: np.ndarray, normals: np.ndarray, target_count: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    count = int(points.shape[0])
+    target = min(int(target_count), count)
+    if target == count:
+        return points, normals
+    indices = np.linspace(0, count - 1, target, dtype=np.int64)
+    return (
+        np.ascontiguousarray(points[indices], dtype=np.float32),
+        np.ascontiguousarray(normals[indices], dtype=np.float32),
+    )
+
+
+def _detector_observed_points(observed_points: Any) -> np.ndarray:
+    try:
+        array = np.asarray(observed_points)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise value_error(
+            "PoseDetector.detect_from_points.observed_points",
+            f"could not convert observed points: {error}",
+        ) from error
+    if array.dtype.kind not in ("i", "u", "f"):
+        raise value_error(
+            "PoseDetector.detect_from_points.observed_points",
+            f"expected a real numeric array, got dtype {array.dtype}",
+        )
+    array = np.ascontiguousarray(array, dtype=np.float32)
+    if array.ndim != 2 or array.shape[1] != 3:
+        raise value_error(
+            "PoseDetector.detect_from_points.observed_points",
+            f"observed points must have shape (N, 3), got {tuple(array.shape)}",
+        )
+    finite = np.isfinite(array).all(axis=1)
+    return np.ascontiguousarray(array[finite], dtype=np.float32)
+
+
+def _detector_extract_observed_points(camera_obs: CameraObservation) -> np.ndarray:
+    pointcloud = camera_obs.get_pointcloud(project_to_pose=True)
+    points = np.asarray(pointcloud, dtype=np.float32)
+    if points.ndim < 2 or points.shape[-1] != 3:
+        raise value_error(
+            "PoseDetector.detect.camera_obs",
+            f"pointcloud must end with 3 coordinates, got shape {points.shape}",
+        )
+    points_flat = np.ascontiguousarray(points.reshape(-1, 3), dtype=np.float32)
+    segmentation = camera_obs.image_segmentation
+    if segmentation is not None:
+        mask = np.asarray(segmentation) > 0
+        mask_flat = mask.reshape(-1)
+        if mask_flat.shape[0] != points_flat.shape[0]:
+            raise value_error(
+                "PoseDetector.detect.camera_obs",
+                f"image_segmentation has {mask_flat.shape[0]} entries but pointcloud "
+                f"has {points_flat.shape[0]} points",
+            )
+        points_flat = points_flat[mask_flat]
+    valid = np.isfinite(points_flat).all(axis=1)
+    valid &= np.abs(points_flat[:, 2]) > np.float32(_DETECTOR_MIN_OBSERVED_DEPTH)
+    return np.ascontiguousarray(points_flat[valid], dtype=np.float32)
+
+
+class PoseDetector:
+    """Point-cloud pose detector over the shared `curobo-perception` refinement."""
+
+    def __init__(self, geometry: Any, config: DetectorCfg) -> None:
+        if not isinstance(config, DetectorCfg):
+            raise value_error(
+                "PoseDetector.config",
+                f"config must be a DetectorCfg, got {type(config).__name__}",
+            )
+        if not callable(getattr(geometry, "sample_surface_points", None)) or not callable(
+            getattr(geometry, "get_dof", None)
+        ):
+            raise value_error(
+                "PoseDetector.geometry",
+                "geometry must provide sample_surface_points(n) and get_dof(); "
+                f"got {type(geometry).__name__}",
+            )
+        self.geometry = geometry
+        self.config = config
+        self.device_cfg = config.device_cfg
+        self._native_fine = _detector_native(
+            config,
+            iterations=config.n_iterations_fine,
+            distance_threshold=config.distance_threshold_fine,
+        )
+        self._native_coarse = _detector_native(
+            config,
+            iterations=config.n_iterations_coarse,
+            distance_threshold=config.distance_threshold_coarse,
+        )
+
+    def detect(self, camera_obs: CameraObservation, config: Any) -> DetectionResult:
+        """Detect an object pose from a camera observation."""
+        if not isinstance(camera_obs, CameraObservation):
+            raise value_error(
+                "PoseDetector.detect.camera_obs",
+                f"camera_obs must be a CameraObservation, got {type(camera_obs).__name__}",
+            )
+        observed_points = _detector_extract_observed_points(camera_obs)
+        return self.detect_from_points(observed_points, config)
+
+    def detect_from_points(
+        self,
+        observed_points: Any,
+        config: Any,
+        initial_pose: Optional[Pose] = None,
+    ) -> DetectionResult:
+        """Detect an object pose from observed 3D points."""
+        started = time.perf_counter()
+        points = _detector_observed_points(observed_points)
+        if points.shape[0] < _DETECTOR_MIN_VALID_POINTS:
+            raise value_error(
+                "PoseDetector.detect_from_points.observed_points",
+                f"Not enough valid points: {points.shape[0]}",
+            )
+        seed: Optional[np.ndarray] = None
+        if initial_pose is not None:
+            seed = _detector_pose_to_vector(
+                initial_pose, "PoseDetector.detect_from_points.initial_pose"
+            )
+        dof = int(self.geometry.get_dof())
+        if dof > 0:
+            update = getattr(self.geometry, "update", None)
+            if not callable(update):
+                raise value_error(
+                    "PoseDetector.geometry.update",
+                    "articulated geometry must provide update(config)",
+                )
+            update(config)
+        mesh_count = max(
+            int(self.config.n_mesh_points_coarse), int(self.config.n_mesh_points_fine)
+        )
+        mesh_points, mesh_normals = self._sample_geometry(mesh_count)
+        best_hypothesis = 0
+        if seed is None:
+            coarse_points, coarse_normals = _detector_subsample(
+                mesh_points, mesh_normals, int(self.config.n_mesh_points_coarse)
+            )
+            seed, best_hypothesis = self._detect_coarse(
+                points, coarse_points, coarse_normals
+            )
+        observed = _detector_resample_points(
+            points, int(self.config.n_observed_points_fine)
+        )
+        fine_points, fine_normals = _detector_subsample(
+            mesh_points, mesh_normals, int(self.config.n_mesh_points_fine)
+        )
+        pose_vector, _success, _status, iterations, error = (
+            _detector_refine_point_cloud(
+                self._native_fine,
+                fine_points,
+                fine_normals,
+                observed,
+                seed,
+                "PoseDetector.detect_from_points",
+            )
+        )
+        alignment_error = float(error)
+        if math.isnan(alignment_error):
+            alignment_error = float("inf")
+        confidence = (
+            0.0
+            if not math.isfinite(alignment_error)
+            else 1.0 - min(alignment_error / _DETECTOR_CONFIDENCE_SCALE, 1.0)
+        )
+        confidence = float(min(max(confidence, 0.0), 1.0))
+        result = DetectionResult(
+            pose=_detector_vector_to_pose(
+                pose_vector, "PoseDetector.detect_from_points.pose"
+            ),
+            config=config,
+            confidence=confidence,
+            alignment_error=alignment_error,
+            n_iterations=int(iterations),
+            compute_time=float(time.perf_counter() - started),
+        )
+        result.coarse_iterations = None
+        result.fine_iterations = None
+        result.best_hypothesis = int(best_hypothesis)
+        return result
+
+    def _detect_coarse(
+        self,
+        points: np.ndarray,
+        mesh_points: np.ndarray,
+        mesh_normals: np.ndarray,
+    ) -> Tuple[np.ndarray, int]:
+        observed = _detector_resample_points(
+            points, int(self.config.n_observed_points_coarse)
+        )
+        quaternions = _detector_sample_quaternions(
+            int(self.config.n_rotation_samples)
+        )
+        mean = observed.mean(axis=0).astype(np.float32)
+        best_pose = np.concatenate(
+            [mean, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)]
+        ).astype(np.float32)
+        best_error = float("inf")
+        best_index = 0
+        for index in range(quaternions.shape[0]):
+            seed = np.concatenate([mean, quaternions[index]]).astype(np.float32)
+            pose_vector, _success, _status, _iterations, error = (
+                _detector_refine_point_cloud(
+                    self._native_coarse,
+                    mesh_points,
+                    mesh_normals,
+                    observed,
+                    seed,
+                    "PoseDetector.detect_from_points.coarse",
+                )
+            )
+            value = float(error)
+            if value < best_error:
+                best_error = value
+                best_pose = pose_vector
+                best_index = index
+        return best_pose, best_index
+
+    def _sample_geometry(self, count: int) -> Tuple[np.ndarray, np.ndarray]:
+        sampled = self.geometry.sample_surface_points(count)
+        if not isinstance(sampled, (tuple, list)) or len(sampled) != 2:
+            raise value_error(
+                "PoseDetector.geometry",
+                "sample_surface_points must return (points, normals)",
+            )
+        try:
+            points = np.ascontiguousarray(np.asarray(sampled[0], dtype=np.float32))
+            normals = np.ascontiguousarray(np.asarray(sampled[1], dtype=np.float32))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise value_error(
+                "PoseDetector.geometry",
+                f"could not convert sampled surface points: {error}",
+            ) from error
+        if points.ndim != 2 or points.shape[1] != 3 or normals.shape != points.shape:
+            raise value_error(
+                "PoseDetector.geometry",
+                "sample_surface_points must return matching (N, 3) points and normals, "
+                f"got {points.shape} and {normals.shape}",
+            )
+        if points.shape[0] < 3:
+            raise value_error(
+                "PoseDetector.geometry",
+                f"sample_surface_points returned {points.shape[0]} points; "
+                "at least 3 are required",
+            )
+        if not (np.isfinite(points).all() and np.isfinite(normals).all()):
+            raise value_error(
+                "PoseDetector.geometry",
+                "sampled points and normals must contain only finite values",
+            )
+        return points, normals
+
+
+def _sdf_pose_detector_error(operation: str) -> NotImplementedError:
+    return not_implemented_error(
+        operation,
+        "SDF/Langevin pose detection is not implemented in the Rust perception crate; "
+        "only point-cloud ICP refinement is ported, and curobo_perception raycast TSDF "
+        "refinement is not SDF object pose detection",
+    )
+
+
+@dataclass
+class SDFDetectorCfg:
+    """Configuration for the unported SDF-based pose detector."""
+
+    #: Maximum Levenberg-Marquardt iterations.
+    max_iterations: int = 100
+    #: Iterations per inner pass.
+    inner_iterations: int = 25
+    #: Translation convergence threshold in meters.
+    convergence_threshold: float = 1e-5
+    #: Rotation convergence threshold in radians.
+    rotation_convergence_threshold: float = 1e-5
+    #: Whether CUDA graph capture would be used.
+    use_cuda_graph: bool = True
+    #: Maximum correspondence distance in meters.
+    distance_threshold: float = 0.2
+    #: Minimum ratio of valid correspondences.
+    min_valid_ratio: float = 0.1
+    #: Whether Huber loss is enabled.
+    use_huber: bool = True
+    #: Huber threshold in meters.
+    huber_delta: float = 0.1
+    #: Initial Levenberg-Marquardt damping.
+    lambda_initial: float = 1e-3
+    #: Damping multiplier and divisor per step.
+    lambda_factor: float = 10.0
+    #: Smallest damping.
+    lambda_min: float = 1e-7
+    #: Largest damping.
+    lambda_max: float = 1e7
+    #: Minimum trust ratio for step acceptance.
+    rho_min: float = 0.25
+    #: Number of observed points to use.
+    n_points: int = 5000
+    #: Device label configuration.
+    device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
+
+    def __post_init__(self) -> None:
+        raise _sdf_pose_detector_error("SDFDetectorCfg")
+
+    @property
+    def max_distance(self) -> float:
+        return self.distance_threshold
+
+
+class SDFPoseDetector:
+    """SDF-based pose detector, explicitly unsupported in the Rust port."""
+
+    def __init__(self, robot_mesh: RobotMesh, config: Optional[SDFDetectorCfg] = None) -> None:
+        self.robot_mesh = robot_mesh
+        self.config = config
+        self.device = getattr(robot_mesh, "device", None)
+        raise _sdf_pose_detector_error("SDFPoseDetector")
+
+    def detect(
+        self,
+        camera_obs: CameraObservation,
+        config: Optional[Any] = None,
+        initial_pose: Optional[Pose] = None,
+    ) -> DetectionResult:
+        raise _sdf_pose_detector_error("SDFPoseDetector.detect")
+
+    def detect_from_points(
+        self,
+        observed_points: Any,
+        config: Optional[Any] = None,
+        initial_pose: Optional[Pose] = None,
+    ) -> DetectionResult:
+        raise _sdf_pose_detector_error("SDFPoseDetector.detect_from_points")
 
