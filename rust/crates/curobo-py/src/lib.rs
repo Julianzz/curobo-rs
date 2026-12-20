@@ -25,8 +25,7 @@ pub(crate) fn version() -> &'static str {
 
 #[cfg(feature = "python")]
 #[pyo3::pymodule]
-#[pyo3(name = "curobo_py")]
-mod curobo_py {
+mod _native {
     #[pymodule_export]
     use super::mapper::Mapper;
     #[pymodule_export]

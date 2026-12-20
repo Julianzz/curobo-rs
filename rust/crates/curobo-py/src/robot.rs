@@ -21,7 +21,7 @@ pub(crate) fn joint_state(joint_names: &[String], positions: Vec<f32>) -> PyResu
         .map_err(|error| value_error("invalid joint state", error))
 }
 
-#[pyclass(module = "curobo_py", frozen)]
+#[pyclass(module = "curobo_py._native", frozen)]
 pub(crate) struct IkSolution {
     #[pyo3(get)]
     pub success: bool,
@@ -35,7 +35,7 @@ pub(crate) struct IkSolution {
     pub rotation_error: f32,
 }
 
-#[pyclass(module = "curobo_py")]
+#[pyclass(module = "curobo_py._native")]
 pub(crate) struct Robot {
     model: KinematicsModel,
     kinematics: Kinematics,

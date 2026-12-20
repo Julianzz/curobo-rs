@@ -9,7 +9,7 @@ use crate::error::{require_finite, value_error};
 use crate::robot::{Robot, joint_state};
 use crate::scene::Scene;
 
-#[pyclass(module = "curobo_py", frozen)]
+#[pyclass(module = "curobo_py._native", frozen)]
 pub(crate) struct PlannerSolution {
     #[pyo3(get)]
     pub success: bool,
@@ -21,7 +21,7 @@ pub(crate) struct PlannerSolution {
     pub joint_names: Vec<String>,
 }
 
-#[pyclass(module = "curobo_py")]
+#[pyclass(module = "curobo_py._native")]
 pub(crate) struct Planner {
     planner: MotionPlanner,
     joint_names: Vec<String>,

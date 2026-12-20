@@ -9,9 +9,16 @@ build-backend = "maturin"
 name = "curobo-py"
 version = "0.1.0"
 description = "Optional Python bindings for the cuRobo Rust port"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+torch = ["torch"]
+viser = ["viser"]
 
 [tool.maturin]
 bindings = "pyo3"
 features = ["python"]
-module-name = "curobo_py"
+python-source = "python"
+module-name = "curobo_py._native"

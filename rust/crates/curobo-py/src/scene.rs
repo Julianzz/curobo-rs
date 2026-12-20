@@ -21,7 +21,7 @@ struct SphereSpec {
     radius: f32,
 }
 
-#[pyclass(module = "curobo_py")]
+#[pyclass(module = "curobo_py._native")]
 pub(crate) struct Scene {
     cuboids: Vec<CuboidSpec>,
     spheres: Vec<SphereSpec>,

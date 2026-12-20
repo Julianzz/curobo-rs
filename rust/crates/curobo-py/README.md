@@ -7,17 +7,24 @@ Python symbols, and `maturin` activates the `python` feature through
 
 ## Build and import
 
+This crate is a mixed maturin project: the native extension is the
+`curobo_py._native` module (built from `rust/crates/curobo-py/src`) and the
+Python package in `rust/crates/curobo-py/python/curobo_py/` re-exports the
+legacy top-level API.
+
 ```bash
 uv venv .venv-py
 source .venv-py/bin/activate
 maturin develop -m rust/crates/curobo-py/Cargo.toml
 python -c "import curobo_py; print(curobo_py.version())"
+python -c "import curobo_py._native"
 ```
 
 Building this crate with Cargo alone (`cargo build -p curobo-py`, the workspace
 default) produces a shared library with no Python module initializer. Importing
-that library as `curobo_py` raises `ImportError`; use `maturin` for a Python
-extension or pass `--features python` to Cargo.
+that library as `curobo_py._native` raises `ImportError` (`PyInit__native` is
+missing); use `maturin` for a Python extension or pass `--features python` to
+Cargo.
 
 ## MuJoCo replay example
 

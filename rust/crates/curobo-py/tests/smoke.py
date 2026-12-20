@@ -95,12 +95,12 @@ def main() -> None:
 
     no_feature_lib = os.environ.get("CUROBO_PY_NO_FEATURE_LIB")
     assert no_feature_lib is not None, "set CUROBO_PY_NO_FEATURE_LIB to a no-feature cdylib"
-    spec = importlib.util.spec_from_file_location("curobo_py", Path(no_feature_lib))
+    spec = importlib.util.spec_from_file_location("curobo_py._native", Path(no_feature_lib))
     assert spec is not None and spec.loader is not None
     try:
         spec.loader.exec_module(importlib.util.module_from_spec(spec))
     except ImportError as error:
-        assert "PyInit_curobo_py" in str(error)
+        assert "PyInit__native" in str(error)
     else:
         raise AssertionError("extension built without the python feature imported")
 
