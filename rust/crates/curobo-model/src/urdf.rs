@@ -313,6 +313,41 @@ pub struct MeshRef {
     pub scale: Option<[f32; 3]>,
 }
 
+/// Shape of one visual or collision geometry element.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkShape {
+    /// Box with `size = [x, y, z]`.
+    Box {
+        /// Box dimensions.
+        size: [f32; 3],
+    },
+    /// Cylinder about the local z axis.
+    Cylinder {
+        /// Cylinder radius.
+        radius: f32,
+        /// Cylinder length.
+        length: f32,
+    },
+    /// Sphere about the local origin.
+    Sphere {
+        /// Sphere radius.
+        radius: f32,
+    },
+    /// Mesh file reference.
+    Mesh(MeshRef),
+}
+
+/// A visual or collision geometry element in a link.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkGeometry {
+    /// Optional `name` attribute of the `<visual>` or `<collision>` element.
+    pub name: Option<String>,
+    /// Geometry origin in the link frame.
+    pub origin: Origin,
+    /// Parsed shape or mesh reference.
+    pub shape: LinkShape,
+}
+
 /// A parsed URDF link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
@@ -329,6 +364,10 @@ pub struct Link {
     pub visual_meshes: Vec<MeshRef>,
     /// Collision mesh references in document order.
     pub collision_meshes: Vec<MeshRef>,
+    /// Visual geometry elements in document order.
+    pub visual_geometry: Vec<LinkGeometry>,
+    /// Collision geometry elements in document order.
+    pub collision_geometry: Vec<LinkGeometry>,
 }
 
 /// A URDF joint.
@@ -584,11 +623,11 @@ impl UrdfModel {
                     inertial.inertia[5],
                 ));
             }
-            for mesh in &link.visual_meshes {
-                write_mesh(&mut out, "visual", mesh);
+            for geometry in &link.visual_geometry {
+                write_geometry(&mut out, "visual", geometry);
             }
-            for mesh in &link.collision_meshes {
-                write_mesh(&mut out, "collision", mesh);
+            for geometry in &link.collision_geometry {
+                write_geometry(&mut out, "collision", geometry);
             }
             out.push_str("  </link>\n");
         }
@@ -734,17 +773,35 @@ fn parse_link(node: &XmlNode, path: &str) -> Result<Link, ConfigError> {
         }
     };
     let (inertial, has_mass) = inertial;
+    let visual_geometry = parse_link_geometry(node, "visual", path)?;
+    let collision_geometry = parse_link_geometry(node, "collision", path)?;
     Ok(Link {
         name,
         inertial,
         has_mass,
-        visual_meshes: parse_mesh_refs(node, "visual")?,
-        collision_meshes: parse_mesh_refs(node, "collision")?,
+        visual_meshes: mesh_refs(&visual_geometry),
+        collision_meshes: mesh_refs(&collision_geometry),
+        visual_geometry,
+        collision_geometry,
     })
 }
 
-fn parse_mesh_refs(node: &XmlNode, kind: &str) -> Result<Vec<MeshRef>, ConfigError> {
-    let mut meshes = Vec::new();
+fn mesh_refs(geometries: &[LinkGeometry]) -> Vec<MeshRef> {
+    geometries
+        .iter()
+        .filter_map(|geometry| match &geometry.shape {
+            LinkShape::Mesh(mesh) => Some(mesh.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_link_geometry(
+    node: &XmlNode,
+    kind: &str,
+    path: &str,
+) -> Result<Vec<LinkGeometry>, ConfigError> {
+    let mut geometries = Vec::new();
     for child in node.children.iter().filter(|child| child.name == kind) {
         let origin = child
             .children
@@ -753,22 +810,69 @@ fn parse_mesh_refs(node: &XmlNode, kind: &str) -> Result<Vec<MeshRef>, ConfigErr
             .map(parse_origin)
             .transpose()?
             .unwrap_or(Origin::IDENTITY);
-        let mesh = child
-            .children
-            .iter()
-            .find(|child| child.name == "geometry")
-            .and_then(|geometry| geometry.children.iter().find(|child| child.name == "mesh"));
-        let Some(mesh) = mesh else { continue };
-        let Some(filename) = mesh.attr("filename") else {
+        let Some(geometry) = child.children.iter().find(|child| child.name == "geometry") else {
             continue;
         };
-        meshes.push(MeshRef {
-            filename: filename.to_owned(),
-            origin,
-            scale: mesh.attr("scale").map(parse_three).transpose()?,
-        });
+        let mut shape = None;
+        for element in &geometry.children {
+            match element.name.as_str() {
+                "mesh" => {
+                    if let Some(filename) = element.attr("filename") {
+                        shape = Some(LinkShape::Mesh(MeshRef {
+                            filename: filename.to_owned(),
+                            origin,
+                            scale: element.attr("scale").map(parse_three).transpose()?,
+                        }));
+                        break;
+                    }
+                }
+                "box" => {
+                    let size = element.attr("size").ok_or_else(|| ConfigError::Xml {
+                        path: path.to_owned(),
+                        message: format!("<box> in <{kind}> has no size attribute"),
+                    })?;
+                    shape = Some(LinkShape::Box {
+                        size: parse_three(size)?,
+                    });
+                    break;
+                }
+                "sphere" => {
+                    let radius = element.attr("radius").ok_or_else(|| ConfigError::Xml {
+                        path: path.to_owned(),
+                        message: format!("<sphere> in <{kind}> has no radius attribute"),
+                    })?;
+                    shape = Some(LinkShape::Sphere {
+                        radius: parse_f32(radius)?,
+                    });
+                    break;
+                }
+                "cylinder" => {
+                    let radius = element.attr("radius").ok_or_else(|| ConfigError::Xml {
+                        path: path.to_owned(),
+                        message: format!("<cylinder> in <{kind}> has no radius attribute"),
+                    })?;
+                    let length = element.attr("length").ok_or_else(|| ConfigError::Xml {
+                        path: path.to_owned(),
+                        message: format!("<cylinder> in <{kind}> has no length attribute"),
+                    })?;
+                    shape = Some(LinkShape::Cylinder {
+                        radius: parse_f32(radius)?,
+                        length: parse_f32(length)?,
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(shape) = shape {
+            geometries.push(LinkGeometry {
+                name: child.attr("name").map(str::to_owned),
+                origin,
+                shape,
+            });
+        }
     }
-    Ok(meshes)
+    Ok(geometries)
 }
 
 fn tensor_component(values: &[f32; 6], row: usize, column: usize) -> f32 {
@@ -935,19 +1039,44 @@ fn parse_joint(node: &XmlNode, path: &str) -> Result<Joint, ConfigError> {
     })
 }
 
-fn write_mesh(out: &mut String, kind: &str, mesh: &MeshRef) {
-    out.push_str(&format!(
-        "    <{kind}>\n      <origin xyz=\"{}\" rpy=\"{}\"/>\n      <geometry>\n        <mesh filename=\"{}\"",
-        format_three(mesh.origin.xyz),
-        format_three(mesh.origin.rpy),
-        escape(&mesh.filename)
-    ));
-    if let Some(scale) = mesh.scale {
-        out.push_str(&format!(" scale=\"{}\"", format_three(scale)));
+fn write_geometry(out: &mut String, kind: &str, geometry: &LinkGeometry) {
+    match geometry.name {
+        Some(ref name) => out.push_str(&format!("    <{kind} name=\"{}\">\n", escape(name))),
+        None => out.push_str(&format!("    <{kind}>\n")),
     }
-    out.push_str("/>\n      </geometry>\n    </");
-    out.push_str(kind);
-    out.push_str(">\n");
+    out.push_str(&format!(
+        "      <origin xyz=\"{}\" rpy=\"{}\"/>\n      <geometry>\n",
+        format_three(geometry.origin.xyz),
+        format_three(geometry.origin.rpy)
+    ));
+    match &geometry.shape {
+        LinkShape::Mesh(mesh) => {
+            out.push_str(&format!(
+                "        <mesh filename=\"{}\"",
+                escape(&mesh.filename)
+            ));
+            if let Some(scale) = mesh.scale {
+                out.push_str(&format!(" scale=\"{}\"", format_three(scale)));
+            }
+            out.push_str("/>\n");
+        }
+        LinkShape::Box { size } => {
+            out.push_str(&format!(
+                "        <box size=\"{}\"/>\n",
+                format_three(*size)
+            ));
+        }
+        LinkShape::Sphere { radius } => {
+            out.push_str(&format!("        <sphere radius=\"{}\"/>\n", radius));
+        }
+        LinkShape::Cylinder { radius, length } => {
+            out.push_str(&format!(
+                "        <cylinder radius=\"{}\" length=\"{}\"/>\n",
+                radius, length
+            ));
+        }
+    }
+    out.push_str(&format!("      </geometry>\n    </{kind}>\n"));
 }
 
 fn format_three(values: [f32; 3]) -> String {

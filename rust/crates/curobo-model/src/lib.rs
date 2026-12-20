@@ -42,8 +42,8 @@ pub use task::{
     TransitionModelCfg,
 };
 pub use urdf::{
-    CuroboJointType, Joint, JointLimits, JointType, Link, LinkInertial, MeshRef, Mimic, Origin,
-    UrdfModel,
+    CuroboJointType, Joint, JointLimits, JointType, Link, LinkGeometry, LinkInertial, LinkShape,
+    MeshRef, Mimic, Origin, UrdfModel,
 };
 pub use value::ConfigValue;
 pub use xrdf::XrdfCfg;
