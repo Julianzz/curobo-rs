@@ -9,6 +9,8 @@
 #[cfg(feature = "python")]
 mod error;
 #[cfg(feature = "python")]
+mod handle;
+#[cfg(feature = "python")]
 mod mapper;
 #[cfg(feature = "python")]
 mod planner;
@@ -26,6 +28,8 @@ pub(crate) fn version() -> &'static str {
 #[cfg(feature = "python")]
 #[pyo3::pymodule]
 mod _native {
+    #[pymodule_export]
+    use super::handle::NativeHandleProbe;
     #[pymodule_export]
     use super::mapper::Mapper;
     #[pymodule_export]
