@@ -334,6 +334,46 @@ impl Scene {
         Ok(&self.cuboids.get(handle)?.data)
     }
 
+    /// The capsule behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn capsule(&self, handle: ObstacleHandle) -> Result<&Capsule, SceneError> {
+        Ok(&self.capsules.get(handle)?.data)
+    }
+
+    /// The cylinder behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn cylinder(&self, handle: ObstacleHandle) -> Result<&Cylinder, SceneError> {
+        Ok(&self.cylinders.get(handle)?.data)
+    }
+
+    /// The sphere behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn sphere(&self, handle: ObstacleHandle) -> Result<&Sphere, SceneError> {
+        Ok(&self.spheres.get(handle)?.data)
+    }
+
+    /// The voxel grid behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle or one of
+    /// another category.
+    pub fn voxel_grid(&self, handle: ObstacleHandle) -> Result<&VoxelGrid, SceneError> {
+        Ok(&self.voxels.get(handle)?.data)
+    }
+
     /// The mesh obstacle behind a live handle.
     ///
     /// # Errors
@@ -342,6 +382,38 @@ impl Scene {
     /// another category.
     pub fn mesh(&self, handle: ObstacleHandle) -> Result<&MeshObstacle, SceneError> {
         Ok(&self.meshes.get(handle)?.data)
+    }
+
+    /// The name of the obstacle behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn obstacle_name(&self, handle: ObstacleHandle) -> Result<&str, SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => Ok(self.cuboid(handle)?.name.as_str()),
+            ObstacleType::Capsule => Ok(self.capsule(handle)?.name.as_str()),
+            ObstacleType::Cylinder => Ok(self.cylinder(handle)?.name.as_str()),
+            ObstacleType::Sphere => Ok(self.sphere(handle)?.name.as_str()),
+            ObstacleType::VoxelGrid => Ok(self.voxel_grid(handle)?.name.as_str()),
+            ObstacleType::Mesh => Ok(self.mesh(handle)?.name.as_str()),
+        }
+    }
+
+    /// The world pose of the obstacle behind a live handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
+    pub fn obstacle_pose(&self, handle: ObstacleHandle) -> Result<Se3, SceneError> {
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid => Ok(self.cuboid(handle)?.pose),
+            ObstacleType::Capsule => Ok(self.capsule(handle)?.pose),
+            ObstacleType::Cylinder => Ok(self.cylinder(handle)?.pose),
+            ObstacleType::Sphere => Ok(self.sphere(handle)?.pose),
+            ObstacleType::VoxelGrid => Ok(self.voxel_grid(handle)?.pose),
+            ObstacleType::Mesh => Ok(self.mesh(handle)?.pose),
+        }
     }
 
     /// Signed distance from a world point to one obstacle.
