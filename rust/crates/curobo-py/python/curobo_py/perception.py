@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace as _SimpleNamespace
@@ -25,11 +27,24 @@ from ._errors import (
 )
 from .config_io import write_yaml
 from .content import get_assets_path, get_robot_path
-from .types import DeviceCfg, JointState, KinematicsState, Pose, ToolPose
+from .types import (
+    CameraObservation,
+    DeviceCfg,
+    JointState,
+    KinematicsState,
+    LidarObservation,
+    Pose,
+    ToolPose,
+)
 
 __all__ = [
     "FilterDepth",
+    "Mapper",
     "MapperCfg",
+    "MatchedVoxels",
+    "OccupiedPoints",
+    "OccupiedVoxels",
+    "RenderedFeatures",
     "RobotMesh",
     "RobotSegmenter",
     "SemanticFilter",
@@ -2030,3 +2045,1458 @@ def _resolve_robot_config_path(robot_file: str) -> Path:
         if candidate.is_file():
             return candidate.resolve()
         raise
+
+
+# ---------------------------------------------------------------------------
+# Volumetric mapper and per-voxel result types
+# ---------------------------------------------------------------------------
+
+_DEFAULT_EXTRACTION_CAPACITY = 1 << 16
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise value_error(name, f"expected a bool, got {type(value).__name__} ({value!r})")
+    return bool(value)
+
+
+def _vector3(value: Any, name: str) -> np.ndarray:
+    array = as_numpy(value, name=name)
+    if array.shape != (3,):
+        raise value_error(name, f"must have shape (3,), got {tuple(array.shape)}")
+    return np.ascontiguousarray(array.reshape(3), dtype=np.float32)
+
+
+def _reject_semantic_filter(semantic_filter: Any, context: str) -> None:
+    if semantic_filter is None:
+        return
+    if not isinstance(semantic_filter, SemanticFilter):
+        raise value_error(
+            f"{context}.semantic_filter",
+            f"semantic_filter must be a SemanticFilter, got {type(semantic_filter).__name__}",
+        )
+    raise not_implemented_error(
+        f"{context}.semantic_filter",
+        "fused semantic filtering requires the per-block feature channel, which is "
+        "pinned disabled in the Rust perception mapper",
+    )
+
+
+def _mapper_esdf_grid_shape(config: MapperCfg) -> Tuple[int, int, int]:
+    if config.extent_esdf_meters_xyz is not None:
+        extent_x, extent_y, extent_z = config.extent_esdf_meters_xyz
+        return (
+            math.ceil(extent_x / config.esdf_voxel_size),
+            math.ceil(extent_y / config.esdf_voxel_size),
+            math.ceil(extent_z / config.esdf_voxel_size),
+        )
+    nz, ny, nx = config.grid_shape
+    extent = (
+        float(nx) * config.voxel_size,
+        float(ny) * config.voxel_size,
+        float(nz) * config.voxel_size,
+    )
+    return (
+        math.ceil(extent[0] / config.esdf_voxel_size),
+        math.ceil(extent[1] / config.esdf_voxel_size),
+        math.ceil(extent[2] / config.esdf_voxel_size),
+    )
+
+
+def _pose_camera_arrays(
+    pose: Any, frames: int, context: str
+) -> np.ndarray:
+    if not isinstance(pose, Pose):
+        raise value_error(
+            f"{context}.pose", f"pose must be a Pose, got {type(pose).__name__}"
+        )
+    position = as_numpy(getattr(pose, "position", None), name=f"{context}.pose.position")
+    quaternion = as_numpy(
+        getattr(pose, "quaternion", None), name=f"{context}.pose.quaternion"
+    )
+    position = position.reshape(-1, 3)
+    quaternion = quaternion.reshape(-1, 4)
+    if position.shape[0] != frames or quaternion.shape[0] != frames:
+        raise value_error(
+            f"{context}.pose",
+            f"pose position and quaternion must each have {frames} rows, got "
+            f"{position.shape[0]} and {quaternion.shape[0]}",
+        )
+    return np.ascontiguousarray(
+        np.concatenate([position, quaternion], axis=1), dtype=np.float32
+    )
+
+
+def _prepare_camera_integration(
+    observation: Any, config: MapperCfg
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    if not isinstance(observation, CameraObservation):
+        raise value_error(
+            "Mapper.integrate.camera_observation",
+            f"expected a CameraObservation, got {type(observation).__name__}",
+        )
+    if observation.depth_image is None:
+        raise value_error(
+            "Mapper.integrate.camera_observation.depth_image",
+            "CameraObservation.depth_image is required",
+        )
+    depth = as_numpy(
+        observation.depth_image, name="Mapper.integrate.camera_observation.depth_image"
+    )
+    if depth.ndim != 3:
+        raise value_error(
+            "Mapper.integrate.camera_observation.depth_image",
+            f"depth_image must be (num_cameras, H, W), got shape {tuple(depth.shape)}",
+        )
+    frames, height, width = (int(dim) for dim in depth.shape)
+    if frames <= 0 or height <= 0 or width <= 0:
+        raise value_error(
+            "Mapper.integrate.camera_observation.depth_image",
+            f"depth_image dimensions must be non-zero, got {tuple(depth.shape)}",
+        )
+    expected_cameras = int(config.num_cameras)
+    if frames != expected_cameras:
+        raise value_error(
+            "Mapper.integrate.camera_observation.depth_image",
+            f"Expected num_cameras={expected_cameras}, got depth_image batch dim {frames}",
+        )
+    if observation.feature_grid is not None:
+        raise not_implemented_error(
+            "Mapper.integrate.camera_observation.feature_grid",
+            "per-block feature channels are pinned disabled in the Rust perception mapper",
+        )
+    if observation.instance_image is not None:
+        raise not_implemented_error(
+            "Mapper.integrate.camera_observation.instance_image",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+    if observation.rgb_image is not None:
+        rgb = as_numpy(
+            observation.rgb_image, name="Mapper.integrate.camera_observation.rgb_image"
+        )
+        expected_rgb = (frames, height, width, 3)
+        if tuple(rgb.shape) != expected_rgb:
+            raise value_error(
+                "Mapper.integrate.camera_observation.rgb_image",
+                f"rgb_image must have shape {expected_rgb}, got {tuple(rgb.shape)}",
+            )
+        if bool(np.any(rgb != 0.0)):
+            raise not_implemented_error(
+                "Mapper.integrate.camera_observation.rgb_image",
+                "RGB color integration is not supported: Rust perception storage has no "
+                "color channel; pass None or an all-zero rgb_image for geometry-only mapping",
+            )
+    if observation.intrinsics is None:
+        raise value_error(
+            "Mapper.integrate.camera_observation.intrinsics",
+            "CameraObservation.intrinsics is required",
+        )
+    intrinsics = as_numpy(
+        observation.intrinsics, name="Mapper.integrate.camera_observation.intrinsics"
+    )
+    if intrinsics.shape == (3, 3):
+        intrinsics = intrinsics[None, :, :]
+    if intrinsics.ndim != 3 or intrinsics.shape[1:] != (3, 3):
+        raise value_error(
+            "Mapper.integrate.camera_observation.intrinsics",
+            f"intrinsics must have shape (3, 3) or (B, 3, 3), got {tuple(intrinsics.shape)}",
+        )
+    if intrinsics.shape[0] not in (1, frames):
+        raise value_error(
+            "Mapper.integrate.camera_observation.intrinsics",
+            f"intrinsics batch must be 1 or match depth batch {frames}, got "
+            f"{intrinsics.shape[0]}",
+        )
+    if intrinsics.shape[0] == 1 and frames > 1:
+        intrinsics = np.repeat(intrinsics, frames, axis=0)
+    for matrix in intrinsics:
+        if matrix[0, 0] <= 0.0 or matrix[1, 1] <= 0.0:
+            raise value_error(
+                "Mapper.integrate.camera_observation.intrinsics",
+                "intrinsics focal lengths fx and fy must be positive",
+            )
+    poses = _pose_camera_arrays(
+        observation.pose, frames, "Mapper.integrate.camera_observation"
+    )
+    depth_to_meter = float(observation.depth_to_meter)
+    return (
+        np.ascontiguousarray(depth, dtype=np.float32),
+        np.ascontiguousarray(intrinsics.reshape(frames, 9), dtype=np.float32),
+        poses,
+        depth_to_meter,
+    )
+
+
+def _two_column_values(values: Any, frames: int, name: str) -> np.ndarray:
+    array = as_numpy(values, name=name)
+    if array.shape == (2,):
+        array = array[None, :]
+    if array.shape == (1, 2) and frames > 1:
+        array = np.repeat(array, frames, axis=0)
+    if array.shape != (frames, 2):
+        raise value_error(
+            name, f"must have shape ({frames}, 2) or (2,), got {tuple(array.shape)}"
+        )
+    return np.ascontiguousarray(array, dtype=np.float32)
+
+
+def _prepare_lidar_integration(
+    observation: Any, config: MapperCfg
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if not isinstance(observation, LidarObservation):
+        raise value_error(
+            "Mapper.integrate.lidar_observation",
+            f"expected a LidarObservation, got {type(observation).__name__}",
+        )
+    if int(config.lidar_num_sensors) <= 0:
+        raise value_error(
+            "Mapper.integrate.lidar_observation",
+            "LidarObservation was provided but lidar_num_sensors == 0; enable "
+            "LiDAR integration in the mapper config",
+        )
+    if observation.range_image is None:
+        raise value_error(
+            "Mapper.integrate.lidar_observation.range_image",
+            "LidarObservation.range_image is required",
+        )
+    ranges = as_numpy(
+        observation.range_image, name="Mapper.integrate.lidar_observation.range_image"
+    )
+    if ranges.ndim != 3:
+        raise value_error(
+            "Mapper.integrate.lidar_observation.range_image",
+            f"range_image must be (num_lidars, H, W), got shape {tuple(ranges.shape)}",
+        )
+    frames, height, width = (int(dim) for dim in ranges.shape)
+    if frames != int(config.lidar_num_sensors):
+        raise value_error(
+            "Mapper.integrate.lidar_observation.range_image",
+            f"Expected lidar_num_sensors={config.lidar_num_sensors}, got range_image "
+            f"batch dim {frames}",
+        )
+    expected_shape = (
+        frames,
+        int(config.lidar_image_height) if config.lidar_image_height is not None else height,
+        int(config.lidar_image_width) if config.lidar_image_width is not None else width,
+    )
+    if tuple(ranges.shape) != expected_shape:
+        raise value_error(
+            "Mapper.integrate.lidar_observation.range_image",
+            f"range_image shape mismatch: expected {expected_shape}, got {tuple(ranges.shape)}",
+        )
+    if observation.feature_grid is not None:
+        raise not_implemented_error(
+            "Mapper.integrate.lidar_observation.feature_grid",
+            "per-block feature channels are pinned disabled in the Rust perception mapper",
+        )
+    if observation.rgb_image is not None:
+        rgb = as_numpy(
+            observation.rgb_image, name="Mapper.integrate.lidar_observation.rgb_image"
+        )
+        expected_rgb = expected_shape + (3,)
+        if tuple(rgb.shape) != expected_rgb:
+            raise value_error(
+                "Mapper.integrate.lidar_observation.rgb_image",
+                f"rgb_image must have shape {expected_rgb}, got {tuple(rgb.shape)}",
+            )
+        if bool(np.any(rgb != 0.0)):
+            raise not_implemented_error(
+                "Mapper.integrate.lidar_observation.rgb_image",
+                "RGB color integration is not supported: Rust perception storage has no "
+                "color channel; pass None or an all-zero rgb_image for geometry-only mapping",
+            )
+    poses = _pose_camera_arrays(
+        observation.pose, frames, "Mapper.integrate.lidar_observation"
+    )
+    if observation.valid_range_m is None:
+        raise value_error(
+            "Mapper.integrate.lidar_observation.valid_range_m",
+            "LidarObservation.valid_range_m is required",
+        )
+    valid_range = _two_column_values(
+        observation.valid_range_m,
+        frames,
+        "Mapper.integrate.lidar_observation.valid_range_m",
+    )
+    if observation.elevation_range_rad is None:
+        raise value_error(
+            "Mapper.integrate.lidar_observation.elevation_range_rad",
+            "LidarObservation.elevation_range_rad is required",
+        )
+    elevation = _two_column_values(
+        observation.elevation_range_rad,
+        frames,
+        "Mapper.integrate.lidar_observation.elevation_range_rad",
+    )
+    return (
+        np.ascontiguousarray(ranges, dtype=np.float32),
+        poses,
+        valid_range,
+        elevation,
+    )
+
+
+def _prepare_render_inputs(
+    intrinsics: Any,
+    pose: Any,
+    image_shape: Any,
+    context: str,
+) -> Tuple[np.ndarray, np.ndarray, int, int, bool]:
+    if not isinstance(image_shape, (tuple, list)) or len(image_shape) != 2:
+        raise value_error(
+            f"{context}.image_shape",
+            f"image_shape must be a (height, width) pair, got {image_shape!r}",
+        )
+    height = _require_int(image_shape[0], f"{context}.image_shape[0]", minimum=1)
+    width = _require_int(image_shape[1], f"{context}.image_shape[1]", minimum=1)
+    raw = as_numpy(intrinsics, name=f"{context}.intrinsics")
+    batched = False
+    if raw.ndim == 1 and raw.shape[0] == 4:
+        matrices = np.array(
+            [
+                [raw[0], 0.0, raw[2]],
+                [0.0, raw[1], raw[3]],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )[None, :, :]
+    elif raw.ndim == 2 and raw.shape == (3, 3):
+        matrices = raw[None, :, :]
+    elif raw.ndim == 2 and raw.shape[1] == 4:
+        batched = True
+        matrices = np.zeros((raw.shape[0], 3, 3), dtype=np.float32)
+        matrices[:, 0, 0] = raw[:, 0]
+        matrices[:, 1, 1] = raw[:, 1]
+        matrices[:, 0, 2] = raw[:, 2]
+        matrices[:, 1, 2] = raw[:, 3]
+        matrices[:, 2, 2] = 1.0
+    elif raw.ndim == 3 and raw.shape[1:] == (3, 3):
+        batched = True
+        matrices = raw
+    else:
+        raise value_error(
+            f"{context}.intrinsics",
+            "intrinsics must have shape (3, 3), (4,), (N, 3, 3), or (N, 4).",
+        )
+    if matrices.shape[0] <= 0:
+        raise value_error(f"{context}.intrinsics", "render camera count must be positive")
+    for matrix in matrices:
+        if matrix[0, 0] <= 0.0 or matrix[1, 1] <= 0.0:
+            raise value_error(
+                f"{context}.intrinsics", "intrinsics focal lengths fx and fy must be positive"
+            )
+    if not isinstance(pose, Pose):
+        raise value_error(f"{context}.pose", f"pose must be a Pose, got {type(pose).__name__}")
+    position = as_numpy(getattr(pose, "position", None), name=f"{context}.pose.position")
+    quaternion = as_numpy(
+        getattr(pose, "quaternion", None), name=f"{context}.pose.quaternion"
+    )
+    if position.ndim != 2 or position.shape[1] != 3:
+        raise value_error(
+            f"{context}.pose.position",
+            f"pose.position must have shape (N, 3), got {tuple(position.shape)}.",
+        )
+    if quaternion.ndim != 2 or quaternion.shape[1] != 4:
+        raise value_error(
+            f"{context}.pose.quaternion",
+            f"pose.quaternion must have shape (N, 4), got {tuple(quaternion.shape)}.",
+        )
+    if position.shape[0] != quaternion.shape[0]:
+        raise value_error(
+            f"{context}.pose",
+            "pose.position and pose.quaternion must have the same camera count, got "
+            f"{position.shape[0]} and {quaternion.shape[0]}.",
+        )
+    camera_count = int(position.shape[0])
+    if matrices.shape[0] != camera_count:
+        raise value_error(
+            f"{context}.intrinsics",
+            "intrinsics and pose must have the same camera count; got "
+            f"{matrices.shape[0]} and {camera_count}.",
+        )
+    single_camera = camera_count == 1 and not batched
+    intrinsics_matrix = np.ascontiguousarray(
+        matrices.reshape(camera_count, 9), dtype=np.float32
+    )
+    poses = np.ascontiguousarray(
+        np.concatenate([position, quaternion], axis=1), dtype=np.float32
+    )
+    return intrinsics_matrix, poses, height, width, single_camera
+
+
+def _checkpoint_path(file_path: Any, context: str) -> str:
+    try:
+        path = os.fspath(file_path)
+    except TypeError as error:
+        raise value_error(
+            context, f"file_path must be path-like, got {type(file_path).__name__}"
+        ) from error
+    if isinstance(path, bytes):
+        path = os.fsdecode(path)
+    if not isinstance(path, str) or not path:
+        raise value_error(context, "file_path must be a non-empty path")
+    return path
+
+
+class _BlockDataView:
+    """Read-only view over a mapper's block storage for voxel result types."""
+
+    def __init__(self, mapper: "Mapper") -> None:
+        self._mapper = mapper
+
+    @property
+    def num_allocated(self) -> int:
+        return int(self._mapper.get_stats(scan_pool=True, scan_hash=False)["num_allocated"])
+
+    @property
+    def max_blocks(self) -> int:
+        return int(self._mapper.config.max_blocks)
+
+    @property
+    def block_size(self) -> int:
+        return int(self._mapper.config.block_size)
+
+    @property
+    def voxel_size(self) -> float:
+        return float(self._mapper.config.voxel_size)
+
+    @property
+    def truncation_distance(self) -> float:
+        return float(self._mapper.config.truncation_distance)
+
+    @property
+    def grid_center(self) -> np.ndarray:
+        return np.ascontiguousarray(self._mapper.config.grid_center, dtype=np.float32)
+
+    @property
+    def feature_dim(self) -> int:
+        return 0
+
+    @property
+    def has_dynamic(self) -> bool:
+        return True
+
+    @property
+    def has_static(self) -> bool:
+        return bool(self._mapper.config.enable_static)
+
+    @property
+    def has_features(self) -> bool:
+        return False
+
+    @property
+    def has_instances(self) -> bool:
+        return False
+
+
+class _TsdfView:
+    """Read-only TSDF storage view exposed by `Mapper.tsdf`."""
+
+    def __init__(self, mapper: "Mapper") -> None:
+        self._mapper = mapper
+
+    @property
+    def grid_shape(self) -> Tuple[int, int, int]:
+        return self._mapper.config.grid_shape
+
+    @property
+    def max_blocks(self) -> int:
+        return int(self._mapper.config.max_blocks)
+
+    @property
+    def block_size(self) -> int:
+        return int(self._mapper.config.block_size)
+
+    @property
+    def voxel_size(self) -> float:
+        return float(self._mapper.config.voxel_size)
+
+    @property
+    def truncation_distance(self) -> float:
+        return float(self._mapper.config.truncation_distance)
+
+    @property
+    def num_allocated(self) -> int:
+        return int(self._mapper.get_stats(scan_pool=True, scan_hash=False)["num_allocated"])
+
+    @property
+    def active_blocks(self) -> int:
+        return int(self._mapper.get_stats(scan_pool=True, scan_hash=False)["active_blocks"])
+
+    def stats(self) -> dict:
+        return self._mapper.get_stats(scan_pool=True, scan_hash=False)
+
+    def memory_usage_mb(self) -> float:
+        return self._mapper.memory_usage_mb()
+
+
+class _IntegratorView:
+    """Read-only integrator view exposed by `Mapper.integrator`."""
+
+    def __init__(self, mapper: "Mapper") -> None:
+        self._mapper = mapper
+
+    @property
+    def tsdf(self) -> _TsdfView:
+        return self._mapper.tsdf
+
+    @property
+    def integrated_frames(self) -> int:
+        return int(self._mapper._native_mapper.integrated_frames)
+
+    @property
+    def config(self) -> MapperCfg:
+        return self._mapper.config
+
+    def memory_usage_mb(self) -> float:
+        return self._mapper.memory_usage_mb()
+
+
+@dataclass
+class OccupiedVoxels:
+    """Extracted voxel centers and per-voxel block pool indices."""
+
+    centers: Any
+    block_idx_per_voxel: Any
+    block_data: Any
+    texture_colors: Optional[Any] = None
+    texture_valid: Optional[Any] = None
+    subvoxel_factor: int = 1
+
+    def __len__(self) -> int:
+        return int(np.asarray(self.centers).shape[0])
+
+    def instance_state_uint16(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedVoxels.instance_state_uint16",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+
+    def instance_slots_uint8(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedVoxels.instance_slots_uint8",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+
+    def instance_confidence_uint8(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedVoxels.instance_confidence_uint8",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+
+    def colors_uint8(self, eps: float = 1e-6, prefer_texture: bool = True) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedVoxels.colors_uint8",
+            "Rust perception storage does not carry an RGB color channel",
+        )
+
+    def features(self, eps: float = 1e-6) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedVoxels.features",
+            "per-block feature channels are pinned disabled in the Rust perception mapper",
+        )
+
+
+@dataclass
+class OccupiedPoints:
+    """Sampled surface points with source voxel indices."""
+
+    positions: Any
+    count: Any
+    source_voxels: Any
+    _block_data: Any
+
+    def colors_uint8(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedPoints.colors_uint8",
+            "Rust perception storage does not carry an RGB color channel",
+        )
+
+    def features(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedPoints.features",
+            "per-block feature channels are pinned disabled in the Rust perception mapper",
+        )
+
+    def instance_state_uint16(self) -> np.ndarray:
+        raise not_implemented_error(
+            "OccupiedPoints.instance_state_uint16",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+
+
+@dataclass
+class MatchedVoxels:
+    """Feature-matched voxels and their per-block cosine scores."""
+
+    voxels: OccupiedVoxels
+    block_pool_idx: Any
+    block_scores: Any
+
+    def __len__(self) -> int:
+        if not isinstance(self.voxels, OccupiedVoxels):
+            raise value_error(
+                "MatchedVoxels.voxels",
+                f"voxels must be an OccupiedVoxels, got {type(self.voxels).__name__}",
+            )
+        return len(self.voxels)
+
+    def scores_per_voxel(self, fill_value: float = float("nan")) -> np.ndarray:
+        if not isinstance(self.voxels, OccupiedVoxels):
+            raise value_error(
+                "MatchedVoxels.voxels",
+                f"voxels must be an OccupiedVoxels, got {type(self.voxels).__name__}",
+            )
+        if isinstance(fill_value, (bool, np.bool_)) or not isinstance(
+            fill_value, (int, float, np.integer, np.floating)
+        ):
+            raise value_error(
+                "MatchedVoxels.scores_per_voxel.fill_value",
+                f"fill_value must be a float, got {fill_value!r}",
+            )
+        fill = np.float32(float(fill_value))
+        pool_raw = np.asarray(self.block_pool_idx)
+        if pool_raw.dtype.kind not in ("i", "u") or pool_raw.ndim != 1:
+            raise value_error(
+                "MatchedVoxels.block_pool_idx",
+                f"block_pool_idx must be a 1-D integer array, got shape {tuple(pool_raw.shape)} dtype {pool_raw.dtype}",
+            )
+        scores = as_numpy(self.block_scores, name="MatchedVoxels.block_scores")
+        if scores.ndim != 1 or scores.shape[0] != pool_raw.shape[0]:
+            raise value_error(
+                "MatchedVoxels.block_scores",
+                f"block_scores must have shape ({pool_raw.shape[0]},), got {tuple(scores.shape)}",
+            )
+        raw_num_allocated = getattr(self.voxels.block_data, "num_allocated", None)
+        try:
+            allocation = np.asarray(raw_num_allocated)
+        except (TypeError, ValueError) as error:
+            raise value_error(
+                "MatchedVoxels.voxels.block_data",
+                f"block_data.num_allocated is not numeric: {error}",
+            ) from error
+        if allocation.size != 1 or allocation.dtype.kind not in ("i", "u"):
+            raise value_error(
+                "MatchedVoxels.voxels.block_data",
+                f"block_data.num_allocated must be an integer, got {raw_num_allocated!r}",
+            )
+        num_allocated = int(allocation.reshape(-1)[0])
+        if num_allocated < 0:
+            raise value_error(
+                "MatchedVoxels.voxels.block_data",
+                f"block_data.num_allocated must be non-negative, got {num_allocated}",
+            )
+        pool = pool_raw.astype(np.int64, copy=False)
+        if pool.size and (int(pool.min()) < 0 or int(pool.max()) >= num_allocated):
+            raise value_error(
+                "MatchedVoxels.block_pool_idx",
+                f"block_pool_idx entries must be in [0, {num_allocated})",
+            )
+        lookup = np.full((num_allocated,), fill, dtype=np.float32)
+        if pool.size:
+            lookup[pool] = scores
+        voxel_pool_raw = np.asarray(self.voxels.block_idx_per_voxel)
+        if voxel_pool_raw.dtype.kind not in ("i", "u") or voxel_pool_raw.ndim != 1:
+            raise value_error(
+                "OccupiedVoxels.block_idx_per_voxel",
+                "block_idx_per_voxel must be a 1-D integer array, got shape "
+                f"{tuple(voxel_pool_raw.shape)} dtype {voxel_pool_raw.dtype}",
+            )
+        voxel_pool = voxel_pool_raw.astype(np.int64, copy=False)
+        if voxel_pool.size and (
+            int(voxel_pool.min()) < 0 or int(voxel_pool.max()) >= num_allocated
+        ):
+            raise value_error(
+                "OccupiedVoxels.block_idx_per_voxel",
+                f"block_idx_per_voxel entries must be in [0, {num_allocated})",
+            )
+        return np.ascontiguousarray(lookup[voxel_pool], dtype=np.float32)
+
+
+@dataclass
+class RenderedFeatures:
+    """Compact feature-grid references from a TSDF surface raycast."""
+
+    depth: Any
+    normals: Any
+    valid: Any
+    feature_valid: Any
+    feature_block_idx: Any
+    feature_node_idx: Any
+    image_origin: Tuple[int, int]
+    full_image_shape: Tuple[int, int]
+    _warp_data: Any
+    _feature_valid_storage: Any
+    _feature_dim: int
+    _feature_revision: int
+    _feature_revision_getter: Any
+    _render_generation: int
+    _render_generation_getter: Any
+    _gather_fp32_kernel: Any
+    _gather_fp16_kernel: Any
+    _single_camera: bool
+    _camera_count: int
+
+    def __post_init__(self) -> None:
+        raise not_implemented_error(
+            "RenderedFeatures",
+            "feature rendering is disabled in the Rust perception mapper (per-block "
+            "feature channel pinned off); RenderedFeatures results are not produced or faked",
+        )
+
+    def features(
+        self,
+        image_patch: Optional[Tuple[int, int, int, int]] = None,
+        channels: Any = slice(None),
+        dtype: Any = "float32",
+    ) -> np.ndarray:
+        raise not_implemented_error(
+            "RenderedFeatures.features",
+            "feature rendering is disabled in the Rust perception mapper (per-block "
+            "feature channel pinned off)",
+        )
+
+
+class Mapper:
+    """Volumetric block-sparse TSDF/ESDF mapper over `curobo-perception`.
+
+    Construction maps `MapperCfg` onto one reusable Rust mapper and TSDF
+    renderer. Feature, instance, and RGB color channels are not carried by the
+    Rust reference path, so their APIs raise `NotImplementedError` instead of
+    fabricating results.
+    """
+
+    def __init__(self, config: MapperCfg) -> None:
+        if isinstance(config, Mapping):
+            try:
+                config = MapperCfg(**dict(config))
+            except TypeError as error:
+                raise value_error("Mapper.config", f"invalid MapperCfg fields: {error}") from error
+        if not isinstance(config, MapperCfg):
+            raise value_error(
+                "Mapper.config", f"config must be a MapperCfg, got {type(config).__name__}"
+            )
+        normalize_device(config.device, context="Mapper.config.device")
+        if config.seeding_method != "gather":
+            raise not_implemented_error(
+                "Mapper.config.seeding_method",
+                f"seeding_method {config.seeding_method!r} is not implemented in the Rust "
+                "mapper; only 'gather' is ported",
+            )
+        grid_shape = config.grid_shape
+        if any(int(axis) <= 0 for axis in grid_shape):
+            raise value_error("Mapper.config", f"grid_shape must be positive, got {grid_shape}")
+        esdf_shape = _mapper_esdf_grid_shape(config)
+        if any(int(axis) <= 0 for axis in esdf_shape):
+            raise value_error("Mapper.config", f"ESDF grid shape must be positive, got {esdf_shape}")
+        center = np.ascontiguousarray(config.grid_center, dtype=np.float32).reshape(3)
+        native = _native.PerceptionMapper(
+            [int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2])],
+            [int(esdf_shape[0]), int(esdf_shape[1]), int(esdf_shape[2])],
+            [float(center[0]), float(center[1]), float(center[2])],
+            float(config.voxel_size),
+            float(config.truncation_distance),
+            float(config.minimum_tsdf_weight),
+            int(config.block_size),
+            int(config.max_blocks),
+            float(config.hash_load_factor),
+            bool(config.enable_static),
+            float(config.esdf_voxel_size),
+            float(config.depth_minimum_distance),
+            float(config.depth_maximum_distance),
+            None
+            if config.max_visible_blocks_per_integration is None
+            else int(config.max_visible_blocks_per_integration),
+            float(config.lidar_linear_interpolation_max_allowable_difference_vox),
+            float(config.lidar_nearest_interpolation_max_allowable_dist_to_ray_vox),
+            float(config.decay_factor),
+            float(config.frustum_decay_factor),
+            _DEFAULT_EXTRACTION_CAPACITY,
+        )
+        self.config = config
+        self._native_mapper = native
+        self._esdf_grid_shape = (
+            int(esdf_shape[0]),
+            int(esdf_shape[1]),
+            int(esdf_shape[2]),
+        )
+        self._esdf_voxel_size = float(config.esdf_voxel_size)
+        self._last_esdf_origin = np.ascontiguousarray(center, dtype=np.float32)
+        self._block_data_view = _BlockDataView(self)
+        self._tsdf_view = _TsdfView(self)
+        self._integrator_view = _IntegratorView(self)
+
+    @property
+    def integrator(self) -> Any:
+        return self._integrator_view
+
+    @property
+    def tsdf(self) -> Any:
+        return self._tsdf_view
+
+    def integrate(
+        self,
+        *args: Any,
+        observation: Any = None,
+        camera_observation: Any = None,
+        lidar_observation: Any = None,
+    ) -> None:
+        if len(args) > 1:
+            raise type_error(
+                "Mapper.integrate",
+                f"integrate() takes at most one positional observation, got {len(args)}.",
+            )
+        if args:
+            if (
+                observation is not None
+                or camera_observation is not None
+                or lidar_observation is not None
+            ):
+                raise type_error(
+                    "Mapper.integrate",
+                    "Positional observation cannot be combined with observation=, "
+                    "camera_observation=, or lidar_observation=.",
+                )
+            observation = args[0]
+        elif observation is not None:
+            if camera_observation is not None or lidar_observation is not None:
+                raise type_error(
+                    "Mapper.integrate",
+                    "observation= cannot be combined with camera_observation= or "
+                    "lidar_observation=.",
+                )
+        if observation is not None:
+            if isinstance(observation, CameraObservation):
+                camera_observation = observation
+            elif isinstance(observation, LidarObservation):
+                lidar_observation = observation
+            else:
+                raise type_error(
+                    "Mapper.integrate",
+                    "observation must be CameraObservation or LidarObservation, got "
+                    f"{type(observation).__name__}.",
+                )
+        if camera_observation is None and lidar_observation is None:
+            raise type_error(
+                "Mapper.integrate",
+                "integrate() requires a camera_observation, lidar_observation, or one "
+                "positional observation.",
+            )
+        camera_depths = camera_intrinsics = camera_poses = None
+        depth_to_meter = 1.0
+        if camera_observation is not None:
+            (
+                camera_depths,
+                camera_intrinsics,
+                camera_poses,
+                depth_to_meter,
+            ) = _prepare_camera_integration(camera_observation, self.config)
+        lidar_ranges = lidar_poses = lidar_valid = lidar_elevation = None
+        if lidar_observation is not None:
+            (
+                lidar_ranges,
+                lidar_poses,
+                lidar_valid,
+                lidar_elevation,
+            ) = _prepare_lidar_integration(lidar_observation, self.config)
+        self._native_mapper.integrate(
+            camera_depths,
+            camera_intrinsics,
+            camera_poses,
+            depth_to_meter,
+            lidar_ranges,
+            lidar_poses,
+            lidar_valid,
+            lidar_elevation,
+        )
+        return None
+
+    def clear_region(self, bounds_min: Any, bounds_max: Any) -> int:
+        lower = _vector3(bounds_min, "Mapper.clear_region.bounds_min")
+        upper = _vector3(bounds_max, "Mapper.clear_region.bounds_max")
+        return int(
+            self._native_mapper.clear_region(lower.tolist(), upper.tolist())
+        )
+
+    def clear_blocks(self, pool_indices: Any) -> int:
+        raw = np.asarray(pool_indices)
+        if raw.size == 0:
+            return 0
+        if raw.dtype.kind not in ("i", "u"):
+            raise value_error(
+                "Mapper.clear_blocks.pool_indices",
+                f"pool_indices must be integers, got dtype {raw.dtype}",
+            )
+        flat = raw.reshape(-1).astype(np.int64, copy=False)
+        if int(flat.min()) < 0 or int(flat.max()) > 0xFFFFFFFF:
+            raise value_error(
+                "Mapper.clear_blocks.pool_indices",
+                "pool_indices must be non-negative uint32 values",
+            )
+        if flat.size > int(self.config.max_blocks):
+            flat = flat[: int(self.config.max_blocks)]
+        return int(self._native_mapper.clear_blocks(flat.tolist()))
+
+    def clear_instance_slot(self, instance_slot: int) -> None:
+        raise not_implemented_error(
+            "Mapper.clear_instance_slot",
+            "instance storage is not implemented in the Rust perception mapper",
+        )
+
+    def compute_esdf(
+        self,
+        esdf_origin: Optional[Any] = None,
+        esdf_voxel_size: Optional[float] = None,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> Any:
+        _reject_semantic_filter(semantic_filter, "Mapper.compute_esdf")
+        origin_values = None
+        if esdf_origin is not None:
+            origin_values = _vector3(esdf_origin, "Mapper.compute_esdf.esdf_origin").tolist()
+        voxel_size_value = None
+        if esdf_voxel_size is not None:
+            voxel_size_value = _positive_float(
+                esdf_voxel_size, "Mapper.compute_esdf.esdf_voxel_size"
+            )
+        values = self._native_mapper.compute_esdf(origin_values, voxel_size_value)
+        if voxel_size_value is not None:
+            self._esdf_voxel_size = float(voxel_size_value)
+        origin_used = (
+            np.asarray(origin_values, dtype=np.float32).reshape(3)
+            if origin_values is not None
+            else np.ascontiguousarray(self.config.grid_center, dtype=np.float32).reshape(3)
+        )
+        self._last_esdf_origin = np.ascontiguousarray(origin_used, dtype=np.float32)
+        nx, ny, nz = self._esdf_grid_shape
+        field = np.ascontiguousarray(values, dtype=np.float32).reshape(nx, ny, nz)
+        pose = [
+            float(origin_used[0]),
+            float(origin_used[1]),
+            float(origin_used[2]),
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        ]
+        dims = [
+            float(nx) * self._esdf_voxel_size,
+            float(ny) * self._esdf_voxel_size,
+            float(nz) * self._esdf_voxel_size,
+        ]
+        from .scene import VoxelGrid
+
+        return VoxelGrid(
+            name="block_sparse_esdf_grid",
+            pose=pose,
+            dims=dims,
+            voxel_size=self._esdf_voxel_size,
+            feature_tensor=field,
+            feature_dtype="float32",
+        )
+
+    def extract_mesh(
+        self,
+        refine_iterations: int = 0,
+        surface_only: bool = True,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> Any:
+        refine = _require_int(
+            refine_iterations, "Mapper.extract_mesh.refine_iterations", minimum=0
+        )
+        if refine > 64:
+            raise value_error(
+                "Mapper.extract_mesh.refine_iterations",
+                f"refine_iterations must be <= 64, got {refine}",
+            )
+        surface = _require_bool(surface_only, "Mapper.extract_mesh.surface_only")
+        _reject_semantic_filter(semantic_filter, "Mapper.extract_mesh")
+        vertices_flat, normals_flat, colors_flat = self._native_mapper.extract_mesh(
+            refine, surface
+        )
+        vertices = np.ascontiguousarray(vertices_flat, dtype=np.float32).reshape(-1, 3)
+        normals = np.ascontiguousarray(normals_flat, dtype=np.float32).reshape(-1, 3)
+        colors = (
+            np.ascontiguousarray(colors_flat, dtype=np.uint8).reshape(-1, 3).astype(
+                np.float32
+            )
+            / np.float32(255.0)
+        )
+        if vertices.shape[0] == 0:
+            raise value_error(
+                "Mapper.extract_mesh",
+                "mesh extraction produced no triangles for the current TSDF",
+            )
+        faces = np.arange(vertices.shape[0], dtype=np.int32).reshape(-1, 3)
+        from .scene import Mesh
+
+        return Mesh(
+            name="block_sparse_tsdf_mesh",
+            vertices=vertices,
+            faces=faces,
+            vertex_colors=colors,
+            vertex_normals=normals,
+        )
+
+    def extract_textured_mesh(
+        self,
+        texture_observations: Any,
+        refine_iterations: int = 0,
+        surface_only: bool = True,
+        camera_min_distance: Optional[float] = None,
+        camera_max_distance: Optional[float] = None,
+        texture_depth_tolerance_m: Optional[float] = None,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> Any:
+        raise not_implemented_error(
+            "Mapper.extract_textured_mesh",
+            "textured mesh assembly is not implemented in the Rust perception mapper; "
+            "extract_mesh returns untextured geometry",
+        )
+
+    def extract_occupied_points(
+        self,
+        sample_budget: int = 2000,
+        *,
+        instance_slot: Optional[int] = None,
+        semantic_filter: Optional[SemanticFilter] = None,
+        voxel_selection: Optional[Any] = None,
+        seed: int = 0,
+    ) -> OccupiedPoints:
+        budget = _require_int(
+            sample_budget, "Mapper.extract_occupied_points.sample_budget", minimum=1
+        )
+        if budget >= 2**31 - 1:
+            raise value_error(
+                "Mapper.extract_occupied_points.sample_budget",
+                "sample_budget must be a positive int32 capacity",
+            )
+        if instance_slot is not None:
+            slot = _require_int(
+                instance_slot, "Mapper.extract_occupied_points.instance_slot", minimum=0
+            )
+            if slot > 255:
+                raise value_error(
+                    "Mapper.extract_occupied_points.instance_slot",
+                    "instance_slot must be an integer in [0, 255]",
+                )
+            raise not_implemented_error(
+                "Mapper.extract_occupied_points.instance_slot",
+                "instance_slot requires instance storage, which is not implemented in "
+                "the Rust perception mapper",
+            )
+        _reject_semantic_filter(semantic_filter, "Mapper.extract_occupied_points")
+        seed_value = _require_int(
+            seed, "Mapper.extract_occupied_points.seed", minimum=0
+        )
+        if seed_value >= 2**31:
+            raise value_error(
+                "Mapper.extract_occupied_points.seed", "seed must be a nonnegative int32"
+            )
+        selection_values = None
+        if voxel_selection is not None:
+            selection = np.asarray(voxel_selection)
+            if selection.dtype.kind not in ("b", "i", "u"):
+                raise value_error(
+                    "Mapper.extract_occupied_points.voxel_selection",
+                    f"voxel_selection must be a boolean or integer mask, got dtype {selection.dtype}",
+                )
+            expected_shape = (
+                int(self.config.max_blocks),
+                int(self.config.block_size) ** 3,
+            )
+            if tuple(selection.shape) != expected_shape:
+                raise value_error(
+                    "Mapper.extract_occupied_points.voxel_selection",
+                    f"voxel_selection must have shape {expected_shape}, got "
+                    f"{tuple(selection.shape)}",
+                )
+            selection_values = np.ascontiguousarray(
+                selection.reshape(-1) != 0, dtype=np.uint8
+            )
+        positions_flat, sources_flat, count = self._native_mapper.extract_occupied_points(
+            budget, seed_value, selection_values
+        )
+        accepted = int(count)
+        if accepted < 0 or accepted > budget:
+            raise value_error(
+                "Mapper.extract_occupied_points",
+                f"native accepted point count {accepted} is outside [0, {budget}]",
+            )
+        positions = np.zeros((budget, 3), dtype=np.float32)
+        sources = np.zeros((budget, 2), dtype=np.int32)
+        if accepted:
+            positions[:accepted] = np.ascontiguousarray(
+                positions_flat, dtype=np.float32
+            ).reshape(-1, 3)
+            sources[:accepted] = np.ascontiguousarray(
+                sources_flat, dtype=np.int32
+            ).reshape(-1, 2)
+        counts = np.array([accepted], dtype=np.int32)
+        return OccupiedPoints(
+            positions=positions,
+            count=counts,
+            source_voxels=sources,
+            _block_data=self._block_data_view,
+        )
+
+    def extract_occupied_voxels(
+        self,
+        surface_only: bool = True,
+        sdf_threshold: Optional[float] = None,
+        *,
+        subvoxel_factor: int = 1,
+        max_points: Optional[int] = None,
+        texture_observations: Optional[Any] = None,
+        camera_min_distance: Optional[float] = None,
+        camera_max_distance: Optional[float] = None,
+        texture_depth_tolerance_m: Optional[float] = None,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> OccupiedVoxels:
+        surface = _require_bool(surface_only, "Mapper.extract_occupied_voxels.surface_only")
+        factor = _require_int(
+            subvoxel_factor,
+            "Mapper.extract_occupied_voxels.subvoxel_factor",
+            minimum=1,
+        )
+        if factor != 1:
+            raise not_implemented_error(
+                "Mapper.extract_occupied_voxels.subvoxel_factor",
+                "subvoxel_factor > 1 requires subvoxel expansion, which is not "
+                "implemented in the Rust mapper",
+            )
+        if max_points is not None:
+            _require_int(
+                max_points, "Mapper.extract_occupied_voxels.max_points", minimum=1
+            )
+            raise not_implemented_error(
+                "Mapper.extract_occupied_voxels.max_points",
+                "max_points downsampling is not implemented in the Rust mapper",
+            )
+        if texture_observations is not None:
+            raise not_implemented_error(
+                "Mapper.extract_occupied_voxels.texture_observations",
+                "texture projection into occupied voxels is not implemented in the Rust "
+                "mapper",
+            )
+        for name, value in (
+            ("camera_min_distance", camera_min_distance),
+            ("camera_max_distance", camera_max_distance),
+            ("texture_depth_tolerance_m", texture_depth_tolerance_m),
+        ):
+            if value is not None:
+                raise value_error(
+                    f"Mapper.extract_occupied_voxels.{name}",
+                    f"{name} requires texture_observations",
+                )
+        _reject_semantic_filter(semantic_filter, "Mapper.extract_occupied_voxels")
+        if sdf_threshold is None:
+            threshold = float(self.config.voxel_size)
+        else:
+            threshold = _require_finite_float(
+                sdf_threshold,
+                "Mapper.extract_occupied_voxels.sdf_threshold",
+                nonnegative=True,
+            )
+        centers_flat, pools = self._native_mapper.extract_occupied_voxels(
+            surface, threshold
+        )
+        centers = np.ascontiguousarray(centers_flat, dtype=np.float32).reshape(-1, 3)
+        block_idx = np.ascontiguousarray(pools, dtype=np.int32).reshape(-1)
+        if centers.shape[0] != block_idx.shape[0]:
+            raise value_error(
+                "Mapper.extract_occupied_voxels",
+                "centers and block_idx_per_voxel lengths disagree",
+            )
+        return OccupiedVoxels(
+            centers=centers,
+            block_idx_per_voxel=block_idx,
+            block_data=self._block_data_view,
+            subvoxel_factor=1,
+        )
+
+    def extract_matching_feature_voxels(
+        self,
+        feature_vector: Any,
+        top_k: int,
+        surface_only: bool = False,
+        sdf_threshold: Optional[float] = None,
+        minimum_score: Optional[float] = None,
+        feature_projector: Optional[Any] = None,
+    ) -> MatchedVoxels:
+        raise not_implemented_error(
+            "Mapper.extract_matching_feature_voxels",
+            "feature matching requires the per-block feature channel, which is pinned "
+            "disabled in the Rust perception mapper",
+        )
+
+    def get_matching_feature_voxels(
+        self,
+        feature_vector: Any,
+        top_k: int,
+        surface_only: bool = False,
+        sdf_threshold: Optional[float] = None,
+        minimum_score: Optional[float] = None,
+        feature_projector: Optional[Any] = None,
+    ) -> MatchedVoxels:
+        raise not_implemented_error(
+            "Mapper.get_matching_feature_voxels",
+            "feature matching requires the per-block feature channel, which is pinned "
+            "disabled in the Rust perception mapper",
+        )
+
+    def reset(self) -> None:
+        self._native_mapper.reset()
+        self._last_esdf_origin = np.ascontiguousarray(
+            self.config.grid_center, dtype=np.float32
+        ).reshape(3)
+        return None
+
+    def save_blocks(self, file_path: Any) -> None:
+        path = _checkpoint_path(file_path, "Mapper.save_blocks")
+        data = self._native_mapper.checkpoint_bytes()
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return None
+
+    @classmethod
+    def load_blocks(
+        cls,
+        file_path: Any,
+        target_cfg: MapperCfg,
+        import_weight: Optional[float] = None,
+    ) -> "Mapper":
+        mapper = cls(target_cfg)
+        mapper.import_blocks(file_path, import_weight=import_weight)
+        return mapper
+
+    def import_blocks(
+        self,
+        file_path: Any,
+        import_weight: Optional[float] = None,
+    ) -> int:
+        path = _checkpoint_path(file_path, "Mapper.import_blocks")
+        weight = None
+        if import_weight is not None:
+            weight = _require_finite_float(
+                import_weight, "Mapper.import_blocks.import_weight", nonnegative=True
+            )
+            if weight <= 0.0:
+                raise value_error(
+                    "Mapper.import_blocks.import_weight",
+                    f"import_weight must be positive, got {import_weight!r}",
+                )
+            if weight < float(self.config.minimum_tsdf_weight):
+                raise value_error(
+                    "Mapper.import_blocks.import_weight",
+                    f"import_weight ({weight}) must be >= minimum_tsdf_weight "
+                    f"({self.config.minimum_tsdf_weight})",
+                )
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                f"curobo_py: Mapper.import_blocks: checkpoint file not found: {path}"
+            ) from None
+        return int(self._native_mapper.import_checkpoint_bytes(data, weight))
+
+    def get_stats(self, scan_pool: bool = True, scan_hash: bool = False) -> dict:
+        scan_pool_value = _require_bool(scan_pool, "Mapper.get_stats.scan_pool")
+        scan_hash_value = _require_bool(scan_hash, "Mapper.get_stats.scan_hash")
+        return dict(self._native_mapper.stats(scan_pool_value, scan_hash_value))
+
+    def memory_usage_mb(self) -> float:
+        return float(self._native_mapper.memory_usage_bytes()) / (1024.0 * 1024.0)
+
+    def update_static_obstacles(self, scene: Any, env_idx: int = 0) -> None:
+        raise not_implemented_error(
+            "Mapper.update_static_obstacles",
+            "the Rust perception mapper has no SceneData static-obstacle rasterizer",
+        )
+
+    def render(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        _reject_semantic_filter(semantic_filter, "Mapper.render")
+        intrinsics_matrix, poses, height, width, single = _prepare_render_inputs(
+            intrinsics, pose, image_shape, "Mapper.render"
+        )
+        frames = int(intrinsics_matrix.shape[0])
+        depth_flat, normals_flat, mask_flat = self._native_mapper.render(
+            intrinsics_matrix, poses, height, width
+        )
+        depth = np.ascontiguousarray(depth_flat, dtype=np.float32).reshape(
+            frames, height, width
+        )
+        normals = np.ascontiguousarray(normals_flat, dtype=np.float32).reshape(
+            frames, height, width, 3
+        )
+        valid = np.ascontiguousarray(mask_flat, dtype=np.uint8).reshape(
+            frames, height, width
+        ).astype(bool)
+        if single:
+            return depth[0], normals[0], valid[0]
+        return depth, normals, valid
+
+    def render_features(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        image_patch: Optional[Tuple[int, int, int, int]] = None,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> RenderedFeatures:
+        raise not_implemented_error(
+            "Mapper.render_features",
+            "feature rendering requires the per-block feature channel, which is pinned "
+            "disabled in the Rust perception mapper; RenderedFeatures results are not "
+            "produced or faked",
+        )
+
+    def render_color(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        raise not_implemented_error(
+            "Mapper.render_color",
+            "RGB rendering requires the TSDF color grid, which the Rust perception "
+            "storage does not carry",
+        )
+
+    def render_depth(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> np.ndarray:
+        _reject_semantic_filter(semantic_filter, "Mapper.render_depth")
+        depth, _, _ = self.render(intrinsics, pose, image_shape)
+        return depth
+
+    def render_color_only(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> np.ndarray:
+        raise not_implemented_error(
+            "Mapper.render_color_only",
+            "RGB rendering requires the TSDF color grid, which the Rust perception "
+            "storage does not carry",
+        )
+
+    def render_shaded(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        light_direction: Tuple[float, float, float] = (0.0, 0.0, 1.0),
+        ambient: float = 1.0,
+        use_color: bool = True,
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> np.ndarray:
+        use_color_flag = _require_bool(use_color, "Mapper.render_shaded.use_color")
+        if use_color_flag:
+            raise not_implemented_error(
+                "Mapper.render_shaded",
+                "use_color=True requires the TSDF RGB color grid, which the Rust "
+                "perception storage does not carry; pass use_color=False for normal "
+                "shading",
+            )
+        _reject_semantic_filter(semantic_filter, "Mapper.render_shaded")
+        light = _vector3(light_direction, "Mapper.render_shaded.light_direction")
+        ambient_value = _require_finite_float(ambient, "Mapper.render_shaded.ambient")
+        if ambient_value < 0.0 or ambient_value > 1.0:
+            raise value_error(
+                "Mapper.render_shaded.ambient",
+                f"ambient must be in [0, 1], got {ambient!r}",
+            )
+        _, normals, valid = self.render(intrinsics, pose, image_shape)
+        if not isinstance(pose, Pose):
+            raise value_error(
+                "Mapper.render_shaded.pose", f"pose must be a Pose, got {type(pose).__name__}"
+            )
+        rotation = pose.get_rotation_matrix()
+        if rotation is None:
+            raise value_error("Mapper.render_shaded.pose", "pose has no rotation")
+        rotation_array = np.ascontiguousarray(rotation, dtype=np.float32)
+        if rotation_array.ndim == 2:
+            rotation_array = rotation_array[None, :, :]
+        camera_count = int(normals.shape[0]) if normals.ndim == 4 else 1
+        if rotation_array.shape != (camera_count, 3, 3):
+            raise value_error(
+                "Mapper.render_shaded.pose",
+                "pose rotation must have shape (cameras, 3, 3), got "
+                f"{tuple(rotation_array.shape)} for {camera_count} cameras",
+            )
+        light_cam = light.reshape(3, 1)
+        world = np.matmul(rotation_array, light_cam).reshape(camera_count, 3)
+        world = world / np.maximum(
+            np.linalg.norm(world, axis=1, keepdims=True), np.float32(1e-6)
+        )
+        if normals.ndim == 4:
+            light_view = world[:, None, None, :]
+        else:
+            light_view = world[0][None, None, :]
+        shading = np.clip(np.sum(normals * light_view, axis=-1), 0.0, 1.0)
+        intensity = ambient_value + (1.0 - ambient_value) * shading
+        channel = np.clip(
+            intensity[..., None] * np.float32(255.0), 0.0, 255.0
+        ).astype(np.uint8)
+        shaded = np.repeat(channel, 3, axis=-1)
+        shaded[~valid] = 0
+        return shaded
+
+    def render_depth_colormap(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> np.ndarray:
+        _reject_semantic_filter(semantic_filter, "Mapper.render_depth_colormap")
+        intrinsics_matrix, poses, height, width, single = _prepare_render_inputs(
+            intrinsics, pose, image_shape, "Mapper.render_depth_colormap"
+        )
+        frames = int(intrinsics_matrix.shape[0])
+        flat = self._native_mapper.render_depth_colormap(
+            intrinsics_matrix, poses, height, width
+        )
+        colors = np.ascontiguousarray(flat, dtype=np.uint8).reshape(
+            frames, height, width, 3
+        )
+        if single:
+            return colors[0]
+        return colors
+
+    def render_normal_colormap(
+        self,
+        intrinsics: Any,
+        pose: Pose,
+        image_shape: Tuple[int, int],
+        semantic_filter: Optional[SemanticFilter] = None,
+    ) -> np.ndarray:
+        _reject_semantic_filter(semantic_filter, "Mapper.render_normal_colormap")
+        intrinsics_matrix, poses, height, width, single = _prepare_render_inputs(
+            intrinsics, pose, image_shape, "Mapper.render_normal_colormap"
+        )
+        frames = int(intrinsics_matrix.shape[0])
+        flat = self._native_mapper.render_normal_colormap(
+            intrinsics_matrix, poses, height, width
+        )
+        colors = np.ascontiguousarray(flat, dtype=np.uint8).reshape(
+            frames, height, width, 3
+        )
+        if single:
+            return colors[0]
+        return colors
+
