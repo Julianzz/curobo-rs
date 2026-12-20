@@ -7,6 +7,8 @@
 //! has no Python dependency and exposes no Python module symbols.
 
 #[cfg(feature = "python")]
+mod batch_planner;
+#[cfg(feature = "python")]
 mod error;
 #[cfg(feature = "python")]
 mod handle;
@@ -32,6 +34,8 @@ mod perception_pose;
 mod perception_types;
 #[cfg(feature = "python")]
 mod planner;
+#[cfg(feature = "python")]
+mod retarget;
 #[cfg(feature = "python")]
 mod robot;
 #[cfg(feature = "python")]
@@ -67,6 +71,8 @@ pub(crate) fn version() -> &'static str {
 #[pyo3::pymodule]
 mod _native {
     #[pymodule_export]
+    use super::batch_planner::NativeBatchMotionPlanner;
+    #[pymodule_export]
     use super::handle::NativeHandleProbe;
     #[pymodule_export]
     use super::ik_solver::NativeIkSolver;
@@ -93,6 +99,8 @@ mod _native {
     };
     #[pymodule_export]
     use super::planner::{Planner, PlannerSolution};
+    #[pymodule_export]
+    use super::retarget::NativeMotionRetargeter;
     #[pymodule_export]
     use super::robot::{IkSolution, Robot};
     #[pymodule_export]
