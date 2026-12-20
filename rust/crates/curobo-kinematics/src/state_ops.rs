@@ -467,10 +467,18 @@ fn concat_last(left: &Tensor, right: &Tensor) -> Result<Tensor, ShapeError> {
             got: right.shape().to_vec(),
         });
     }
+    let left_last = left.shape()[rank - 1];
+    let right_last = right.shape()[rank - 1];
     let mut shape = left.shape().to_vec();
-    shape[rank - 1] += right.shape()[rank - 1];
-    let mut data = left.data().to_vec();
-    data.extend_from_slice(right.data());
+    shape[rank - 1] = left_last + right_last;
+    let rows: usize = left.shape()[..rank - 1].iter().product();
+    let mut data = Vec::with_capacity(left.len() + right.len());
+    for row in 0..rows {
+        let left_start = row * left_last;
+        let right_start = row * right_last;
+        data.extend_from_slice(&left.data()[left_start..left_start + left_last]);
+        data.extend_from_slice(&right.data()[right_start..right_start + right_last]);
+    }
     Tensor::new(&shape, data)
 }
 
@@ -543,4 +551,155 @@ fn copy_index(target: &Tensor, source: &Tensor, index: usize) -> Result<Tensor, 
     let mut data = target.data().to_vec();
     data[start..start + block].copy_from_slice(&source.data()[start..start + block]);
     Ok(Tensor::new(target.shape(), data)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn concat_last_interleaves_rows_for_all_prefix_shapes() {
+        let left = Tensor::new(&[1, 2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let right = Tensor::new(&[1, 2, 2], vec![9.0, 10.0, 9.0, 10.0]).unwrap();
+        let joined = concat_last(&left, &right).unwrap();
+        assert_eq!(joined.shape(), [1, 2, 5]);
+        assert_eq!(
+            joined.data(),
+            [1.0, 2.0, 3.0, 9.0, 10.0, 4.0, 5.0, 6.0, 9.0, 10.0]
+        );
+
+        let short_left = Tensor::new(&[3], vec![1.0, 2.0, 3.0]).unwrap();
+        let short_right = Tensor::new(&[2], vec![4.0, 5.0]).unwrap();
+        let short = concat_last(&short_left, &short_right).unwrap();
+        assert_eq!(short.shape(), [5]);
+        assert_eq!(short.data(), [1.0, 2.0, 3.0, 4.0, 5.0]);
+
+        let matrix_left = Tensor::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let matrix_right = Tensor::new(&[2, 1], vec![5.0, 6.0]).unwrap();
+        let matrix = concat_last(&matrix_left, &matrix_right).unwrap();
+        assert_eq!(matrix.shape(), [2, 3]);
+        assert_eq!(matrix.data(), [1.0, 2.0, 5.0, 3.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn concat_last_handles_unit_empty_and_scalar_shapes() {
+        let left = Tensor::new(&[2, 3, 1], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let right = Tensor::new(&[2, 3, 1], vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]).unwrap();
+        let unit = concat_last(&left, &right).unwrap();
+        assert_eq!(unit.shape(), [2, 3, 2]);
+        assert_eq!(
+            unit.data(),
+            [
+                1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0, 5.0, 50.0, 6.0, 60.0
+            ]
+        );
+
+        let padded = Tensor::new(&[2, 3, 2], (0..12).map(|value| value as f32).collect()).unwrap();
+        let empty_right = Tensor::new(&[2, 3, 0], Vec::new()).unwrap();
+        let preserved = concat_last(&padded, &empty_right).unwrap();
+        assert_eq!(preserved, padded);
+
+        let empty_left = Tensor::new(&[2, 0], Vec::new()).unwrap();
+        let values = Tensor::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let filled = concat_last(&empty_left, &values).unwrap();
+        assert_eq!(filled.shape(), [2, 2]);
+        assert_eq!(filled.data(), [1.0, 2.0, 3.0, 4.0]);
+
+        let single = Tensor::new(&[], vec![1.0]).unwrap();
+        let error = concat_last(&single, &single).unwrap_err();
+        assert!(matches!(error, ShapeError::Mismatch { .. }));
+
+        let empty_prefix = Tensor::new(&[0, 3], Vec::new()).unwrap();
+        let empty_prefix_right = Tensor::new(&[0, 2], Vec::new()).unwrap();
+        let empty = concat_last(&empty_prefix, &empty_prefix_right).unwrap();
+        assert_eq!(empty.shape(), [0, 5]);
+        assert!(empty.data().is_empty());
+
+        let rank_mismatch =
+            concat_last(&values, &Tensor::new(&[2], vec![0.0; 2]).unwrap()).unwrap_err();
+        assert!(matches!(rank_mismatch, ShapeError::Mismatch { .. }));
+
+        let prefix_mismatch = concat_last(
+            &Tensor::new(&[2, 3], vec![0.0; 6]).unwrap(),
+            &Tensor::new(&[3, 2], vec![0.0; 6]).unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(prefix_mismatch, ShapeError::Mismatch { .. }));
+    }
+
+    #[test]
+    fn append_joints_to_state_interleaves_batched_rows() {
+        let left = JointState::new(
+            Tensor::new(&[1, 2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(),
+            Some(Tensor::new(&[1, 2, 3], vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]).unwrap()),
+            Some(Tensor::zeros(&[1, 2, 3]).unwrap()),
+            Some(Tensor::zeros(&[1, 2, 3]).unwrap()),
+            Some(Tensor::new(&[1], vec![0.5]).unwrap()),
+            Some(names(&["a", "b", "c"])),
+        )
+        .unwrap();
+        let right = JointState::new(
+            Tensor::new(&[1, 2], vec![9.0, 10.0]).unwrap(),
+            None,
+            None,
+            None,
+            Some(Tensor::new(&[1], vec![0.25]).unwrap()),
+            Some(names(&["x", "y"])),
+        )
+        .unwrap();
+
+        let joined = append_joints_to_state(&left, &right).unwrap();
+        assert_eq!(joined.position().shape(), [1, 2, 5]);
+        assert_eq!(
+            joined.position().data(),
+            [1.0, 2.0, 3.0, 9.0, 10.0, 4.0, 5.0, 6.0, 9.0, 10.0]
+        );
+        assert_eq!(joined.velocity().unwrap().shape(), [1, 2, 5]);
+        assert_eq!(
+            joined.velocity().unwrap().data(),
+            [0.1, 0.2, 0.3, 0.0, 0.0, 0.4, 0.5, 0.6, 0.0, 0.0]
+        );
+        assert_eq!(joined.acceleration().unwrap().shape(), [1, 2, 5]);
+        assert_eq!(joined.jerk().unwrap().shape(), [1, 2, 5]);
+        assert_eq!(
+            joined.joint_names().unwrap(),
+            names(&["a", "b", "c", "x", "y"])
+        );
+        assert_eq!(joined.dt().unwrap().data(), [0.25]);
+    }
+
+    #[test]
+    fn append_joints_to_state_broadcasts_one_locked_joint_and_rejects_mismatch() {
+        let left = JointState::from_position(
+            Tensor::new(&[1, 2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(),
+            Some(names(&["a", "b", "c"])),
+        )
+        .unwrap();
+        let single = JointState::from_position(
+            Tensor::new(&[1, 1], vec![9.0]).unwrap(),
+            Some(names(&["x"])),
+        )
+        .unwrap();
+        let joined = append_joints_to_state(&left, &single).unwrap();
+        assert_eq!(joined.position().shape(), [1, 2, 4]);
+        assert_eq!(
+            joined.position().data(),
+            [1.0, 2.0, 3.0, 9.0, 4.0, 5.0, 6.0, 9.0]
+        );
+
+        let mismatched = JointState::from_position(
+            Tensor::new(&[3, 2], vec![0.0; 6]).unwrap(),
+            Some(names(&["x", "y"])),
+        )
+        .unwrap();
+        let error = append_joints_to_state(&left, &mismatched).unwrap_err();
+        assert!(
+            matches!(error, StateOpsError::Shape(ShapeError::Mismatch { .. })),
+            "unexpected error: {error}"
+        );
+    }
 }
