@@ -19,6 +19,8 @@ mod robot;
 #[cfg(feature = "python")]
 mod scene;
 #[cfg(feature = "python")]
+mod servo;
+#[cfg(feature = "python")]
 mod thin_modules;
 
 #[cfg(feature = "python")]
@@ -40,6 +42,8 @@ mod _native {
     use super::robot::{IkSolution, Robot};
     #[pymodule_export]
     use super::scene::Scene;
+    #[pymodule_export]
+    use super::servo::{JointTargetServo, ServoCommand, ServoEvent, ServoStep};
     #[pymodule_export]
     use super::thin_modules::{
         HostClockTimer, config_load_file, config_write_file, log_message, runtime_snapshot,
