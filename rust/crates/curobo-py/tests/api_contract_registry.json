@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "description": "EXPLICITLY_UNSUPPORTED registry consumed by tests/api_contract.py. An entry is accepted only when its target exists in curobo_py with T1-matching shape, carries one of allowed_categories plus a named probe implemented in api_contract.py, and the probe raises expected_error. Config-field entries are keyed by (module, symbol, field) and use the config_field_construct probe. Stale or malformed entries fail the contract. Module tasks add entries as they land; the registry is empty until the Wave-2+ modules exist.",
+  "allowed_categories": [
+    "CUDA_ONLY",
+    "OPTIONAL_DEP_BEHAVIOR",
+    "RUST_BLOCKED_ALGORITHM",
+    "OUT_OF_SCOPE_INTERNALS"
+  ],
+  "unsupported": []
+}
