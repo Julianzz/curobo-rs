@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>摩擦抓取方块 · 真实化改造说明</title>
+  <style>
+    :root {
+      --ink: #172033;
+      --muted: #5f6b85;
+      --line: #dbe3f0;
+      --panel: #ffffff;
+      --soft: #f4f7fc;
+      --accent: #2563eb;
+      --accent-2: #0f9f6e;
+      --amber: #d97706;
+      --red: #dc2626;
+      --violet: #7c3aed;
+      --code: #0d1526;
+      --code-ink: #dbe7ff;
+      --shadow: 0 16px 40px rgba(23, 32, 51, .10);
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: #eef3fa;
+      font: 16px/1.72 -apple-system, BlinkMacSystemFont, "PingFang SC",
+            "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      color: #f8fbff;
+      background:
+        radial-gradient(1000px 440px at 88% -10%, rgba(37, 99, 235, .55), transparent 62%),
+        radial-gradient(800px 400px at 0% 115%, rgba(15, 159, 110, .35), transparent 58%),
+        linear-gradient(135deg, #0b1224 0%, #111d3b 55%, #0e1830 100%);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(255,255,255,.045) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,.045) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: linear-gradient(to bottom, rgba(0,0,0,.7), transparent 92%);
+      pointer-events: none;
+    }
+    .wrap { width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+    .hero .wrap { position: relative; z-index: 1; padding: 64px 0 54px; }
+    .kicker {
+      display: inline-flex; align-items: center; gap: 9px;
+      font-size: 12px; letter-spacing: .14em; text-transform: uppercase;
+      color: #a9c6ff; font-weight: 700;
+    }
+    .kicker::before { content: ""; width: 28px; height: 2px; background: #5b8cff; }
+    h1 { margin: 18px 0 12px; font-size: clamp(32px, 5vw, 56px); line-height: 1.1; letter-spacing: -.035em; }
+    .hero p.lead { margin: 0; max-width: 760px; color: #c7d6f5; font-size: clamp(16px, 2vw, 19px); }
+    .badges { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 8px 12px; border: 1px solid rgba(255,255,255,.18);
+      border-radius: 999px; background: rgba(255,255,255,.08);
+      color: #eaf2ff; font-size: 13px; font-weight: 650;
+      backdrop-filter: blur(8px);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 4px rgba(74,222,128,.15); }
+    main { padding: 38px 0 72px; }
+    section { margin: 0 0 30px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: var(--radius); box-shadow: var(--shadow); padding: 26px;
+    }
+    .card + .card { margin-top: 16px; }
+    h2 { margin: 0 0 8px; font-size: clamp(22px, 2.6vw, 30px); letter-spacing: -.02em; }
+    h3 { margin: 24px 0 8px; font-size: 18px; }
+    .sub { margin: 0 0 18px; color: var(--muted); }
+    .grid { display: grid; gap: 16px; }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .metric {
+      padding: 18px; border-radius: 14px; border: 1px solid var(--line);
+      background: linear-gradient(180deg, #fbfdff, #f6f9ff);
+    }
+    .metric .label { color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .metric .value { margin-top: 5px; font-size: 30px; font-weight: 800; letter-spacing: -.03em; }
+    .metric .note { margin-top: 2px; color: var(--muted); font-size: 13px; }
+    .pill { display: inline-block; padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .pill.green { color: #08724f; background: #dff7ec; }
+    .pill.blue { color: #1e40af; background: #e3edff; }
+    .pill.amber { color: #92400e; background: #fff1d6; }
+    .pill.red { color: #991b1b; background: #fee2e2; }
+    .callout {
+      border-left: 4px solid var(--accent); background: #f4f8ff;
+      padding: 14px 16px; border-radius: 10px; color: #24345a;
+    }
+    .callout.warn { border-color: var(--amber); background: #fffaf0; color: #5b3a06; }
+    .callout.bad { border-color: var(--red); background: #fff5f5; color: #5b1414; }
+    .callout.good { border-color: var(--accent-2); background: #f1fcf7; color: #0b4f3a; }
+    .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .compare .old, .compare .new { padding: 18px; border-radius: 14px; border: 1px solid var(--line); }
+    .compare .old { background: #fff7f7; border-color: #f3c4c4; }
+    .compare .new { background: #f1fcf7; border-color: #b7ead6; }
+    .compare h3 { margin-top: 0; }
+    ul { margin: 8px 0 0; padding-left: 20px; }
+    li { margin: 6px 0; }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { background: #eef2f9; padding: 2px 5px; border-radius: 5px; font-size: .92em; }
+    pre {
+      margin: 12px 0 0; padding: 18px; overflow: auto;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+      background: var(--code); color: var(--code-ink);
+      border-radius: 13px; border: 1px solid #22304c; font-size: 13px; line-height: 1.65;
+    }
+    pre code { background: transparent; padding: 0; color: inherit; font-size: inherit; }
+    .kw { color: #8ab4ff; } .str { color: #a7f3d0; } .num { color: #fcd34d; } .cm { color: #7d8eb0; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: #3b4b69; background: #f7f9fe; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; }
+    tr:last-child td { border-bottom: 0; }
+    .diagram { margin-top: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: #fbfdff; }
+    .diagram svg { display: block; width: 100%; height: auto; }
+    .caption { margin: 8px 4px 0; color: var(--muted); font-size: 13px; text-align: center; }
+    .flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; align-items: stretch; }
+    .flow .node { position: relative; padding: 14px 12px; border-radius: 12px; border: 1px solid var(--line); background: #f9fbff; text-align: center; font-size: 13px; font-weight: 650; }
+    .flow .node span { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
+    .flow .node::after { content: "→"; position: absolute; right: -13px; top: 50%; transform: translateY(-50%); color: #90a0bd; font-weight: 800; }
+    .flow .node:last-child::after { display: none; }
+    .timeline { position: relative; margin: 24px 0 8px; padding: 0 0 0 24px; border-left: 2px solid #cfdbf0; }
+    .event { position: relative; padding: 0 0 18px 18px; }
+    .event::before { content: ""; position: absolute; left: -31px; top: 4px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 5px #e9f0ff; }
+    .event.green::before { background: var(--accent-2); box-shadow: 0 0 0 5px #e4f9ef; }
+    .event.amber::before { background: var(--amber); box-shadow: 0 0 0 5px #fff2da; }
+    .event strong { display: block; }
+    .event span { color: var(--muted); font-size: 13px; }
+    .footer { color: #7a879f; font-size: 13px; text-align: center; padding: 22px 0 0; }
+    .toc { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+    .toc a { font-size: 13px; color: #dbe7ff; border: 1px solid rgba(255,255,255,.16); background: rgba(255,255,255,.06); padding: 6px 10px; border-radius: 999px; }
+    .toc a:hover { text-decoration: none; border-color: rgba(255,255,255,.4); }
+    .small { font-size: 13px; color: var(--muted); }
+    .nowrap { white-space: nowrap; }
+    @media (max-width: 900px) {
+      .grid.two, .grid.three, .grid.four, .compare { grid-template-columns: 1fr; }
+      .flow { grid-template-columns: 1fr 1fr; }
+      .flow .node::after { display: none; }
+    }
+    @media print {
+      body { background: #fff; }
+      .hero { background: #111d3b !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .card { box-shadow: none; break-inside: avoid; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap">
+      <div class="kicker">cuRobo · MuJoCo 4.0.1 · Piper</div>
+      <h1>从运动学回放到<br>纯摩擦抓取</h1>
+      <p class="lead">
+        三块叠放示例的真实化改造：cuRobo 负责规划，MuJoCo 负责动力学与接触；
+        没有 weld，没有 equality，方块只靠两个平面软垫的摩擦被抬起。
+      </p>
+      <div class="badges">
+        <span class="badge"><span class="dot"></span>三块纯摩擦 PASS</span>
+        <span class="badge">13 段 · 1582 waypoints</span>
+        <span class="badge">跟踪 3.23 mm</span>
+        <span class="badge">stacked = true</span>
+      </div>
+      <nav class="toc" aria-label="目录">
+        <a href="#summary">结论</a>
+        <a href="#before-after">前后对比</a>
+        <a href="#physics">摩擦受力</a>
+        <a href="#contact">接触与闭合</a>
+        <a href="#pipeline">控制链路</a>
+        <a href="#timeline">抓取时序</a>
+        <a href="#params">参数</a>
+        <a href="#results">验收</a>
+        <a href="#limits">边界</a>
+        <a href="#run">运行</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="summary" class="card">
+      <h2>一句话结论</h2>
+      <p class="sub">把“手臂瞬移 + weld”换成“执行器动力学 + 平面软垫 + 力限幅”，方块才真正靠摩擦被夹住。</p>
+      <div class="grid four">
+        <div class="metric">
+          <div class="label">中块最终 z</div>
+          <div class="value">0.0600</div>
+          <div class="note">目标 0.060 m · 达标</div>
+        </div>
+        <div class="metric">
+          <div class="label">顶块最终 z</div>
+          <div class="value">0.1000</div>
+          <div class="note">目标 0.100 m · 达标</div>
+        </div>
+        <div class="metric">
+          <div class="label">手臂跟踪误差</div>
+          <div class="value">3.23 mm</div>
+          <div class="note">位置执行器 · 非运动学瞬移</div>
+        </div>
+        <div class="metric">
+          <div class="label">四元数最小点积</div>
+          <div class="value">0.99998</div>
+          <div class="note">姿态跟踪</div>
+        </div>
+      </div>
+      <div class="callout good" style="margin-top:16px">
+        <strong>关键区别：</strong>旧版的三块 demo 用 contact-gated weld 把方块“粘”到夹爪上；
+        现在 <code>grasp_mode=friction-only</code>，没有任何 weld / equality / attach。
+      </div>
+    </section>
+
+    <section id="before-after" class="card">
+      <h2>改了什么：一眼看清</h2>
+      <p class="sub">同样的任务、同样的 cuRobo 规划，物理层完全不同。</p>
+      <div class="compare">
+        <div class="old">
+          <span class="pill red">旧版</span>
+          <h3>运动学 + weld</h3>
+          <ul>
+            <li>每个子步直接写关节 <code>qpos/qvel</code>，手臂等效无限刚度。</li>
+            <li>接触冲量不真实，方块容易被“挤”出去。</li>
+            <li>搬运靠 contact-gated weld，摩擦不是承载路径。</li>
+            <li>方块 3.9 g，刚性垫片，μ 调到 10/100。</li>
+            <li>结果：能演示，但不能说明真实抓取是否可靠。</li>
+          </ul>
+        </div>
+        <div class="new">
+          <span class="pill green">现在</span>
+          <h3>执行器 + 平面软垫 + 摩擦</h3>
+          <ul>
+            <li>六轴位置执行器跟踪规划轨迹，有质量、阻尼、力限。</li>
+            <li>夹爪位置执行器 + 10 N 力限幅，闭合到接触后只留 4 mm 预压。</li>
+            <li>平面软橡胶垫 <code>24 × 40 × 4 mm</code>，μ≈1。</li>
+            <li>方块约 46 g，桌面摩擦 0.8，接触参数按橡胶/木块量级设置。</li>
+            <li>结果：<strong>无 weld</strong> 的三块叠放 PASS。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout warn" style="margin-top:16px">
+        中间也试过胶囊/球垫片：胶囊容易用端盖压到方块上表面（法向变成竖直），
+        不是侧面摩擦。最终按真实 Piper 的平面指尖回到平面软垫；capsule 仍保留为
+        <code>build_mjcf</code> 的可选形状，但三块默认不用。
+      </div>
+    </section>
+
+    <section id="physics" class="card">
+      <h2>摩擦为什么能托住方块</h2>
+      <p class="sub">平行夹爪夹住两个竖直面：法向力水平，重力竖直；向上的力只能来自摩擦。</p>
+      <div class="diagram">
+        <svg viewBox="0 0 900 330" role="img" aria-label="平行夹爪夹住方块的受力图">
+          <defs>
+            <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+              <path d="M0,0 L0,6 L9,3 z" fill="#2563eb"/>
+            </marker>
+            <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+              <path d="M0,0 L0,6 L9,3 z" fill="#0f9f6e"/>
+            </marker>
+            <marker id="arrowRed" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+              <path d="M0,0 L0,6 L9,3 z" fill="#dc2626"/>
+            </marker>
+          </defs>
+          <rect x="0" y="0" width="900" height="330" rx="16" fill="#fbfdff"/>
+          <text x="28" y="34" font-size="13" font-weight="700" fill="#5f6b85">FREE BODY · 平行夹爪</text>
+
+          <rect x="190" y="92" width="78" height="154" rx="12" fill="#dfe7f5" stroke="#9eb2d4" stroke-width="2"/>
+          <rect x="252" y="108" width="16" height="122" rx="5" fill="#1f2937"/>
+          <text x="194" y="82" font-size="12" fill="#5f6b85">link7</text>
+          <text x="206" y="270" font-size="12" fill="#5f6b85">平面软垫</text>
+
+          <rect x="632" y="92" width="78" height="154" rx="12" fill="#dfe7f5" stroke="#9eb2d4" stroke-width="2"/>
+          <rect x="632" y="108" width="16" height="122" rx="5" fill="#1f2937"/>
+          <text x="674" y="82" font-size="12" fill="#5f6b85">link8</text>
+          <text x="646" y="270" font-size="12" fill="#5f6b85">平面软垫</text>
+
+          <rect x="338" y="108" width="224" height="122" rx="10" fill="#f4b860" stroke="#d18a20" stroke-width="2"/>
+          <text x="406" y="168" font-size="16" font-weight="800" fill="#6b3f05">方块</text>
+          <text x="393" y="190" font-size="12" fill="#6b3f05">m ≈ 46 g</text>
+
+          <line x1="268" y1="168" x2="330" y2="168" stroke="#2563eb" stroke-width="4" marker-end="url(#arrowBlue)"/>
+          <line x1="632" y1="168" x2="570" y2="168" stroke="#2563eb" stroke-width="4" marker-end="url(#arrowBlue)"/>
+          <text x="274" y="154" font-size="14" font-weight="800" fill="#1e40af">N</text>
+          <text x="590" y="154" font-size="14" font-weight="800" fill="#1e40af">N</text>
+
+          <line x1="252" y1="168" x2="252" y2="104" stroke="#0f9f6e" stroke-width="4" marker-end="url(#arrowGreen)"/>
+          <line x1="648" y1="168" x2="648" y2="104" stroke="#0f9f6e" stroke-width="4" marker-end="url(#arrowGreen)"/>
+          <text x="214" y="120" font-size="14" font-weight="800" fill="#08724f">f</text>
+          <text x="656" y="120" font-size="14" font-weight="800" fill="#08724f">f</text>
+
+          <line x1="450" y1="230" x2="450" y2="286" stroke="#dc2626" stroke-width="4" marker-end="url(#arrowRed)"/>
+          <text x="460" y="270" font-size="14" font-weight="800" fill="#991b1b">W = mg ≈ 0.46 N</text>
+
+          <text x="292" y="308" font-size="12" fill="#5f6b85">N = 夹爪法向力 · f ≤ μN</text>
+          <text x="600" y="308" font-size="12" fill="#5f6b85">μ ≈ 1.0 · 软接触</text>
+        </svg>
+        <p class="caption">图 1：两个竖直面的法向力 N 产生摩擦上限 f_max = μN；重力由两侧摩擦共同承担。</p>
+      </div>
+
+      <div class="grid two" style="margin-top:16px">
+        <div class="callout">
+          <strong>摩擦锥</strong><br>
+          <code>f_max = μN</code><br>
+          只要需要的竖直摩擦力小于这个上限，方块就不会滑。
+        </div>
+        <div class="callout good">
+          <strong>本模型的数量级</strong><br>
+          <code>N ≈ 4–10 N</code>，<code>μ = 1</code>，<code>W ≈ 0.46 N</code><br>
+          摩擦上限约 4–10 N，相对重力有约 10 倍裕量。
+        </div>
+      </div>
+
+      <pre><code><span class="cm"># 法向力来自夹爪的位置误差，并被 10 N 力限幅</span>
+N ≈ kp * Δx
+  = 1000 * 0.004        <span class="cm"># 4 mm 预压</span>
+  = 4 N                 <span class="cm"># 未计力限幅；上限 10 N</span>
+
+f_max = mu * N = 1.0 * 4 N = 4 N
+W = m * g = 0.046 kg * 9.81 = 0.45 N
+margin ≈ f_max / W ≈ 8.9x</code></pre>
+      <p class="small">真实接触力会随接触面积、软垫变形、加速度变化；这里是数量级说明，不是精确测量。</p>
+    </section>
+
+    <section id="contact" class="card">
+      <h2>接触几何：为什么不是胶囊/硬边</h2>
+      <p class="sub">胶囊的圆端很容易压到方块上表面，法向变成竖直；平面垫片才能稳定夹住侧面。</p>
+      <div class="compare">
+        <div class="old">
+          <span class="pill amber">试验过</span>
+          <h3>胶囊 / 球垫片</h3>
+          <div class="diagram" style="background:#fff">
+            <svg viewBox="0 0 420 240" role="img" aria-label="胶囊垫片顶到方块上表面">
+              <rect x="40" y="40" width="84" height="150" rx="10" fill="#dfe7f5" stroke="#9eb2d4"/>
+              <rect x="296" y="40" width="84" height="150" rx="10" fill="#dfe7f5" stroke="#9eb2d4"/>
+              <rect x="106" y="62" width="22" height="106" rx="11" fill="#1f2937"/>
+              <rect x="292" y="62" width="22" height="106" rx="11" fill="#1f2937"/>
+              <rect x="150" y="72" width="120" height="118" rx="8" fill="#f4b860" stroke="#d18a20"/>
+              <line x1="128" y1="72" x2="188" y2="72" stroke="#dc2626" stroke-width="4" marker-end="url(#arrowRed)"/>
+              <text x="130" y="60" font-size="12" font-weight="700" fill="#991b1b">顶盖接触</text>
+            </svg>
+          </div>
+          <p class="small">接触法向偏 Z，方块被往下压/挤出；纯摩擦不稳定。</p>
+        </div>
+        <div class="new">
+          <span class="pill green">最终</span>
+          <h3>平面软垫</h3>
+          <div class="diagram" style="background:#fff">
+            <svg viewBox="0 0 420 240" role="img" aria-label="平面软垫夹住方块侧面">
+              <rect x="40" y="40" width="84" height="150" rx="10" fill="#dfe7f5" stroke="#9eb2d4"/>
+              <rect x="296" y="40" width="84" height="150" rx="10" fill="#dfe7f5" stroke="#9eb2d4"/>
+              <rect x="112" y="62" width="14" height="106" rx="3" fill="#1f2937"/>
+              <rect x="294" y="62" width="14" height="106" rx="3" fill="#1f2937"/>
+              <rect x="150" y="72" width="120" height="118" rx="8" fill="#f4b860" stroke="#d18a20"/>
+              <line x1="126" y1="118" x2="148" y2="118" stroke="#0f9f6e" stroke-width="4" marker-end="url(#arrowGreen)"/>
+              <line x1="294" y1="118" x2="272" y2="118" stroke="#0f9f6e" stroke-width="4" marker-end="url(#arrowGreen)"/>
+              <text x="90" y="104" font-size="12" font-weight="700" fill="#08724f">N</text>
+              <text x="306" y="104" font-size="12" font-weight="700" fill="#08724f">N</text>
+            </svg>
+          </div>
+          <p class="small">法向水平、接触面积大；摩擦承担重力，配合低速轨迹稳定。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="pipeline" class="card">
+      <h2>控制链路：规划与物理分开</h2>
+      <p class="sub">cuRobo 只输出关节参考；MuJoCo 执行器负责真正产生力。</p>
+      <div class="flow">
+        <div class="node">cuRobo IK<span>目标工具位姿</span></div>
+        <div class="node">cspace 规划<span>13 段连接</span></div>
+        <div class="node">关节参考<span>1582 waypoints</span></div>
+        <div class="node">MuJoCo 执行器<span>位置/力限幅</span></div>
+        <div class="node">摩擦接触<span>box free joint</span></div>
+      </div>
+      <div class="grid two" style="margin-top:16px">
+        <div class="callout bad">
+          <strong>旧：运动学回放</strong><br>
+          <code>joint.qpos = q</code><br>
+          无限刚度；接触冲量不受控；方块被挤压/弹飞。
+        </div>
+        <div class="callout good">
+          <strong>新：执行器驱动</strong><br>
+          <code>data.ctrl[id] = target</code><br>
+          有质量、有阻尼、有跟踪误差；接触力从物理求解器来。
+        </div>
+      </div>
+      <pre><code><span class="kw">def</span> step_actuated(model, data, arm_ids, gripper_ids, arm_values, grip, substeps):
+    <span class="kw">for</span> _ <span class="kw">in</span> <span class="kw">range</span>(substeps):
+        <span class="kw">for</span> actuator_id, value <span class="kw">in</span> zip(arm_ids, arm_values):
+            data.ctrl[actuator_id] = value
+        <span class="kw">for</span> actuator_id <span class="kw">in</span> gripper_ids:
+            data.ctrl[actuator_id] = grip
+        mujoco.mj_step(model, data)</code></pre>
+    </section>
+
+    <section id="timeline" class="card">
+      <h2>抓取时序：先接触，再抬升</h2>
+      <p class="sub">接触检测要求两个指垫都碰到当前方块；没有接触就不会 latched。</p>
+      <div class="timeline">
+        <div class="event"><strong>1 · approach</strong><span>cuRobo 把夹爪移到方块上方，手指保持张开。</span></div>
+        <div class="event amber"><strong>2 · grasp close</strong><span>目标从 0.055 m 逐步闭合，2 mm/行；未接触时持续闭合。</span></div>
+        <div class="event green"><strong>3 · contact latched</strong><span>link7_pad 与 link8_pad 同时接触 → 记录接触指位，只保留 4 mm 预压。</span></div>
+        <div class="event"><strong>4 · hold</strong><span>保持夹持目标；让接触稳定，不马上抬。</span></div>
+        <div class="event green"><strong>5 · lift</strong><span>慢速抬升（0.005 关节步长），摩擦托起方块。</span></div>
+        <div class="event"><strong>6 · transfer</strong><span>0.002 步长移动，降低惯性冲击；方块保持在指间。</span></div>
+        <div class="event"><strong>7 · place</strong><span>下降到下方块上，保持夹持。</span></div>
+        <div class="event amber"><strong>8 · release</strong><span>打开夹爪，方块靠重力留在堆上；没有 weld 可“粘”住。</span></div>
+        <div class="event"><strong>9 · retreat / return</strong><span>撤离并回 home，完成一轮；第二轮重复。</span></div>
+      </div>
+      <div class="grid three">
+        <div class="metric"><div class="label">中块 contact / lift</div><div class="value" style="font-size:24px">91 / 189</div><div class="note">接触早于抬升</div></div>
+        <div class="metric"><div class="label">顶块 contact / lift</div><div class="value" style="font-size:24px">843 / 937</div><div class="note">接触早于抬升</div></div>
+        <div class="metric"><div class="label">夹持预压</div><div class="value" style="font-size:24px">4 mm</div><div class="note">总闭合下限 0.020 m</div></div>
+      </div>
+    </section>
+
+    <section id="params" class="card">
+      <h2>关键参数</h2>
+      <p class="sub">这些是当前代码中的实际值，不是示意值。</p>
+      <table>
+        <thead><tr><th>对象</th><th>参数</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td>平面软垫</td><td><code>24 × 40 × 4 mm</code>，局部 z=0.001</td><td>贴住 Piper 平面指尖，提供侧面接触面积</td></tr>
+          <tr><td>垫片接触</td><td><code>friction=1.0</code>，<code>solref=0.01</code>，<code>solimp=0.9 0.95 0.001</code></td><td>橡胶-木块量级的摩擦与软接触</td></tr>
+          <tr><td>方块</td><td>密度 600 ≈ 46 g，<code>friction=1.0</code></td><td>真实木块量级，不再用 3.9 g“纸片”</td></tr>
+          <tr><td>桌面</td><td><code>friction=0.8</code></td><td>支撑与滑动边界</td></tr>
+          <tr><td>六轴执行器</td><td><code>kp=2000</code>，<code>kv=100</code>，力限 1500 N</td><td>跟踪 cuRobo 关节参考，保留动力学</td></tr>
+          <tr><td>夹爪执行器</td><td><code>kp=1000</code>，力限 10 N</td><td>位置误差 → 法向力；力限防止压穿</td></tr>
+          <tr><td>闭合</td><td>2 mm/行，4 mm 预压，80 行 hold</td><td>接触前逐步闭合，接触后不过压</td></tr>
+          <tr><td>约束</td><td><strong>无</strong> weld / equality / attach</td><td>搬运完全靠接触与摩擦</td></tr>
+        </tbody>
+      </table>
+      <pre><code>xml = build_mjcf(
+    ...,
+    boxes=(BASE_BOX, MID_BOX, TOP_BOX),
+    gripper_force=<span class="num">10.0</span>,
+    gripper_kp=<span class="num">1000.0</span>,
+    pad_shape=<span class="str">"box"</span>,
+    pad_size=(<span class="num">0.012</span>, <span class="num">0.020</span>, <span class="num">0.002</span>),
+    pad_friction=<span class="str">"1.0 0.05 0.005"</span>,
+    pad_solref=<span class="str">"0.01 1"</span>,
+    pad_solimp=<span class="str">"0.9 0.95 0.001"</span>,
+    box_friction=<span class="str">"1.0 0.05 0.005"</span>,
+    table_friction=<span class="str">"0.8 0.05 0.005"</span>,
+    arm_actuators=<span class="kw">True</span>,
+    arm_kp=<span class="num">2000.0</span>,
+    arm_kv=<span class="num">100.0</span>,
+    arm_force=<span class="num">1500.0</span>,
+)</code></pre>
+    </section>
+
+    <section id="results" class="card">
+      <h2>验收结果</h2>
+      <p class="sub">真实模型、纯摩擦、无 weld 的三块叠放。</p>
+      <div class="grid four">
+        <div class="metric"><div class="label">规划</div><div class="value">13<span style="font-size:16px"> 段</span></div><div class="note">1582 waypoints</div></div>
+        <div class="metric"><div class="label">中块最终 z</div><div class="value">0.0600</div><div class="note">目标 0.060 m</div></div>
+        <div class="metric"><div class="label">顶块最终 z</div><div class="value">0.1000</div><div class="note">目标 0.100 m</div></div>
+        <div class="metric"><div class="label">结论</div><div class="value" style="color:#08724f">PASS</div><div class="note">stacked = true</div></div>
+      </div>
+      <table>
+        <thead><tr><th>指标</th><th>值</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td>中块 contact / first lift</td><td>91 / 189</td><td>接触早于抬升</td></tr>
+          <tr><td>顶块 contact / first lift</td><td>843 / 937</td><td>接触早于抬升</td></tr>
+          <tr><td>中块 / 顶块最终 z</td><td>0.059999 / 0.099999</td><td>两层叠放</td></tr>
+          <tr><td>底层最终 z</td><td>0.0200</td><td>保持不动</td></tr>
+          <tr><td>手臂跟踪最大误差</td><td>3.23086149 mm</td><td>位置执行器</td></tr>
+          <tr><td>四元数最小点积</td><td>0.999980752</td><td>姿态跟踪</td></tr>
+          <tr><td>搬运模式</td><td><code>friction-only</code></td><td>无 weld / equality / attach</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="limits" class="card">
+      <h2>真实度边界</h2>
+      <div class="callout warn">
+        <strong>这是“更真实”的数字孪生，不是完整标定。</strong>
+      </div>
+      <ul>
+        <li>软垫尺寸、硬度、摩擦系数是合理工程值，尚未用真实 Piper 实测。</li>
+        <li>46 g / 密度 600 是木块量级，不是实测质量。</li>
+        <li>六轴 <code>kp/kv/力限</code> 是调出来的，不是从真实控制器辨识。</li>
+        <li>没有传感器噪声、通信延迟、夹爪磨损、物体位姿误差。</li>
+        <li>它证明“在这个动力学/接触模型下纯摩擦可以完成三块叠放”，不等于真实机器人一定成功。</li>
+        <li>Tier 1 self-consistency only；Python oracle 与 MuJoCo dynamic equivalence 仍受 G3 阻塞。</li>
+      </ul>
+      <div class="callout" style="margin-top:14px">
+        如果要做 sim-to-real，下一步应测：真实夹爪 μ、夹持力—位移曲线、方块质量/质心、
+        抬升时滑移量、关节跟踪误差；再把这些值回填到本页参数表。
+      </div>
+    </section>
+
+    <section id="run" class="card">
+      <h2>运行与文件</h2>
+      <div class="grid two">
+        <div>
+          <h3>无界面验收</h3>
+          <pre><code><span class="kw">cd</span> /Users/liuzhenzhong/robot/benchmark/curobo
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_stack.py</code></pre>
+        </div>
+        <div>
+          <h3>打开 MuJoCo 界面</h3>
+          <pre><code>.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_stack.py --viewer</code></pre>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>文件</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>examples/mujoco_stack.py</code></td><td>三块任务、cuRobo 两轮规划、动态回放、接触/夹持逻辑</td></tr>
+          <tr><td><code>examples/mujoco_replay.py</code></td><td>URDF→MJCF、执行器、软垫、摩擦/接触参数、单块示例</td></tr>
+          <tr><td><code>README.md</code></td><td>示例说明、参数表、验收数字、真实度边界</td></tr>
+        </tbody>
+      </table>
+      <p class="small">当前提交：<code>5fd03fe</code>（本地 <code>local_main</code>，未推送）。</p>
+    </section>
+
+    <p class="footer">
+      cuRobo · MuJoCo 4.0.1 · Piper · 纯摩擦抓取说明 · 由代码与验收输出生成
+    </p>
+  </main>
+</body>
+</html>

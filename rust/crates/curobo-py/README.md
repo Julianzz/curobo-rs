@@ -68,8 +68,10 @@ fingers straddle the box along Y without the previous 90 degree wrist twist.
 The wrist approaches and lifts at z=0.23 m and reaches z=0.14 m at grasp. The
 box is 0.044 m wide and centred at y=0.00165 m. The fingers open to 0.055 m and
 close toward 0.02 m; flat rubber fingertip pads contact the box sides and make
-the contact easy to see. The closed gripper collision spheres are omitted from
-`examples/piper.yml` so six-arm IK and planning can reach this pose.
+the contact easy to see. The planner uses `examples/piper_fingers.yml`, which adds a 4 mm fingertip
+collision sphere for each finger while keeping the finger joints locked; the
+approach is planned against the box, while the grasp/lift segments use a free
+scene to allow the fingertips to contact it.
 When a URDF visual mesh is a `.dae`, the generator uses the collision STL and
 its collision origin instead; applying the visual yaw to the collision mesh
 would rotate the `link6` base plate twice and detach it from the fingers.
@@ -86,7 +88,7 @@ The box is light (density 100), the pad friction is high, and the table/box
 contacts use `implicitfast` with stiff, well-damped contact parameters so the
 box rests at z=0.0296 m instead of sinking through the table. `box_lifted` and
 `box_z_before_contact` are printed as evidence. By default
-it uses `examples/piper.yml`, the sibling `RoboTwin/assets/embodiments/piper`
+it uses `examples/piper_fingers.yml`, the sibling `RoboTwin/assets/embodiments/piper`
 URDF and meshes, the built-in Piper home configuration, and simple visual
 table/box geometry matching the planner scene. Pass `--assets-root` and
 `--urdf` when the Piper assets live elsewhere; `--joint-state` overrides the
@@ -135,7 +137,153 @@ contact (`solref=0.01`, `solimp=0.9 0.95 0.001`). Transport is **pure friction**
 there is no weld, equality, or attach constraint. The single-block
 `mujoco_replay.py` example remains independently friction-only.
 
+## MuJoCo pyramid example
+
+The optional example at `examples/mujoco_pyramid.py` builds a six-box 3-2-1
+pyramid. The bottom layer is pre-placed at `y=-0.05, 0, +0.05`; three carry
+cycles move the second-layer boxes from `y=-0.12` and `y=+0.12`, then the top
+box from `y=+0.20`, onto the stack. Every cycle plans six cspace segments and
+returns to the home configuration before the next pick, so the arm never sweeps
+low across an already-placed box. The example updates both the IK and planner
+scenes after each placement, making the placed boxes obstacles for the next
+cycle.
+
+```bash
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_pyramid.py
+.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_pyramid.py --viewer
+```
+
+The reference run reports `planned_segments=21`, `waypoints=1775`,
+`contact_step_mid_left=89`, `first_lift_mid_left=183`,
+`contact_step_mid_right=574`, `first_lift_mid_right=667`,
+`contact_step_top=1078`, `first_lift_top=1175`, and final box positions
+`mid_left=[0.340638, -0.027762, 0.06]`,
+`mid_right=[0.340153, 0.027202, 0.06]`, and
+`top=[0.33633, -0.000115, 0.099997]`. The three base boxes remain within the
+12 mm acceptance band, and the run prints `placed=True`, `base_stayed=True`,
+`lifted=True`, and `grasp_mode=friction-only`. Arm tracking is
+`max_position_error_m=0.0032` with `min_abs_quaternion_dot=0.999986`.
+
+The pyramid uses the same dynamic arm, flat compliant pads, 46 g boxes, friction
+1.0, and 10 N finger force limit as the three-box example. Its grasp orientation
+turns the parallel jaws 90 degrees in the horizontal plane, so the fingers
+close along X, not Y; that keeps them clear of the adjacent second-layer box
+while placing the next block. Pass `--trace` to print stage-wise tracking error
+and active box coordinates. This is still a Tier 1 self-consistency example,
+not Python-oracle or sim-to-real parity.
+
+## MuJoCo cup rack example
+
+The optional example at `examples/mujoco_cup_rack.py` picks a cup from the table
+and hangs it on a rack. The cup is a small cylinder with a side U-shaped handle;
+the rack is a base, a vertical post, and a horizontal peg. The robot grasps the
+cup body, lifts it beside the rack, moves it along the peg axis so the handle
+opening surrounds the peg, then releases it. The cup then hangs from the peg by
+its handle, with no weld, equality, or attach constraint.
+
+```bash
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_cup_rack.py
+.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_cup_rack.py --viewer
+```
+
+The reference run reports `planned_segments=7`, `waypoints=686`,
+`contact_step=78`, `first_lift_step=173`, `cup_final=[0.372197, 0.022266,
+0.070243]`, `max_cup_z=0.111416`, `handle_on_peg=True`, `cup_on_table=False`,
+`cup_hanging=True`, and `grasp_mode=friction-only`. Arm tracking is
+`max_position_error_m=0.00268` with `min_abs_quaternion_dot=0.999981`.
+
+The cup body is a 24 mm-radius, 80 mm-tall cylinder with a widened U-shaped
+handle. The rack post is 240 mm tall and the horizontal peg is 180 mm long at
+`x=0.376`, `z=0.11`; the cup is inserted along the peg axis after being aligned
+at the same height. The cup source is
+`(0.30, -0.10, 0.04)` and the commanded hanging pose is `(0.34, 0, 0.12)`.
+`cup_on_table=False` distinguishes a real hanging result from a cup that merely
+fell beside the rack. Pass `--trace` for stage-wise cup coordinates and
+`--snapshot out.ppm` to render the settled scene. This is a Tier 1
+self-consistency example, not Python-oracle or sim-to-real parity.
+
+## MuJoCo portable bottle pour example
+
+The optional example at `examples/mujoco_pour.py` uses the Piper arm to grasp a
+dynamic portable bottle, lift it upright above a cup, tilt it 25 degrees, and
+pour. The cup has a static bottom and wall segments; the bottle remains a free
+body held by the gripper through the pour. The bottle has a cylindrical body, a
+shoulder, a neck, and a screw cap, with no spout and no handle. The approach
+segment plans against a bottle-body cuboid so the arm cannot cut through the
+bottle; the grasp segment switches to a free-scene planner so the pads can
+contact the mid-body. This example defaults to `examples/piper_fingers.yml`,
+which adds a 4 mm fingertip collision sphere for `link7`/`link8` while keeping
+`joint7`/`joint8` locked. All MuJoCo examples now default to this config;
+`examples/piper.yml` remains as the legacy six-link planner model for
+comparison. The current no-aid side run reports 11 planned segments, 1068
+waypoints, a pad contact at `contact_step=113`, but `kettle_lifted=False` and
+`FAIL`: the stock pads touch the bottle but the bottle slips during the wrist
+rotation, so it does not pour. This is the physical limitation the removed
+side pads and soft constraint were compensating for.
+
+The grab is a 45-degree side grasp (平拿): the gripper approaches from the side
+and its jaws close perpendicular to the upright bottle, then the bottle is
+lifted upright and only tilts during the pour. At the source pose the bottle
+centre is `(0.26, 0, 0.06)`; the side grasp target is
+`(0.26, -0.078, 0.138)`. At the cup the corresponding tool target is
+`(0.30, 0.06, 0.21)`. Only the stock fingertip pads are used; there are no
+dedicated side-grasp pads and no weld/equality constraint.
+
+A true 90-degree side grasp at table height is not reachable with the Piper
+joint limits: joint2 is limited to `[0, 3.14]` and the side-grasp IK/planner
+fails. The accepted 45-degree side variant is the runnable configuration.
+
+```bash
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_pour.py
+.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_pour.py --viewer
+```
+
+The water is a **kinematic visual stream**, not an SPH or fluid solve: particles
+are spawned at the bottle mouth during the pour and settled into the cup at the
+end for visualization and count. The bottle, arm, gripper, cup geometry, and
+table remain in the MuJoCo scene. The bottle is dynamic; there is no weld or
+equality attaching it to the gripper. The example uses the stock fingertip pads
+rather than full finger collision meshes. The final bottle position is
+`[0.234721, 0.080261, 0.060387]`, resting on the table; because the side grasp
+slips, the water is not physically poured in this no-aid version. Arm tracking
+is `max_position_error_m=0.00166` and `min_abs_quaternion_dot=0.999989`. Pass
+`--snapshot out.ppm` for the settled scene or `--trace` for the water count and
+coordinates. This is a Tier 1
+self-consistency prototype, not a fluid or sim-to-real validation.
+
+## MuJoCo block push example
+
+The optional example at `examples/mujoco_push.py` pushes a 44 mm block from
+`(0.34, -0.12)` to the marked target `(0.40, 0.05)` on the table. It uses
+`examples/piper_fingers.yml`, so the fingertip collision spheres participate in
+the approach/planning; the push contact itself is executed in the free scene. The approach
+and pre-push segments are planned against a block cuboid; the push segment uses
+a free planner scene and a closed gripper to make contact and move the block.
+There is no weld or attachment.
+
+```bash
+.venv/bin/python rust/crates/curobo-py/examples/mujoco_push.py
+.venv/bin/mjpython rust/crates/curobo-py/examples/mujoco_push.py --viewer
+```
+
+The reference run reports 4 planned segments, 219 waypoints,
+`box_final=[0.410009, 0.068441, 0.019998]`, `target_error_m=0.02098`,
+`max_position_error_m=0.01268`, `min_abs_quaternion_dot=0.999855`, and `PASS`.
+Pass `--snapshot out.ppm` for the settled scene.
+
+This example enables MuJoCo collision meshes for the two finger links via
+`build_mjcf(collision_meshes=True, collision_mesh_links=("link7", "link8"))`.
+The collision geoms use the URDF collision STL, while the visual geoms remain
+non-colliding; adjacent parent/child body pairs and `link7`/`link8` are excluded
+from each other to avoid joint self-contact. The other examples keep the
+default visual-only mesh behavior, because full-arm mesh collision made the
+old plans numerically unstable; the planner still uses the 4 mm fingertip
+spheres from `piper_fingers.yml`.
+
 ### Friction grasp implementation
+
+A standalone visual walkthrough is at
+[`docs/friction-grasp.html`](docs/friction-grasp.html).
 
 The three-box example is a dynamic, pure-friction replay. cuRobo produces the
 joint-space reference; MuJoCo integrates the arm, gripper, boxes, and contacts.
@@ -194,6 +342,69 @@ perception error in this example. It demonstrates a friction grasp in this
 dynamic model; it is not a claim of sim-to-real equivalence. Tier 1
 self-consistency only; Python-oracle parity and MuJoCo dynamic equivalence
 remain blocked under G3.
+
+## Interactive Piper control page
+
+The optional example at `examples/piper_control.py` serves a browser control
+page for the Piper arm. The page shows a server-rendered MuJoCo view and lets
+the operator choose a tool target pose with the mouse. Each target change runs
+`Robot.solve_ik` and `Planner.plan_cspace` against the table and pillars; the
+resulting tool path is drawn as cyan dots, and the planned joint trajectory can
+be replayed in the view.
+
+```bash
+.venv-py/bin/python rust/crates/curobo-py/examples/piper_control.py --open
+```
+
+The page is served at `http://127.0.0.1:8765/` (the `--open` flag launches the
+default browser). Mouse controls:
+
+| Input | Action |
+| --- | --- |
+| Left drag | Drag the target on the current horizontal work plane |
+| Click / drag a pillar | Select a cylindrical obstacle, drag it on the tabletop |
+| Right drag | Orbit the camera |
+| Shift + right drag | Change the tool yaw and forward tilt |
+| Shift + wheel | Raise or lower the work plane |
+| Wheel | Zoom the camera |
+| Space / Escape | Execute the plan / stop |
+
+The HUD also exposes height, pitch, yaw sliders, three orientation presets
+(down, 45 degrees, horizontal), a render-resolution selector, the selected
+obstacle, the IK and planning status, and buttons to plan, execute, stop,
+return to the built-in home configuration, or reset the view. Button labels and
+status text are in Chinese. The target, camera, and obstacle positions update
+continuously while dragging. Selected obstacles turn yellow, and moving one
+rebuilds the planner scene and replans the current target.
+
+The scene contains three cylindrical pillars on the tabletop. Each pillar is
+rendered as a cylinder and modeled in cuRobo as a cuboid with a square
+footprint equal to the cylinder diameter, so the collision model is slightly
+conservative. Pillars and the work plane are kinematic; the page still replays
+the planned joint path without simulating contacts.
+
+The control page uses `examples/piper_gripper_center.yml`, which adds a fixed
+`gripper_center` link 0.11 m along `link6` +Z (the midpoint between the two
+finger pads) and makes it the tool frame. Target poses and the drawn tool path
+therefore refer to the gripper center rather than the wrist flange. The plane
+defaults to `z=0.10 m`; with a straight-down tool orientation the wrist sits
+0.11 m above the target, so low targets are reachable and pitching the tool
+extends the workspace upward. The other MuJoCo examples still use
+`piper_fingers.yml` with the `link6` tool frame.
+
+Frames are rendered offscreen as PNG images and streamed over HTTP; no CUDA,
+browser GPU, or additional Python packages are required beyond `numpy`,
+`mujoco`, and the built `curobo_py` extension. The stream targets 24 fps at the
+default 720 x 480 size, and the page can switch the render size to 960 x 640 or
+1200 x 800 at runtime. Start with another size via `--width 960 --height 640`;
+sizes are limited to 1200 x 800. The replay is kinematic: the page writes planned
+joint positions into MuJoCo and does not simulate contacts, so it previews the
+planner result rather than validating it physically. The planner scene contains
+the table and the three pillars; extend `_collision_scene()` to plan around more
+geometry.
+
+Options: `--host`, `--port`, `--open`, `--width`, `--height`, `--assets-root`,
+`--urdf`, and `--robot-yaml` (defaults to `piper_gripper_center.yml`).
 
 ## API
 

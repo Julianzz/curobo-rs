@@ -279,6 +279,8 @@ def build_mjcf(
     arm_force: float = 500.0,
     gripper_kp: float = GRIPPER_KP,
     weld_boxes: Sequence[str] = (),
+    collision_meshes: bool = False,
+    collision_mesh_links: Sequence[str] | None = None,
 ) -> str:
     """Build a kinematic MJCF with meshes, boxes, a tool-path trace, and markers."""
     box_specs = tuple(boxes) if boxes is not None else (DEFAULT_BOX,)
@@ -383,6 +385,16 @@ def build_mjcf(
             f'quat="{format_values(rpy_quat(*rpy))}" density="1000" '
             'contype="0" conaffinity="0"/>'
         )
+        if collision_meshes and (
+            collision_mesh_links is None or body_name in collision_mesh_links
+        ):
+            lines.append(
+                f'{indent}  <geom name="{body_name}_collision" type="mesh" '
+                f'mesh="{path.stem}" pos="{format_values(xyz)}" '
+                f'quat="{format_values(rpy_quat(*rpy))}" density="0" '
+                'friction="1.0 0.05 0.005" condim="3" solref="0.004 1" '
+                'solimp="0.9 0.95 0.001" contype="1" conaffinity="1"/>'
+            )
     indent += "  "
     while body_name in by_parent:
         joint = by_parent[body_name]
@@ -405,6 +417,16 @@ def build_mjcf(
                 f'quat="{format_values(rpy_quat(*rpy))}" density="1000" '
                 'contype="0" conaffinity="0"/>'
             )
+            if collision_meshes and (
+                collision_mesh_links is None or child in collision_mesh_links
+            ):
+                lines.append(
+                    f'{indent}  <geom name="{child}_collision" type="mesh" '
+                    f'mesh="{path.stem}" pos="{format_values(xyz)}" '
+                    f'quat="{format_values(rpy_quat(*rpy))}" density="0" '
+                    'friction="1.0 0.05 0.005" condim="3" solref="0.004 1" '
+                    'solimp="0.9 0.95 0.001" contype="1" conaffinity="1"/>'
+                )
         if child == end_link:
             lines.append(
                 f'{indent}  <site name="{tool_link}" pos="{format_values(tool_xyz)}" '
@@ -418,6 +440,16 @@ def build_mjcf(
                     f'quat="{format_values(tool_quat)}" density="1000" '
                     'contype="0" conaffinity="0"/>'
                 )
+                if collision_meshes and (
+                    collision_mesh_links is None or tool_link in collision_mesh_links
+                ):
+                    lines.append(
+                        f'{indent}  <geom name="{tool_link}_collision" type="mesh" '
+                        f'mesh="{path.stem}" pos="{format_values(tool_xyz)}" '
+                        f'quat="{format_values(tool_quat)}" density="0" '
+                        'friction="1.0 0.05 0.005" condim="3" solref="0.004 1" '
+                        'solimp="0.9 0.95 0.001" contype="1" conaffinity="1"/>'
+                    )
             for gripper in gripper_joints:
                 finger = str(gripper["child"])
                 path, xyz, rpy = visuals[finger]
@@ -440,6 +472,16 @@ def build_mjcf(
                     f'quat="{format_values(visual_quat)}" density="1000" '
                     'contype="0" conaffinity="0"/>'
                 )
+                if collision_meshes and (
+                    collision_mesh_links is None or finger in collision_mesh_links
+                ):
+                    lines.append(
+                        f'{indent}    <geom name="{finger}_collision" type="mesh" '
+                        f'mesh="{path.stem}" pos="{format_values(xyz)}" '
+                        f'quat="{format_values(visual_quat)}" density="0" '
+                        'friction="1.0 0.05 0.005" condim="3" solref="0.004 1" '
+                        'solimp="0.9 0.95 0.001" contype="1" conaffinity="1"/>'
+                    )
                 pad_local = (
                     finger_pad_local[finger]
                     if finger_pad_local is not None
@@ -481,6 +523,19 @@ def build_mjcf(
     lines.extend(
         [
             "  </worldbody>",
+        ]
+    )
+    if collision_meshes:
+        lines.append("  <contact>")
+        for joint in ordered:
+            lines.append(f'    <exclude body1="{joint["parent"]}" body2="{joint["child"]}"/>')
+        for gripper in gripper_joints:
+            lines.append(f'    <exclude body1="{end_link}" body2="{gripper["child"]}"/>')
+        if "link7" in visuals and "link8" in visuals:
+            lines.append('    <exclude body1="link7" body2="link8"/>')
+        lines.append("  </contact>")
+    lines.extend(
+        [
             "  <actuator>",
             f'    <position name="joint7_ctrl" joint="joint7" kp="{gripper_kp}" '
             f'kv="{GRIPPER_KV}" forcerange="-{gripper_force} {gripper_force}" '
@@ -603,7 +658,7 @@ def replay(args: argparse.Namespace) -> int:
     """Plan with curobo_py and replay the plan in MuJoCo."""
     repo = Path(__file__).resolve().parents[4]
     piper_assets = repo.parent / "RoboTwin" / "assets" / "embodiments" / "piper"
-    robot_yaml = args.robot_yaml or Path(__file__).resolve().parent / "piper.yml"
+    robot_yaml = args.robot_yaml or Path(__file__).resolve().parent / "piper_fingers.yml"
     assets_root = args.assets_root or piper_assets
     urdf_path = args.urdf or piper_assets / "urdf" / "piper_description.urdf"
 
@@ -622,6 +677,8 @@ def replay(args: argparse.Namespace) -> int:
     scene = curobo_py.Scene()
     scene.add_cuboid("table", TABLE_POSE, TABLE_DIMS)
     scene.add_cuboid("box", BOX_POSE, BOX_DIMS)
+    scene_free = curobo_py.Scene()
+    scene_free.add_cuboid("table", TABLE_POSE, TABLE_DIMS)
     robot.update_scene(scene)
 
     joint_waypoints = [("home", start)]
@@ -647,6 +704,8 @@ def replay(args: argparse.Namespace) -> int:
     for (from_name, from_joints), (to_name, to_joints) in zip(
         joint_waypoints[:-1], joint_waypoints[1:]
     ):
+        if to_name == "grasp":
+            planner.update_scene(scene_free)
         plan = planner.plan_cspace(from_joints, to_joints)
         if not plan.success:
             raise RuntimeError(f"cspace planning failed {from_name} -> {to_name}: {plan.status}")

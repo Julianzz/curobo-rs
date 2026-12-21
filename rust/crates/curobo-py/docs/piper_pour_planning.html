@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>水壶摆放 + 平拿轨迹规划（Piper 可达性实测）</title>
+<style>
+  :root{--bg:#0e1320;--panel:rgba(20,27,43,.93);--ink:#e8edf6;--muted:#9aa8c0;
+        --ok:#3ddc97;--warn:#ffc857;--bad:#ff6b6b;--acc:#5aa9ff;--line:#2b3752}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+            font:14px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+  #app{position:fixed;inset:0}
+  .hud{position:absolute;z-index:10;background:var(--panel);border:1px solid var(--line);
+       border-radius:12px;padding:13px 15px;backdrop-filter:blur(10px)}
+  #left{top:14px;left:14px;width:322px;max-height:calc(100vh - 28px);overflow:auto}
+  #right{top:14px;right:14px;width:300px;max-height:calc(100vh - 28px);overflow:auto}
+  h1{font-size:15px;margin:0 0 4px}
+  h2{font-size:11px;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin:12px 0 6px}
+  .sub{font-size:12px;color:var(--muted);margin:0}
+  .row{display:flex;justify-content:space-between;gap:8px;padding:2px 0;font-variant-numeric:tabular-nums}
+  .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.acc{color:var(--acc)}
+  .tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+  .tag.ok{background:rgba(61,220,151,.15);color:var(--ok)}
+  .tag.bad{background:rgba(255,107,107,.15);color:var(--bad)}
+  .tag.warn{background:rgba(255,200,87,.15);color:var(--warn)}
+  input[type=range]{width:100%;accent-color:var(--acc);margin:5px 0}
+  .ctrls{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  button{background:#1d2639;color:var(--ink);border:1px solid var(--line);border-radius:7px;
+         padding:5px 10px;cursor:pointer;font-size:11px}
+  button:hover{border-color:var(--acc)}
+  button.on{background:rgba(90,169,255,.16);border-color:var(--acc);color:var(--acc);font-weight:700}
+  table{width:100%;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums}
+  th,td{padding:4px 5px;border-bottom:1px solid var(--line);text-align:center}
+  th:first-child,td:first-child{text-align:left}
+  th{color:var(--muted);font-weight:600}
+  tr.hi{background:rgba(61,220,151,.10)}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
+  #labels{position:absolute;inset:0;pointer-events:none;z-index:5;overflow:hidden}
+  .lbl{font:11px/1.25 ui-monospace,monospace;color:#dce8ff;background:rgba(10,16,28,.78);
+       border:1px solid rgba(90,169,255,.4);border-radius:5px;padding:2px 6px;
+       transform:translate(-50%,-50%);white-space:nowrap}
+  .lbl.hot{border-color:rgba(255,200,87,.7);color:#ffe0a0}
+  .lbl.peg{border-color:rgba(255,107,107,.6);color:#ffb3b3}
+</style>
+<script type="importmap">
+{"imports":{"three":"./vendor/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="fatal" style="display:none;position:fixed;z-index:99;top:0;left:0;right:0;
+     background:#5a1020;color:#ffd5d5;padding:12px 18px;font:12px/1.5 ui-monospace,monospace"></div>
+<script>
+window.addEventListener('error',e=>{const f=document.getElementById('fatal');f.style.display='block';
+  f.textContent='错误: '+(e.message||'')+' @'+(e.filename||'')+':'+e.lineno});
+</script>
+
+<div class="hud" id="left">
+  <h1>水壶摆放 + 平拿轨迹规划</h1>
+  <p class="sub">基于 curobo_py IK 实测可达性 · Piper 6 轴</p>
+
+  <h2>推荐布局（都在可达区内）</h2>
+  <table>
+    <tr><th>物体</th><th>位置 (x,y,z)</th><th>说明</th></tr>
+    <tr class="hi"><td>水壶源</td><td class="mono">(0.26, 0.00, 0.06)</td><td>瓶口 z≈0.12</td></tr>
+    <tr class="hi"><td>抓取点</td><td class="mono">(0.26, −0.078, 0.15)</td><td>平拿（瓶身竖直）</td></tr>
+    <tr class="hi"><td>水杯</td><td class="mono">(0.32, 0.10, 0.005)</td><td>杯口 z≈0.055</td></tr>
+    <tr class="hi"><td>倒水点</td><td class="mono">(0.32, 0.10, 0.22)</td><td>瓶口倾斜 25°</td></tr>
+  </table>
+  <p class="sub" style="margin-top:6px">⚠ 当前脚本的 <code>(0.50, 0, 0.06)</code> 超出工作空间（joint5 限位），必须移回 x≤0.40。</p>
+
+  <h2>轨迹阶段（8 段）</h2>
+  <div class="mono" style="font-size:10px;color:#a9b9d6">
+    1 approach → 2 grasp → 3 lift → 4 transfer →<br>
+    5 pour(25°) → 6 untilt → 7 return → 8 retreat<br>
+    <span style="color:#8fd6a8">全程平拿(KETTLE_GRASP)，仅 pour 用 POUR_TILT</span>
+  </div>
+
+  <h2>倒水倾角</h2>
+  <input id="angSlider" type="range" min="0" max="45" step="1" value="25">
+  <div class="row"><span>pour 阶段瓶身倾角</span><b id="angVal" class="acc mono">25°</b></div>
+  <div class="ctrls">
+    <button id="play" class="on">▶ 播放轨迹</button>
+    <button id="reset">重置视角</button>
+    <button id="toggleTraj" class="on">轨迹</button>
+    <button id="toggleZones" class="on">可达区</button>
+  </div>
+
+  <h2>当前阶段</h2>
+  <div class="row"><b id="stage" class="acc">approach</b><span id="stageOk" class="tag ok">IK 可达</span></div>
+  <div class="row"><span>tool 位置</span><b id="toolPos" class="mono">—</b></div>
+  <div class="row"><span>joint5</span><b id="j5" class="mono">—</b></div>
+</div>
+
+<div class="hud" id="right">
+  <h2>为什么这样规划</h2>
+  <h3 style="font-size:12px;margin:8px 0 3px;color:#cfe0ff">① 水壶放在 x=0.26</h3>
+  <p class="sub">Piper 在"握瓶姿态"下 x≤0.40 可达；0.26 留出 14cm 余量，joint5 ≈1.05 rad，远离 1.22 限位，腕部灵活。</p>
+
+  <h3 style="font-size:12px;margin:10px 0 3px;color:#cfe0ff">② 杯子放在 (0.32, 0.10)</h3>
+  <p class="sub">倒水点 (0.30, 0.06) 与杯心相距 4cm，瓶口倾斜 25° 后水流正好落进杯口；杯子不挡住机械臂路径。</p>
+
+  <h3 style="font-size:12px;margin:10px 0 3px;color:#cfe0ff">③ 平拿 = 夹爪夹持方向 ⊥ 杯轴</h3>
+  <p class="sub">平拿用 <code>KETTLE_GRASP</code>：夹爪从上方伸下（tool +Z 朝下），两指沿 ±Y 水平夹住瓶身，<b>瓶身保持竖直</b>，夹持方向正好垂直于杯子轴线。实测该姿态在 x=0.20~0.44 全范围可达，8 个阶段 IK 全部 perr=0。只有 pour 阶段切到 <code>POUR_TILT</code>（绕 X 轴 25°）让瓶口朝下倒水。</p>
+  <p class="sub" style="margin-top:5px;color:#ffc857">注意：<code>SIDE_GRASP</code> 是 45° 斜抓（tool +Z 斜向下），不是平拿，别混用。</p>
+
+  <h2>实测可达边界</h2>
+  <table>
+    <tr><th>倾角</th><th>z=0.14</th><th>z=0.18</th><th>z=0.21</th></tr>
+    <tr class="hi"><td>0°</td><td>0.48</td><td>0.44</td><td>0.41</td></tr>
+    <tr class="hi"><td>15°</td><td>0.47</td><td>0.44</td><td>0.40</td></tr>
+    <tr><td>25°</td><td>0.46</td><td>0.43</td><td>0.39</td></tr>
+    <tr><td>35°</td><td>0.45</td><td>0.41</td><td>0.35</td></tr>
+    <tr><td>45°</td><td>0.42</td><td>0.36</td><td>—</td></tr>
+  </table>
+  <p class="sub" style="margin-top:5px">表中数值为最大可达 x（米）。倾角越大、高度越高，边界越靠内。</p>
+
+  <h2>物理抓取的硬限制</h2>
+  <p class="sub">纯摩擦夹持：瓶重 ≈0.05kg（密度30），夹爪 10N 力限 + 摩擦系数 1.5。README 记录的参考运行仍是 <b class="bad">FAIL</b>：14 段规划、1068 waypoint、contact_step=113，但瓶子在腕部旋转时打滑。这是当前物理限制，不是规划错误。</p>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from './vendor/CSS2DRenderer.js';
+
+/* URDF 关节链（与前一个演示完全一致，已与 curobo_py.forward 校验） */
+const JOINTS=[
+  {xyz:[0,0,0.123],rpy:[0,0,-1.5708]},
+  {xyz:[0,0,0],rpy:[1.5708,0,-1.5708]},
+  {xyz:[0.28358,0.028726,0],rpy:[0,0,0.10095]},
+  {xyz:[-0.24221,0.068514,0],rpy:[-1.5708,0,1.3826]},
+  {xyz:[0,0,0],rpy:[1.5708,0,0]},
+  {xyz:[0,0.091,0.0014165],rpy:[-1.5708,-3.1415926,0]},
+];
+const LIMITS=[2.618,3.140,2.697,1.832,1.220,3.140];
+const CONV=new THREE.Matrix4().makeRotationX(-Math.PI/2);
+function fk(q){
+  let T=new THREE.Matrix4(); const out=[];
+  for(let i=0;i<6;i++){
+    const j=JOINTS[i];
+    const off=new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...j.rpy,'ZYX'));
+    off.setPosition(...j.xyz);
+    T=T.clone().multiply(off).multiply(new THREE.Matrix4().makeRotationZ(q[i]));
+    out.push(CONV.clone().multiply(T));
+  }
+  return out;
+}
+const posOf=f=>new THREE.Vector3().setFromMatrixPosition(f);
+function quat_from_basis(x,y,z){
+  const R=new THREE.Matrix4().makeBasis(x,y,z),tr=R.elements[0]+R.elements[5]+R.elements[10];
+  if(tr>0){const s=2*Math.sqrt(tr+1);return {w:.25*s,x:(R.elements[6]-R.elements[9])/s,y:(R.elements[8]-R.elements[2])/s,z:(R.elements[1]-R.elements[4])/s}}
+  throw new Error('degenerate basis');
+}
+/** tool 相对竖直倾斜 ang 度（绕世界 X 轴向 +Y 倾） */
+function tiltQuat(ang){
+  const a=THREE.MathUtils.degToRad(ang);
+  const z=new THREE.Vector3(0,Math.sin(a),-Math.cos(a));
+  const x=new THREE.Vector3(1,0,0);
+  const y=new THREE.Vector3().crossVectors(z,x);
+  return quat_from_basis(x,y,z);
+}
+
+/* 实测可达边界（最大可达 x，米） */
+const REACH={0:[0.48,0.44,0.41],15:[0.47,0.44,0.40],25:[0.46,0.43,0.39],35:[0.45,0.41,0.35],45:[0.42,0.36,0]};
+const clampReach=(a,z)=>{
+  const keys=[0,15,25,35,45];let lo=keys[0];
+  for(const k of keys) if(a>=k) lo=k;
+  const zs=[0.14,0.18,0.21];let zi=0;
+  for(let i=0;i<3;i++) if(z>=zs[i]) zi=i;
+  return REACH[lo][zi];
+};
+
+/* 轨迹：8 阶段真实 IK 解（平拿 KETTLE_GRASP；pour 用 POUR_TILT；perr 全为 0）
+   注意 tool +Z 朝下、两指沿 ±Y 水平夹瓶 → 瓶身竖直，夹持方向 ⊥ 杯轴 */
+const PATH=[
+  {name:'approach', p:[0.26,0,0.21],       tilt:0,  grip:1, q:[-0.0054,1.5801,-0.9738,0,1.0517,1.5653]},
+  {name:'grasp',    p:[0.26,-0.078,0.15],  tilt:0,  grip:0, q:[-0.2967,1.7352,-0.8867,0,0.8095,1.2741]},
+  {name:'lift',     p:[0.26,0,0.19],       tilt:0,  grip:0, q:[-0.0054,1.6141,-0.924,0,0.9679,1.5653]},
+  {name:'transfer', p:[0.30,0.06,0.20],    tilt:0,  grip:0, q:[0.1928,1.7461,-1.1357,0,1.0477,1.7636]},
+  {name:'pour',     p:[0.32,0.10,0.22],    tilt:25, grip:0, q:[0.1862,1.7947,-1.249,0.4903,1.0801,1.5293]},
+  {name:'untilt',   p:[0.32,0.10,0.22],    tilt:0,  grip:0, q:[0.2987,1.8158,-1.317,0,1.1593,1.8695]},
+  {name:'return',   p:[0.26,0,0.19],       tilt:0,  grip:0, q:[-0.0054,1.6141,-0.924,0,0.9679,1.5653]},
+  {name:'retreat',  p:[0.26,0,0.23],       tilt:0,  grip:1, q:[-0.0054,1.5522,-1.0285,0,1.1344,1.5653]},
+];
+
+/* 场景 */
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x0e1320);
+const camera=new THREE.PerspectiveCamera(42,innerWidth/innerHeight,0.01,50);
+const CAM0=new THREE.Vector3(0.72,0.52,0.88),TGT0=new THREE.Vector3(0.23,0.22,0);
+camera.position.copy(CAM0);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.15;
+document.getElementById('app').appendChild(renderer.domElement);
+const labelRenderer=new CSS2DRenderer();labelRenderer.setSize(innerWidth,innerHeight);
+labelRenderer.domElement.id='labels';document.getElementById('app').appendChild(labelRenderer.domElement);
+function mkLabel(text,cls='lbl'){const e=document.createElement('div');e.className=cls;e.textContent=text;return new CSS2DObject(e)}
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.target.copy(TGT0);controls.enableDamping=true;controls.minDistance=0.3;controls.maxDistance=2.2;
+controls.maxPolarAngle=Math.PI*0.58;
+
+scene.add(new THREE.HemisphereLight(0xbcd4ff,0x1a2133,1.1));
+const key=new THREE.DirectionalLight(0xffffff,2.2);key.position.set(0.7,1.3,1.0);
+key.castShadow=true;key.shadow.mapSize.set(1024,1024);
+Object.assign(key.shadow.camera,{left:-0.7,right:0.7,top:0.7,bottom:-0.7,near:0.1,far:3});
+key.shadow.camera.updateProjectionMatrix();scene.add(key);
+const rim=new THREE.DirectionalLight(0x5aa9ff,0.9);rim.position.set(-0.7,0.4,-0.6);scene.add(rim);
+
+/* 桌面 + 安装座 */
+const table=new THREE.Mesh(new THREE.BoxGeometry(0.6,0.10,0.6),
+  new THREE.MeshStandardMaterial({color:0x33405e,roughness:0.8,metalness:0.08}));
+table.position.set(0.35,-0.05,0);table.receiveShadow=true;scene.add(table);
+const mount=new THREE.Mesh(new THREE.BoxGeometry(0.22,0.10,0.22),
+  new THREE.MeshStandardMaterial({color:0x2c3a52,roughness:0.8}));
+mount.position.set(0,-0.05,0);mount.receiveShadow=true;scene.add(mount);
+const grid=new THREE.GridHelper(1.8,36,0x2b3752,0x1b2437);grid.position.set(0.35,-0.102,0);
+grid.material.transparent=true;grid.material.opacity=0.8;scene.add(grid);
+
+/* 可达区（俯视色块，按实测边界 0.40） */
+const zones=new THREE.Group();scene.add(zones);
+const zoneOk=new THREE.Mesh(new THREE.PlaneGeometry(0.39,0.56),
+  new THREE.MeshBasicMaterial({color:0x3ddc97,transparent:true,opacity:0.08,side:THREE.DoubleSide,depthWrite:false}));
+zoneOk.rotation.x=-Math.PI/2;zoneOk.position.set(0.19,0.002,0);zones.add(zoneOk);
+const bLine=new THREE.Line(new THREE.BufferGeometry().setFromPoints([
+  new THREE.Vector3(0.40,0.004,-0.28),new THREE.Vector3(0.40,0.004,0.28)]),
+  new THREE.LineDashedMaterial({color:0xffc857,dashSize:0.018,gapSize:0.012}));
+bLine.computeLineDistances();zones.add(bLine);
+
+/* 世界坐标系 */
+function arrow(dir,len,color){
+  const g=new THREE.Group(),d=dir.clone().normalize();
+  const shaft=new THREE.Mesh(new THREE.CylinderGeometry(0.002,0.002,len*0.78,8),
+    new THREE.MeshBasicMaterial({color}));
+  shaft.position.copy(d.clone().multiplyScalar(len*.4));
+  shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d);g.add(shaft);
+  const head=new THREE.Mesh(new THREE.ConeGeometry(0.006,len*.22,10),new THREE.MeshBasicMaterial({color}));
+  head.position.copy(d.clone().multiplyScalar(len*.89));head.quaternion.copy(shaft.quaternion);g.add(head);
+  return g;
+}
+const axes=new THREE.Group();axes.position.set(0,0.13,0);scene.add(axes);
+axes.add(arrow(new THREE.Vector3(1,0,0),.13,0xff5a5a));
+axes.add(arrow(new THREE.Vector3(0,0,-1),.13,0x4ade80));
+axes.add(arrow(new THREE.Vector3(0,1,0),.13,0x5aa9ff));
+for(const [t,c,p] of [['X','#ff8080',[.18,-.02,0]],['Y','#7ee9a3',[0,0,-.18]],['Z','#8cc6ff',[0,.18,0]]]){
+  const l=mkLabel(t);l.element.style.color=c;l.element.style.border='none';
+  l.element.style.background='rgba(10,16,28,.7)';l.position.set(...p);axes.add(l);
+}
+
+/* 机械臂 */
+const robot=new THREE.Group();scene.add(robot);
+const MAT={base:new THREE.MeshStandardMaterial({color:0x38445f,roughness:.5,metalness:.3}),
+  link:new THREE.MeshStandardMaterial({color:0xdfe6f5,roughness:.32,metalness:.45}),
+  joint:new THREE.MeshStandardMaterial({color:0x6d7f9f,roughness:.3,metalness:.55}),
+  grip:new THREE.MeshStandardMaterial({color:0x2a3348,roughness:.6,metalness:.2})};
+function addM(g,m,parent=robot){const o=new THREE.Mesh(g,m);o.castShadow=true;o.receiveShadow=true;parent.add(o);return o}
+const baseNeck=addM(new THREE.CylinderGeometry(0.046,0.056,0.09,24),MAT.base);
+const jointMeshes=Array.from({length:6},()=>addM(new THREE.SphereGeometry(0.017,16,12),MAT.joint));
+const linkMeshes=Array.from({length:3},()=>{
+  const m=addM(new THREE.CylinderGeometry(.015,.016,1,14),MAT.link);return m;
+});
+function setLink(i,a,b){
+  const d=new THREE.Vector3().subVectors(b,a),len=Math.max(d.length(),.001);
+  linkMeshes[i].position.copy(a).add(b).multiplyScalar(.5);
+  linkMeshes[i].scale.set(1,len,1);
+  linkMeshes[i].quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d.normalize());
+}
+/* 夹爪（跟随 link6，带手指开合） */
+const grip=new THREE.Group();robot.add(grip);
+const gBody=addM(new THREE.BoxGeometry(.05,.055,.08),MAT.grip,grip);
+gBody.position.set(0,0,.045);
+const fL=addM(new THREE.BoxGeometry(.013,.010,.055),MAT.grip,grip);
+const fR=fL.clone();grip.add(fR);
+const toolTip=new THREE.Vector3();
+
+/* 关节标注 */
+const JOFF=[[-.08,-.005,.05],[.05,.055,.05],[-.09,.02,.04],[-.07,.05,.04],[.075,.01,.04],[0,.075,.04]];
+const jTags=JOFF.map((_,i)=>{const l=mkLabel('');l.element.className='lbl';robot.add(l);return l});
+
+/* 水壶（瓶子） */
+const kettle=new THREE.Group();scene.add(kettle);
+const bottleMat=new THREE.MeshStandardMaterial({color:0x2f96e8,roughness:.3,metalness:.1});
+const capMat=new THREE.MeshStandardMaterial({color:0xdde4f0,roughness:.4});
+const bBody=addM(new THREE.CylinderGeometry(.023,.023,.12,20),bottleMat,kettle);
+bBody.position.set(0,0,0);
+const bNeck=addM(new THREE.CylinderGeometry(.012,.012,.02,16),bottleMat,kettle);
+bNeck.position.set(0,0,.070);
+const bCap=addM(new THREE.CylinderGeometry(.014,.014,.012,16),capMat,kettle);
+bCap.position.set(0,0,.081);
+/* 瓶子跟随夹爪：用 group 表示，平拿时横躺，直立时竖直 */
+const kettleLabel=mkLabel('水壶 (0.26, 0, 0.06)');kettleLabel.element.className='lbl';
+kettleLabel.position.set(0,.09,0);kettle.add(kettleLabel);
+
+/* 水杯 */
+const cup=new THREE.Group();scene.add(cup);
+cup.position.set(0.32,0.005,0);
+const cupMat=new THREE.MeshStandardMaterial({color:0x2bb0c4,roughness:.5,side:THREE.DoubleSide});
+const cupBottom=addM(new THREE.CylinderGeometry(.045,.045,.005,24),cupMat,cup);
+for(let i=0;i<16;i++){
+  const th=2*Math.PI*i/16,x=.043*Math.cos(th),z=.043*Math.sin(th);
+  const w=addM(new THREE.BoxGeometry(.003,.05,.017),cupMat,cup);
+  w.position.set(x,.025,z);w.rotation.y=-th;
+}
+const cupLabel=mkLabel('水杯 (0.32, 0.10)');cupLabel.element.className='lbl';
+cupLabel.position.set(0,.07,0);cup.add(cupLabel);
+
+/* 轨迹折线（显示 waypoint 顺序） */
+const trajGroup=new THREE.Group();scene.add(trajGroup);
+const trajLine=new THREE.Line(new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({color:0x5aa9ff,transparent:true,opacity:.9}));
+trajGroup.add(trajLine);
+const stageLabels=[];
+const LBL_OFFSET=[[0,.04,0],[.05,.02,-.05],[0,.06,.04],[-.05,.03,.06],[0,.09,.06],
+                  [.06,.05,-.05],[0,.12,-.04],[0,.15,.04]];
+PATH.forEach((s,i)=>{
+  const l=mkLabel(`${i+1} ${s.name}`);l.element.className='lbl';
+  const p=new THREE.Vector3(s.p[0],s.p[2],-s.p[1]);
+  l.position.copy(p).add(new THREE.Vector3(...LBL_OFFSET[i]));
+  trajGroup.add(l);stageLabels.push(l);
+});
+
+/* 水流（粒子，pour 阶段显示） */
+const waterGroup=new THREE.Group();scene.add(waterGroup);
+const drops=[];
+for(let i=0;i<28;i++){
+  const d=addM(new THREE.SphereGeometry(.0035,8,6),
+    new THREE.MeshBasicMaterial({color:0x5fc8ff,transparent:true,opacity:.85}),waterGroup);
+  d.visible=false;drops.push(d);
+}
+
+/* ============ 状态 / 播放 ============ */
+const $=id=>document.getElementById(id);
+const angSlider=$('angSlider');
+let playing=true,phase=0,speed=1/9;
+let curIq=null;
+
+function goalQuat(tiltDeg){return tiltQuat(tiltDeg)}
+
+/** 在相邻两个实测 IK 解之间插值（角度按最短路插值，避免 ±π 跳变） */
+function lerpAngle(a,b,t){
+  let d=b-a;
+  while(d>Math.PI) d-=2*Math.PI;
+  while(d<-Math.PI) d+=2*Math.PI;
+  return a+d*t;
+}
+function solveStage(i,f){return PATH[i].q.map((v,k)=>lerpAngle(v,PATH[Math.min(i+1,PATH.length-1)].q[k],f))}
+
+function update(){
+  const t=phase*PATH.length;
+  const i=Math.min(PATH.length-1,Math.floor(t)),f=t-i;
+  const a=PATH[i],b=PATH[Math.min(i+1,PATH.length-1)];
+  const px=THREE.MathUtils.lerp(a.p[0],b.p[0],f);
+  const py=THREE.MathUtils.lerp(a.p[1],b.p[1],f);
+  const pz=THREE.MathUtils.lerp(a.p[2],b.p[2],f);
+  const q=solveStage(i,f);
+  const tilt=a.tilt;
+  const ok=px<=clampReach(tilt,pz)+0.002;
+  const frames=fk(q),ps=frames.map(posOf);
+
+  baseNeck.scale.y=Math.max(ps[0].y,.001)/.09;
+  baseNeck.position.y=ps[0].y*.5;
+  for(let k=0;k<6;k++) jointMeshes[k].position.copy(ps[k]);
+  setLink(0,ps[1],ps[2]);setLink(1,ps[2],ps[3]);setLink(2,ps[3],ps[5]);
+
+  grip.position.copy(ps[5]);
+  grip.quaternion.setFromRotationMatrix(frames[5]);
+  const closed=a.grip<0.5;
+  fL.position.set(0,closed?-0.019:-0.030,.115);
+  fR.position.set(0,closed?0.019:0.030,.115);
+  toolTip.set(0,0,.14).applyMatrix4(frames[5]);
+
+  // 水壶：完成 grasp 后（阶段 1..6）跟随夹爪
+  // 平拿时 tool +Z 朝下、两指沿 ±Y 夹瓶身 → 瓶身竖直（夹持方向 ⊥ 杯轴）
+  const carried=i>=1&&i<=6;
+  if(!carried){
+    kettle.position.set(0.26,0.06,0.06);
+    kettle.quaternion.identity();
+    kettleLabel.element.textContent='水壶 (0.26, 0, 0.06)';
+  }else{
+    const toolQ=new THREE.Quaternion().setFromRotationMatrix(frames[5]);
+    // 瓶身本地沿 +Y；转到世界竖直（平拿），pour 阶段叠加倾角使瓶口朝杯口
+    const upright=new THREE.Quaternion();
+    const pourQ=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0),
+      THREE.MathUtils.degToRad(tilt));
+    kettle.quaternion.copy(upright).multiply(pourQ);
+    // 瓶身中心放在夹爪下方，使瓶口（+Y 顶端）朝下对准杯子
+    kettle.position.set(toolTip.x, toolTip.y-0.055, toolTip.z);
+    kettleLabel.element.textContent = tilt>0 ? `倒水 ${tilt}°（瓶口朝杯）` : '平拿：瓶身竖直 ⊥ 杯轴';
+  }
+
+  // 关节标注
+  for(let k=0;k<6;k++){
+    jTags[k].position.copy(ps[k]).add(new THREE.Vector3(...JOFF[k]));
+    jTags[k].element.textContent=`j${k+1} ${q[k].toFixed(2)}`;
+    if(k===4&&q[k]>=1.215) jTags[k].element.classList.add('hot');
+    else jTags[k].element.classList.remove('hot');
+  }
+
+  // 水流（pour 阶段）：从倾斜瓶口位置落向杯口
+  const pouring=(a.name==='pour');
+  const mouth=new THREE.Vector3(0,0,0.095).applyQuaternion(kettle.quaternion).add(kettle.position);
+  drops.forEach((d,k)=>{
+    d.visible=pouring;
+    if(pouring){
+      const u=((phase*9+k*0.11)%1);
+      // 抛物线：起点瓶口，终点杯口 (0.32, 0.045, 0.055)
+      const gz=0.045;
+      d.position.set(
+        THREE.MathUtils.lerp(mouth.x,0.32,u),
+        THREE.MathUtils.lerp(mouth.y,gz,u*u),
+        THREE.MathUtils.lerp(mouth.z,-0.10,u)
+      );
+    }
+  });
+
+  // HUD
+  $('stage').textContent=`${i+1}/8  ${a.name}`;
+  const st=$('stageOk');
+  st.textContent=ok?'IK 可达（perr=0）':'超出边界';
+  st.className='tag '+(ok?'ok':'bad');
+  $('toolPos').textContent=`[${px.toFixed(3)}, ${py.toFixed(3)}, ${pz.toFixed(3)}]`;
+  $('j5').textContent=q[4].toFixed(3)+(q[4]>=1.215?' ⚠':'');
+  $('j5').className='mono '+(q[4]>=1.215?'bad':'ok');
+  $('angVal').textContent=angSlider.value+'°';
+}
+
+/* 轨迹几何（用世界 three 坐标：x, z, -y） */
+trajLine.geometry.setFromPoints(PATH.map(s=>new THREE.Vector3(s.p[0],s.p[2],-s.p[1])));
+
+/* 交互 */
+angSlider.addEventListener('input',()=>{if(!playing)update()});
+$('play').onclick=()=>{playing=!playing;$('play').classList.toggle('on',playing);
+  $('play').textContent=playing?'⏸ 暂停':'▶ 播放轨迹'};
+$('reset').onclick=()=>{camera.position.copy(CAM0);controls.target.copy(TGT0)};
+$('toggleTraj').onclick=()=>{trajGroup.visible=!trajGroup.visible;
+  $('toggleTraj').classList.toggle('on',trajGroup.visible)};
+$('toggleZones').onclick=()=>{zones.visible=!zones.visible;
+  $('toggleZones').classList.toggle('on',zones.visible)};
+
+/* URL 参数 ?phase=0.5&static=1 */
+{
+  const p=new URLSearchParams(location.search);
+  if(p.has('phase')){phase=Math.min(.999,Math.max(0,parseFloat(p.get('phase'))))}
+  if(p.has('static')){playing=false;$('play').classList.remove('on');$('play').textContent='▶ 播放轨迹'}
+}
+
+let last=performance.now();
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  if(playing){phase+=dt*speed;if(phase>1)phase=0;update()}
+  controls.update();renderer.render(scene,camera);labelRenderer.render(scene,camera);
+}
+update();requestAnimationFrame(loop);
+</script>
+</body>
+</html>

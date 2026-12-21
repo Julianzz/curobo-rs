@@ -140,13 +140,14 @@ def solve_waypoints(
     stages: dict[str, tuple[float, float, float]],
     suffix: str,
     joint_names: list[str],
+    orientation: tuple[float, ...] = GRASP_ORIENTATION,
 ) -> list[tuple[str, list[float]]]:
     """Solve IK for one pick-and-place cycle."""
     waypoints = []
     seed = start
     for name, xyz in stages.items():
         stage = f"{name}_{suffix}"
-        target = [*xyz, *GRASP_ORIENTATION]
+        target = [*xyz, *orientation]
         solution = robot.solve_ik(tool_frame, target, seed=seed)
         if not solution.success:
             raise RuntimeError(
@@ -215,7 +216,7 @@ def replay(args: argparse.Namespace) -> int:
     """Plan two pick-and-place cycles with curobo_py and replay them in MuJoCo."""
     repo = Path(__file__).resolve().parents[4]
     piper_assets = repo.parent / "RoboTwin" / "assets" / "embodiments" / "piper"
-    robot_yaml = args.robot_yaml or Path(__file__).resolve().parent / "piper.yml"
+    robot_yaml = args.robot_yaml or Path(__file__).resolve().parent / "piper_fingers.yml"
     assets_root = args.assets_root or piper_assets
     urdf_path = args.urdf or piper_assets / "urdf" / "piper_description.urdf"
 

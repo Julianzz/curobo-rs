@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piper 工作空间 3D — 为什么够不到 x=0.50</title>
+<style>
+  :root { --bg:#0e1320; --panel:rgba(20,27,43,.92); --ink:#e8edf6; --muted:#9aa8c0;
+          --ok:#3ddc97; --warn:#ffc857; --bad:#ff6b6b; --accent:#5aa9ff; --line:#2b3752; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--ink); overflow:hidden;
+              font:14px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  #app{position:fixed;inset:0}
+  .hud{position:absolute;z-index:10;background:var(--panel);border:1px solid var(--line);
+       border-radius:12px;padding:14px 16px;backdrop-filter:blur(10px)}
+  #left{top:16px;left:16px;width:320px}
+  #right{top:16px;right:16px;width:290px;max-height:calc(100vh - 190px);overflow:auto}
+  #bottom{bottom:16px;left:50%;transform:translateX(-50%);width:min(780px,94vw)}
+  h1{font-size:16px;margin:0 0 4px}
+  h2{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted);margin:14px 0 7px}
+  .sub{font-size:12px;color:var(--muted);margin:0}
+  .row{display:flex;justify-content:space-between;align-items:baseline;padding:2px 0;
+       font-variant-numeric:tabular-nums;gap:8px}
+  .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.acc{color:var(--accent)}
+  .bar{height:6px;border-radius:3px;background:#232e45;overflow:hidden;margin:3px 0 7px}
+  .bar>i{display:block;height:100%;border-radius:3px;background:var(--accent);transition:width .12s,background .12s}
+  .tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700}
+  .tag.ok{background:rgba(61,220,151,.15);color:var(--ok)}
+  .tag.bad{background:rgba(255,107,107,.15);color:var(--bad)}
+  .tag.warn{background:rgba(255,200,87,.15);color:var(--warn)}
+  input[type=range]{width:100%;accent-color:var(--accent);margin:6px 0}
+  .ctrls{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+  button{background:#1d2639;color:var(--ink);border:1px solid var(--line);border-radius:8px;
+         padding:6px 11px;cursor:pointer;font-size:12px;transition:border-color .15s}
+  button:hover{border-color:var(--accent)}
+  button.on{background:rgba(90,169,255,.16);border-color:var(--accent);color:var(--accent);font-weight:700}
+  .legend{display:flex;gap:12px;font-size:11px;color:var(--muted);flex-wrap:wrap;margin-top:8px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+  #tip{position:absolute;bottom:132px;left:50%;transform:translateX(-50%);z-index:10;
+       background:rgba(255,107,107,.12);border:1px solid rgba(255,107,107,.45);color:#ffc9c9;
+       padding:8px 16px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .25s;pointer-events:none;
+       font-variant-numeric:tabular-nums}
+  #tip.show{opacity:1}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+
+  /* CSS2D 三维标注 */
+  #labels{position:absolute;inset:0;pointer-events:none;z-index:5;overflow:hidden}
+  .jlbl{
+    font:11px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;
+    color:#d7e4ff;background:rgba(10,16,28,.75);
+    border:1px solid rgba(90,169,255,.45);border-radius:5px;
+    padding:2px 6px;white-space:nowrap;transform:translate(-50%,-50%);
+    box-shadow:0 2px 8px rgba(0,0,0,.5);letter-spacing:.2px
+  }
+  .jlbl b{color:#9fc9ff;font-weight:700;margin-right:4px}
+  .jlbl i{color:#8fa3c0;font-style:normal;margin-left:3px;font-size:10px}
+  .jlbl.sat{border-color:rgba(255,107,107,.8);background:rgba(48,10,18,.82)}
+  .jlbl.sat b,.jlbl.sat span{color:#ffb3b3}
+  .jlbl.warn{border-color:rgba(255,200,87,.7)}
+  .jlbl.warn b{color:#ffd97a}
+  .albl{font:bold 12px/1 ui-monospace,monospace;transform:translate(-50%,-50%);
+        white-space:nowrap;text-shadow:0 0 6px #000,0 0 3px #000;
+        background:rgba(10,16,28,.78);border-radius:4px;padding:2px 5px;
+        border:1px solid rgba(140,170,220,.22)}
+  .tlbl{font:11px/1 ui-monospace,monospace;color:#9fd8ff;background:rgba(8,20,34,.85);
+        border:1px solid rgba(90,190,255,.5);border-radius:5px;padding:2px 6px;
+        transform:translate(-50%,-50%);white-space:nowrap}
+  kbd{background:#232e45;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+</style>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="fatal" style="display:none;position:fixed;z-index:99;top:0;left:0;right:0;
+     background:#5a1020;color:#ffd5d5;padding:14px 20px;font:13px/1.5 ui-monospace,monospace;
+     border-bottom:2px solid #ff6b6b;white-space:pre-wrap"></div>
+<script>
+window.__errs = [];
+addEventListener('error', e => {
+  window.__errs.push((e.message||'') + ' @' + (e.filename||'') + ':' + (e.lineno||0));
+  const f = document.getElementById('fatal');
+  f.style.display = 'block';
+  f.textContent = '加载/运行错误：\n' + window.__errs.join('\n');
+});
+addEventListener('unhandledrejection', e => {
+  const m = 'Promise: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason);
+  window.__errs.push(m);
+  const f = document.getElementById('fatal');
+  f.style.display = 'block';
+  f.textContent = '加载/运行错误：\n' + window.__errs.join('\n');
+});
+window.__ready = false;
+setTimeout(() => { if (!window.__ready && window.__errs.length === 0) {
+  const f = document.getElementById('fatal');
+  f.style.display = 'block';
+  f.style.background = '#4a3200'; f.style.borderColor = '#ffc857'; f.style.color = '#ffe9b0';
+  f.textContent = 'three.js 未能加载（3 秒内未完成初始化）。可能是网络/WebGL 问题。';
+}}, 3000);
+</script>
+
+
+<div class="hud" id="left">
+  <h1>Piper 姿态相关工作空间</h1>
+  <p class="sub">目标 <code class="mono">(x, 0, 0.21)</code> · 工具帧 <code class="mono">link6</code> · 姿态朝下</p>
+  <h2>目标 x</h2>
+  <input id="xSlider" type="range" min="0.20" max="0.55" step="0.005" value="0.30">
+  <div class="row"><span>x = <b id="xVal" class="acc mono">0.300</b> m</span><span id="status" class="tag ok">可达</span></div>
+  <div class="ctrls">
+    <button id="play" class="on">▶ 播放扫描</button>
+    <button id="reset">重置视角</button>
+    <button id="toggleZones" class="on">边界</button>
+    <button id="toggleGrid" class="on">网格</button>
+    <button id="toggleLabels" class="on">标注</button>
+  </div>
+  <h2>求解结果</h2>
+  <div class="row"><span>位置误差</span><b id="perr" class="ok mono">0.0000 m</b></div>
+  <div class="row"><span>旋转误差</span><b id="rerr" class="mono">0.0000 rad</b></div>
+  <div class="row"><span>link6 实际位置</span><b id="pos" class="mono bad">—</b></div>
+  <div class="row"><span>目标位置</span><b id="goalPos" class="mono">—</b></div>
+  <div class="legend">
+    <span><i style="background:#3ddc97"></i>可达</span>
+    <span><i style="background:#ff6b6b"></i>joint5 饱和</span>
+    <span><i style="background:#ffc857"></i>x≈0.395 边界</span>
+  </div>
+  <div class="legend" style="margin-top:4px">
+    <span><i style="background:#ff5a5a"></i>X 前</span>
+    <span><i style="background:#4ade80"></i>Y 左</span>
+    <span><i style="background:#5aa9ff"></i>Z 上</span>
+  </div>
+</div>
+
+<div class="hud" id="right">
+  <h2>关节角 / 限位</h2>
+  <div id="joints"></div>
+  <h2>为什么卡住</h2>
+  <p class="sub" id="explain">拖动或播放：<b>joint5</b> 随 x 增大而上升，到 <b>1.22 rad</b> 触顶后不再增长。腕部被锁死，末端无法继续前伸，红色虚线就是补不回来的位置误差。</p>
+  <p class="sub" style="margin-top:8px;color:#7d8aa3">鼠标左键旋转 · 滚轮缩放 · 右键平移</p>
+</div>
+
+<div class="hud" id="bottom">
+  <div class="row" style="font-size:12px;color:var(--muted)">
+    <span id="caption">3D 机械臂由 <b class="acc">piper_description.urdf</b> 真实关节链驱动 · 关节角来自 curobo_py IK 实测</span>
+    <span id="clock" class="mono">x=0.300</span>
+  </div>
+  <input id="timeSlider" type="range" min="0" max="100" step="0.1" value="28.6">
+</div>
+
+<div id="tip"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from './vendor/CSS2DRenderer.js';
+
+/* ============================================================
+   真实 URDF 关节链（piper_description.urdf, base_link → link6）
+   joint: xyz + rpy + 绕局部 Z 轴旋转 q
+   ============================================================ */
+const JOINTS = [
+  { name:'joint1', xyz:[ 0,        0,       0.123   ], rpy:[ 0,          0,          -1.5708 ] },
+  { name:'joint2', xyz:[ 0,        0,       0       ], rpy:[ 1.5708,     0,          -1.5708 ] },
+  { name:'joint3', xyz:[ 0.28358,  0.028726,0      ], rpy:[ 0,          0,           0.10095] },
+  { name:'joint4', xyz:[-0.24221,  0.068514,0      ], rpy:[-1.5708,     0,           1.3826 ] },
+  { name:'joint5', xyz:[ 0,        0,       0       ], rpy:[ 1.5708,     0,           0      ] },
+  { name:'joint6', xyz:[ 0,        0.091,   0.0014165],rpy:[-1.5708,    -3.1415926,   0      ] },
+];
+const LIMITS = [2.618, 3.140, 2.697, 1.832, 1.220, 3.140];
+
+/* URDF (x,y,z) → three.js (x, z, -y) */
+const CONV = new THREE.Matrix4().makeRotationX(-Math.PI/2);
+
+/** FK：返回 link1..link6 各坐标系（three.js 空间） */
+function fkFrames(q){
+  let T = new THREE.Matrix4();
+  const out = [];
+  for (let i=0;i<JOINTS.length;i++){
+    const j = JOINTS[i];
+    const off = new THREE.Matrix4().makeRotationFromEuler(
+      new THREE.Euler(j.rpy[0], j.rpy[1], j.rpy[2], 'ZYX'));
+    off.setPosition(j.xyz[0], j.xyz[1], j.xyz[2]);
+    T = T.clone().multiply(off).multiply(new THREE.Matrix4().makeRotationZ(q[i]));
+    out.push(CONV.clone().multiply(T));
+  }
+  return out;
+}
+
+/* ============================================================
+   IK 扫描实测数据 [x, perr, rerr, q1..q6]
+   curobo_py.Robot.solve_ik, seed = PIPER_HOME, z=0.21, y=0
+   ============================================================ */
+const SCAN = [
+[0.20,0.00000,0.00000,-0.007,1.370,-0.762,0.000,1.050,1.564],
+[0.21,0.00000,0.00000,-0.007,1.406,-0.795,0.000,1.047,1.564],
+[0.22,0.00000,0.00000,-0.006,1.442,-0.829,0.000,1.045,1.564],
+[0.23,0.00000,0.00000,-0.006,1.477,-0.864,0.000,1.044,1.565],
+[0.24,0.00000,0.00000,-0.006,1.512,-0.899,0.000,1.045,1.565],
+[0.25,0.00000,0.00000,-0.006,1.546,-0.936,0.000,1.048,1.565],
+[0.26,0.00000,0.00000,-0.005,1.580,-0.974,0.000,1.052,1.565],
+[0.27,0.00000,0.00000,-0.005,1.614,-1.012,0.000,1.057,1.566],
+[0.28,0.00000,0.00000,-0.005,1.647,-1.052,0.000,1.064,1.566],
+[0.29,0.00000,0.00000,-0.005,1.680,-1.093,0.000,1.071,1.566],
+[0.30,0.00000,0.00000,-0.005,1.712,-1.135,0.000,1.080,1.566],
+[0.31,0.00000,0.00000,-0.005,1.745,-1.178,0.000,1.091,1.566],
+[0.32,0.00000,0.00000,-0.004,1.778,-1.222,0.000,1.102,1.566],
+[0.33,0.00000,0.00000,-0.004,1.810,-1.267,0.000,1.115,1.567],
+[0.34,0.00000,0.00000,-0.004,1.843,-1.314,0.000,1.129,1.567],
+[0.35,0.00000,0.00000,-0.004,1.876,-1.362,0.000,1.144,1.567],
+[0.36,0.00000,0.00000,-0.004,1.909,-1.412,0.000,1.160,1.567],
+[0.37,0.00000,0.00000,-0.004,1.943,-1.463,0.000,1.178,1.567],
+[0.38,0.00000,0.00000,-0.004,1.977,-1.516,0.000,1.197,1.567],
+[0.39,0.00000,0.00000,-0.004,2.012,-1.572,0.000,1.218,1.567],
+[0.40,0.00443,0.00172,-0.004,2.042,-1.605,0.000,1.219,1.567],
+[0.41,0.00394,0.04342,-0.003,2.084,-1.690,0.000,1.220,1.567],
+[0.42,0.00627,0.06917,-0.003,2.122,-1.753,0.000,1.220,1.567],
+[0.43,0.00880,0.09713,-0.003,2.161,-1.820,0.000,1.220,1.567],
+[0.44,0.01156,0.12763,-0.003,2.202,-1.892,0.000,1.220,1.568],
+[0.45,0.01459,0.16119,-0.003,2.245,-1.969,0.000,1.220,1.568],
+[0.46,0.01796,0.19858,-0.003,2.291,-2.052,0.000,1.220,1.568],
+[0.47,0.02178,0.24096,-0.003,2.342,-2.145,0.000,1.220,1.568],
+[0.48,0.02621,0.29039,-0.003,2.398,-2.251,0.000,1.220,1.568],
+[0.49,0.03162,0.35103,-0.003,2.464,-2.379,0.000,1.220,1.568],
+[0.50,0.03889,0.43414,-0.003,2.551,-2.550,0.000,1.220,1.568],
+[0.51,0.04482,0.46373,-0.003,2.667,-2.697,0.000,1.220,1.568],
+[0.52,0.04593,0.43407,-0.003,2.697,-2.697,0.000,1.220,1.568],
+[0.53,0.04392,0.42370,-0.003,2.708,-2.697,0.000,1.220,1.568],
+[0.54,0.04308,0.41618,-0.003,2.716,-2.697,0.000,1.220,1.568],
+[0.55,0.04402,0.40996,-0.003,2.722,-2.697,0.000,1.220,1.568],
+];
+const BOUNDARY = 0.395;
+const GOAL_Z = 0.21, GOAL_Y = 0.0;
+
+function sample(x){
+  let i = 0;
+  while (i < SCAN.length-1 && SCAN[i+1][0] < x) i++;
+  const a = SCAN[i], b = SCAN[Math.min(i+1, SCAN.length-1)];
+  const t = (b[0]===a[0]) ? 0 : (x-a[0])/(b[0]-a[0]);
+  const out = a.map((v,k)=>v+(b[k]-v)*t);
+  out[0] = x;
+  return out;
+}
+
+/* ============================================================
+   场景
+   ============================================================ */
+const app = document.getElementById('app');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0e1320);
+
+const camera = new THREE.PerspectiveCamera(42, innerWidth/innerHeight, 0.01, 50);
+const HOME_CAM = new THREE.Vector3(0.78, 0.60, 1.05);
+const HOME_TGT = new THREE.Vector3(0.26, 0.24, 0);
+camera.position.copy(HOME_CAM);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+app.appendChild(renderer.domElement);
+
+/* CSS2D 标签层（HTML 文字，清晰不模糊） */
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.setSize(innerWidth, innerHeight);
+labelRenderer.domElement.id = 'labels';
+app.appendChild(labelRenderer.domElement);
+
+function cssLabel(cls, html){
+  const el = document.createElement('div');
+  el.className = cls;
+  el.innerHTML = html;
+  return new CSS2DObject(el);
+}
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(HOME_TGT);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 0.35;
+controls.maxDistance = 2.4;
+controls.maxPolarAngle = Math.PI * 0.58;
+
+// 灯光
+scene.add(new THREE.HemisphereLight(0xbcd4ff, 0x1a2133, 1.1));
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+keyLight.position.set(0.7, 1.3, 1.0);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024,1024);
+keyLight.shadow.camera.near = 0.1;
+keyLight.shadow.camera.far  = 3;
+Object.assign(keyLight.shadow.camera, {left:-0.7, right:0.7, top:0.7, bottom:-0.7});
+keyLight.shadow.camera.updateProjectionMatrix();
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x5aa9ff, 1.0);
+rimLight.position.set(-0.8, 0.5, -0.6);
+scene.add(rimLight);
+
+/* 桌面（pour 示例：TABLE_POSE z=-0.05，dims 0.6×0.6×0.10 → 上表面 y=0） */
+const table = new THREE.Mesh(
+  new THREE.BoxGeometry(0.60, 0.10, 0.60),
+  new THREE.MeshStandardMaterial({color:0x33405e, roughness:0.8, metalness:0.08})
+);
+table.position.set(0.35, -0.05, 0);
+table.receiveShadow = true;
+scene.add(table);
+
+/* 机器人安装座：base_link 在桌面左边缘外，补一块支撑板让它落地 */
+const mount = new THREE.Mesh(
+  new THREE.BoxGeometry(0.22, 0.10, 0.22),
+  new THREE.MeshStandardMaterial({color:0x2c3a52, roughness:0.8, metalness:0.1})
+);
+mount.position.set(0, -0.05, 0);
+mount.castShadow = true;
+mount.receiveShadow = true;
+scene.add(mount);
+
+const tableEdge = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(0.60, 0.10, 0.60)),
+  new THREE.LineBasicMaterial({color:0x5a6d94, transparent:true, opacity:0.55})
+);
+tableEdge.position.set(0.35, -0.05, 0);
+scene.add(tableEdge);
+
+/* 地面网格（放在桌面下方，避免与板面共面闪烁） */
+const gridGroup = new THREE.Group();
+const grid = new THREE.GridHelper(1.8, 36, 0x2b3752, 0x1b2437);
+grid.position.set(0.35, -0.102, 0);
+grid.material.transparent = true;
+grid.material.opacity = 0.85;
+gridGroup.add(grid);
+scene.add(gridGroup);
+
+/* 可达 / 饱和 区域 + 垂直边界墙 */
+const zoneGroup = new THREE.Group();
+scene.add(zoneGroup);
+
+function groundZone(x0, x1, color, op){
+  const g = new THREE.Mesh(
+    new THREE.PlaneGeometry(x1-x0, 0.62),
+    new THREE.MeshBasicMaterial({color, transparent:true, opacity:op,
+      side:THREE.DoubleSide, depthWrite:false})
+  );
+  g.rotation.x = -Math.PI/2;
+  g.position.set((x0+x1)/2, 0.003, 0);
+  zoneGroup.add(g);
+}
+groundZone(0.05, BOUNDARY, 0x3ddc97, 0.10);
+groundZone(BOUNDARY, 0.62, 0xff6b6b, 0.10);
+
+// 垂直边界墙（x = 0.395，高度 0..0.38）
+const wall = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.62, 0.38),
+  new THREE.MeshBasicMaterial({color:0xffc857, transparent:true, opacity:0.08,
+    side:THREE.DoubleSide, depthWrite:false})
+);
+wall.rotation.y = Math.PI/2;
+wall.position.set(BOUNDARY, 0.19, 0);
+zoneGroup.add(wall);
+
+const wallEdge = new THREE.Line(
+  new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(BOUNDARY,0,-0.31),
+    new THREE.Vector3(BOUNDARY,0.38,-0.31),
+    new THREE.Vector3(BOUNDARY,0.38, 0.31),
+    new THREE.Vector3(BOUNDARY,0, 0.31)
+  ]),
+  new THREE.LineBasicMaterial({color:0xffc857, transparent:true, opacity:0.7})
+);
+zoneGroup.add(wallEdge);
+
+// 边界虚线（地面）
+const boundaryLine = new THREE.Line(
+  new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(BOUNDARY,0.004,-0.31),
+    new THREE.Vector3(BOUNDARY,0.004, 0.31)
+  ]),
+  new THREE.LineDashedMaterial({color:0xffc857, dashSize:0.02, gapSize:0.015})
+);
+boundaryLine.computeLineDistances();
+zoneGroup.add(boundaryLine);
+
+/* ============================================================
+   机械臂（真实 URDF 尺寸）
+   ============================================================ */
+const robot = new THREE.Group();
+scene.add(robot);
+
+const MAT = {
+  base:  new THREE.MeshStandardMaterial({color:0x38445f, roughness:0.55, metalness:0.35}),
+  link:  new THREE.MeshStandardMaterial({color:0xdfe6f5, roughness:0.32, metalness:0.45}),
+  joint: new THREE.MeshStandardMaterial({color:0x6d7f9f, roughness:0.30, metalness:0.55}),
+  sat:   new THREE.MeshStandardMaterial({color:0xffc857, roughness:0.30, metalness:0.45,
+                                         emissive:0x4a3200, emissiveIntensity:0.6}),
+  grip:  new THREE.MeshStandardMaterial({color:0x2a3348, roughness:0.6, metalness:0.2}),
+  tool:  new THREE.MeshStandardMaterial({color:0x5aa9ff, roughness:0.2, metalness:0.6}),
+};
+
+function addMesh(geo, mat, parent=robot){
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = true; m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+function cylinderBetween(a, b, radius, mat){
+  const dir = new THREE.Vector3().subVectors(b,a);
+  const len = dir.length();
+  const geo = new THREE.CylinderGeometry(radius, radius*1.08, len, 16);
+  const m = addMesh(geo, mat);
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.normalize());
+  return m;
+}
+
+const linkMeshes = [];   // 4 根物理连杆
+const jointMeshes = [];  // 关节球
+for (let i=0;i<6;i++) jointMeshes.push(addMesh(new THREE.SphereGeometry(0.019,18,14), MAT.joint));
+
+// 底座（base_link 柱体 + 法兰）
+const baseFoot = addMesh(new THREE.CylinderGeometry(0.062,0.070,0.026,24), MAT.base);
+baseFoot.position.set(0,0.013,0);
+const baseNeck = addMesh(new THREE.CylinderGeometry(0.046,0.056,0.090,24), MAT.base);
+baseNeck.position.set(0,0.070,0);
+
+// 夹爪：link6 局部 +Z 方向伸出，两指沿局部 ±Y
+const gripGroup = new THREE.Group(); robot.add(gripGroup);
+const gripBody = new THREE.Mesh(new THREE.BoxGeometry(0.052,0.056,0.085), MAT.grip);
+gripBody.castShadow = true;
+gripBody.position.set(0,0,0.048);
+gripGroup.add(gripBody);
+const fingerL = new THREE.Mesh(new THREE.BoxGeometry(0.014,0.010,0.058), MAT.grip);
+fingerL.position.set(0,-0.024,0.117); gripBody.material = MAT.grip;
+fingerL.castShadow = true; gripGroup.add(fingerL);
+const fingerR = fingerL.clone(); fingerR.position.y = 0.024; gripGroup.add(fingerR);
+addMesh(new THREE.SphereGeometry(0.008,12,10), MAT.tool, gripGroup).position.set(0,0,0.0);
+
+/* 目标标记 */
+const targetOk = new THREE.Mesh(new THREE.SphereGeometry(0.013,18,14),
+  new THREE.MeshBasicMaterial({color:0x3ddc97}));
+const targetBad = new THREE.Mesh(new THREE.SphereGeometry(0.013,18,14),
+  new THREE.MeshBasicMaterial({color:0xff6b6b}));
+scene.add(targetOk, targetBad);
+
+const goalRing = new THREE.Mesh(new THREE.TorusGeometry(0.026,0.0022,10,32),
+  new THREE.MeshBasicMaterial({color:0xffc857, transparent:true, opacity:0.85}));
+goalRing.rotation.x = Math.PI/2;
+scene.add(goalRing);
+
+/* 误差虚线 */
+const errGeo = new THREE.BufferGeometry().setAttribute('position',
+  new THREE.BufferAttribute(new Float32Array(6), 3));
+const errLine = new THREE.Line(errGeo,
+  new THREE.LineDashedMaterial({color:0xff6b6b, dashSize:0.012, gapSize:0.009, linewidth:1}));
+scene.add(errLine);
+
+/* 目标位置竖直参考线（从桌面到目标高度） */
+const dropLine = new THREE.Line(
+  new THREE.BufferGeometry().setAttribute('position',
+    new THREE.BufferAttribute(new Float32Array(6), 3)),
+  new THREE.LineDashedMaterial({color:0x3ddc97, dashSize:0.015, gapSize:0.012, transparent:true, opacity:0.55})
+);
+scene.add(dropLine);
+
+/* 文字标签：贴平在桌面上的区域标题 */
+/** 平铺在桌面上的文字（从上方相机看清晰） */
+function makeFlatLabel(text, color, x, z, width=0.17){
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.font = 'bold 46px -apple-system, "PingFang SC", sans-serif';
+  ctx.fillStyle = color; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(text, 256, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = 8;
+  const p = new THREE.Mesh(
+    new THREE.PlaneGeometry(width, width/4),
+    new THREE.MeshBasicMaterial({map:tex, transparent:true, depthWrite:false})
+  );
+  p.rotation.x = -Math.PI/2;
+  p.position.set(x, 0.008, z);
+  return p;
+}
+
+const labOk  = makeFlatLabel('可达区','#3ddc97', 0.17, 0.24, 0.17);
+const labBad = makeFlatLabel('joint5 饱和区','#ff6b6b', 0.50, 0.24, 0.24);
+zoneGroup.add(labOk, labBad);
+
+/* ============================================================
+   坐标轴 + 方向标注
+   世界系（URDF / MuJoCo）：X 朝前、Y 朝左、Z 朝上
+   three.js 映射：(x, y, z) → (x, z, -y)
+   ============================================================ */
+const COLOR_X = 0xff5a5a, COLOR_Y = 0x4ade80, COLOR_Z = 0x5aa9ff;
+
+/** 在局部坐标系里沿 dir 造一支箭头（箭杆 + 箭头锥） */
+function localArrow(dir, len, color){
+  const g = new THREE.Group();
+  const d = dir.clone().normalize();
+  const shaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.0024, 0.0024, len*0.78, 8),
+    new THREE.MeshBasicMaterial({color}));
+  shaft.position.copy(d.clone().multiplyScalar(len*0.40));
+  shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), d);
+  g.add(shaft);
+  const head = new THREE.Mesh(
+    new THREE.ConeGeometry(0.0062, len*0.22, 10),
+    new THREE.MeshBasicMaterial({color}));
+  head.position.copy(d.clone().multiplyScalar(len*0.89));
+  head.quaternion.copy(shaft.quaternion);
+  g.add(head);
+  return g;
+}
+
+const labelsGroup = new THREE.Group();
+scene.add(labelsGroup);
+
+/* —— 世界坐标轴（基座坐标系；抬高到肩部上方，避免被底座遮挡） —— */
+const AX_LEN = 0.135;
+const axisTriad = new THREE.Group();
+axisTriad.position.set(0, 0.132, 0);
+labelsGroup.add(axisTriad);
+axisTriad.add(localArrow(new THREE.Vector3( 1, 0, 0), AX_LEN, COLOR_X));
+axisTriad.add(localArrow(new THREE.Vector3( 0, 0,-1), AX_LEN, COLOR_Y)); // 世界 +Y = three −Z
+axisTriad.add(localArrow(new THREE.Vector3( 0, 1, 0), AX_LEN, COLOR_Z)); // 世界 +Z = three +Y
+
+function axisTag(text, color, pos){
+  const l = cssLabel('albl', text);
+  l.element.style.color = color;
+  l.position.copy(pos);
+  axisTriad.add(l);
+  return l;
+}
+axisTag('X 前',  '#ff8080', new THREE.Vector3( AX_LEN*1.34, -0.02, 0));
+axisTag('Y 左',  '#7ee9a3', new THREE.Vector3( 0, 0, -AX_LEN*1.34));
+axisTag('Z 上',  '#8cc6ff', new THREE.Vector3( 0, AX_LEN*1.34, 0));
+
+/* —— 关节名称 + 实时角度标注（跟随关节位置） —— */
+const JOINT_TAGS = ['j1','j2','j3','j4','j5','j6'];
+/* j1/j2 与 j4/j5 在 URDF 里是同一点，标注偏移错开避免叠字 */
+const JOINT_OFFSETS = [
+  new THREE.Vector3(-0.080, -0.005, 0.055), // j1
+  new THREE.Vector3( 0.055,  0.060, 0.055), // j2
+  new THREE.Vector3(-0.090,  0.020, 0.045), // j3
+  new THREE.Vector3(-0.075,  0.050, 0.045), // j4
+  new THREE.Vector3( 0.080,  0.010, 0.045), // j5
+  new THREE.Vector3( 0.010,  0.075, 0.045), // j6
+];
+const jointTagObjs = [], jointTagNodes = [];
+JOINT_TAGS.forEach(name => {
+  const el = document.createElement('div');
+  el.className = 'jlbl';
+  el.innerHTML = `<b>${name}</b><span>0.000</span><i>rad</i>`;
+  const o = new CSS2DObject(el);
+  labelsGroup.add(o);
+  jointTagObjs.push(o);
+  jointTagNodes.push({ el, val: el.querySelector('span') });
+});
+
+/* —— 工具坐标系（跟随 link6，夹爪沿本地 +Z 伸出） —— */
+const toolFrameGroup = new THREE.Group();
+labelsGroup.add(toolFrameGroup);
+toolFrameGroup.add(localArrow(new THREE.Vector3(1,0,0), 0.050, COLOR_X));
+toolFrameGroup.add(localArrow(new THREE.Vector3(0,1,0), 0.050, COLOR_Y));
+
+/* +Z 箭头放在夹爪侧面，避免整支被夹爪几何体挡住 */
+const toolZArrow = new THREE.Group();
+toolZArrow.position.set(0.048, 0, 0.012);
+toolZArrow.add(localArrow(new THREE.Vector3(0,0,1), 0.090, COLOR_Z));
+toolFrameGroup.add(toolZArrow);
+
+const toolZTag = cssLabel('tlbl', 'tool +Z ↓ 夹爪朝向');
+toolZTag.position.set(0.108, 0, 0.070);
+toolFrameGroup.add(toolZTag);
+
+/* ============================================================
+   HUD
+   ============================================================ */
+const $ = id => document.getElementById(id);
+const xSlider = $('xSlider'), timeSlider = $('timeSlider'), playBtn = $('play');
+let playing = true, phase = 0.286;   // 起始 x=0.30
+
+const JOINT_LABELS = ['j1 底座','j2 大臂','j3 小臂','j4','j5 腕','j6'];
+const jointRows = [];
+for (let i=0;i<6;i++){
+  $('joints').insertAdjacentHTML('beforeend',
+    `<div style="margin-top:${i?7:0}px">
+       <div class="row" style="font-size:11px;padding:0"><span>${JOINT_LABELS[i]}</span>
+         <b id="jv${i}" class="mono">0.000</b></div>
+       <div class="bar"><i id="jb${i}"></i></div>
+     </div>`);
+  jointRows.push({ v:$('jv'+i), b:$('jb'+i) });
+}
+
+function pad(v, n=4){ return (v>=0?' ':'') + v.toFixed(n); }
+
+function update(x){
+  const d = sample(x);
+  const q = d.slice(3,9);
+
+  const frames = fkFrames(q);
+  const p = frames.map(f => new THREE.Vector3().setFromMatrixPosition(f));
+
+  // 底座柱延伸到 joint1 高度
+  baseNeck.scale.y = Math.max(p[0].y, 0.001) / 0.090;
+  baseNeck.position.y = p[0].y * 0.5;
+
+  // 物理连杆：joint1→joint3（大臂）、joint3→joint4（小臂）、joint4→joint6（腕）
+  const segments = [
+    { a:p[1], b:p[2], mat:MAT.link },   // 大臂
+    { a:p[2], b:p[3], mat:MAT.link },   // 小臂
+    { a:p[3], b:p[5], mat:MAT.grip },   // 腕部
+  ];
+  while (linkMeshes.length < segments.length){
+    linkMeshes.push(cylinderBetween(
+      new THREE.Vector3(), new THREE.Vector3(0,1,0), 0.016, MAT.link));
+  }
+  segments.forEach((s, i) => {
+    const m = linkMeshes[i];
+    const dir = new THREE.Vector3().subVectors(s.b, s.a);
+    const len = Math.max(dir.length(), 0.001);
+    m.position.copy(s.a).add(s.b).multiplyScalar(0.5);
+    m.scale.set(1, len, 1);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.clone().normalize());
+    // joint5 饱和时腕部变黄
+    m.material = (i === 2 && q[4] >= LIMITS[4] - 0.003) ? MAT.sat : s.mat;
+  });
+
+  // 关节球（j1..j6；URDF 中 j1/j2、j4/j5 共用旋转点，球体重叠）
+  for (let i=0;i<6;i++) jointMeshes[i].position.copy(p[i]);
+
+  // 关节标注：位置跟随关节，数值实时更新
+  for (let i=0;i<6;i++){
+    jointTagObjs[i].position.copy(p[i]).add(JOINT_OFFSETS[i]);
+    jointTagNodes[i].val.textContent = q[i].toFixed(3);
+    const sat  = Math.abs(q[i]) >= LIMITS[i] - 0.003;
+    const warn = Math.abs(q[i]) >= LIMITS[i] - 0.06;
+    jointTagNodes[i].el.className = 'jlbl' + (sat ? ' sat' : (warn ? ' warn' : ''));
+  }
+
+  // 工具坐标系跟随 link6 姿态
+  toolFrameGroup.position.copy(p[5]);
+  toolFrameGroup.quaternion.setFromRotationMatrix(frames[5]);
+
+  // 夹爪跟随 link6 姿态
+  gripGroup.position.copy(p[5]);
+  gripGroup.quaternion.setFromRotationMatrix(frames[5]);
+
+  // 目标与标记
+  const goal = new THREE.Vector3(x, GOAL_Z, -GOAL_Y);
+  const ok = d[1] < 0.002;
+  targetOk.visible = ok; targetBad.visible = !ok;
+  targetOk.position.copy(goal);
+  targetBad.position.copy(goal);
+
+  goalRing.position.copy(goal);
+
+  // 误差虚线：link6 实际 → 目标
+  const arr = errLine.geometry.attributes.position;
+  arr.setXYZ(0, p[5].x, p[5].y, p[5].z);
+  arr.setXYZ(1, goal.x, goal.y, goal.z);
+  arr.needsUpdate = true;
+  errLine.geometry.computeBoundingSphere();
+  errLine.computeLineDistances();
+  errLine.visible = d[1] > 0.0005;
+
+  const dArr = dropLine.geometry.attributes.position;
+  dArr.setXYZ(0, x, 0, -GOAL_Y);
+  dArr.setXYZ(1, x, GOAL_Z, -GOAL_Y);
+  dArr.needsUpdate = true;
+  dropLine.computeLineDistances();
+
+  // HUD 数值
+  $('xVal').textContent = x.toFixed(3);
+  const st = $('status');
+  const state = ok ? '可达' : (d[1] < 0.012 ? '临界' : '不可达');
+  st.textContent = state;
+  st.className = 'tag ' + (ok ? 'ok' : (d[1] < 0.012 ? 'warn' : 'bad'));
+  $('perr').textContent = d[1].toFixed(4) + ' m';
+  $('perr').className = 'mono ' + (ok ? 'ok' : (d[1] < 0.012 ? 'warn' : 'bad'));
+  $('rerr').textContent = d[2].toFixed(4) + ' rad';
+  $('pos').textContent = `[${p[5].x.toFixed(3)}, ${(-p[5].z).toFixed(3)}, ${p[5].y.toFixed(3)}]`;
+  $('pos').className = 'mono ' + (ok ? 'ok' : 'bad');
+  $('goalPos').textContent = `[${x.toFixed(3)}, ${GOAL_Y.toFixed(3)}, ${GOAL_Z.toFixed(3)}]`;
+  $('clock').textContent = `x=${x.toFixed(3)}  ·  ${state}`;
+
+  for (let i=0;i<6;i++){
+    const v = q[i], lim = LIMITS[i];
+    jointRows[i].v.textContent = v.toFixed(3);
+    const pct = Math.min(100, 100*Math.abs(v)/lim);
+    jointRows[i].b.style.width = pct.toFixed(1) + '%';
+    const gu = Math.abs(v) >= lim - 0.003;
+    const warn = Math.abs(v) >= lim - 0.06;
+    jointRows[i].b.style.background = gu ? '#ff6b6b' : (warn ? '#ffc857' : '#5aa9ff');
+    jointRows[i].v.className = 'mono ' + (gu ? 'bad' : (warn ? 'warn' : ''));
+  }
+
+  const tip = $('tip');
+  if (!ok){
+    tip.textContent = `x=${x.toFixed(3)} m → joint5 饱和于 1.22 rad，link6 差目标 ${(d[1]*100).toFixed(1)} cm`;
+    tip.classList.add('show');
+  } else tip.classList.remove('show');
+}
+
+/* ============================================================
+   交互
+   ============================================================ */
+function setPlaying(v){
+  playing = v;
+  playBtn.textContent = v ? '⏸ 暂停' : '▶ 播放扫描';
+  playBtn.classList.toggle('on', v);
+}
+xSlider.addEventListener('input', () => {
+  setPlaying(false);
+  phase = (+xSlider.value - 0.20) / 0.35;
+  update(+xSlider.value);
+});
+timeSlider.addEventListener('input', () => {
+  setPlaying(false);
+  phase = +timeSlider.value / 100;
+  const x = 0.20 + phase * 0.35;
+  xSlider.value = x;
+  update(x);
+});
+playBtn.addEventListener('click', () => setPlaying(!playing));
+$('reset').onclick = () => {
+  camera.position.copy(HOME_CAM);
+  controls.target.copy(HOME_TGT);
+};
+$('toggleZones').onclick = () => {
+  zoneGroup.visible = !zoneGroup.visible;
+  goalRing.visible = zoneGroup.visible;
+  $('toggleZones').classList.toggle('on', zoneGroup.visible);
+};
+$('toggleGrid').onclick = () => {
+  gridGroup.visible = !gridGroup.visible;
+  $('toggleGrid').classList.toggle('on', gridGroup.visible);
+};
+let showLabels = true;
+$('toggleLabels').onclick = () => {
+  showLabels = !showLabels;
+  labelsGroup.visible = showLabels;
+  labelRenderer.domElement.style.display = showLabels ? '' : 'none';
+  $('toggleLabels').classList.toggle('on', showLabels);
+};
+
+/* ============================================================
+   主循环
+   ============================================================ */
+let last = performance.now();
+function animate(now){
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  if (playing){
+    phase += dt / 8.0;              // 8 秒扫一遍
+    if (phase > 1) phase = 0;
+    const x = 0.20 + phase * 0.35;
+    xSlider.value = x;
+    timeSlider.value = (phase * 100);
+    update(x);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+  labelRenderer.render(scene, camera);
+}
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  labelRenderer.setSize(innerWidth, innerHeight);
+});
+
+setPlaying(true);
+update(0.30);
+requestAnimationFrame(animate);
+
+/* 支持 ?x=0.50&static=1 直接定位（便于截图/讲解） */
+{
+  const params = new URLSearchParams(location.search);
+  if (params.has('x')){
+    const xv = Math.min(0.55, Math.max(0.20, parseFloat(params.get('x')) || 0.30));
+    xSlider.value = xv;
+    timeSlider.value = ((xv - 0.20) / 0.35) * 100;
+    if (params.has('static')) setPlaying(false);
+    update(xv);
+    phase = (xv - 0.20) / 0.35;
+  } else if (params.has('static')) {
+    setPlaying(false);
+  }
+}
+
+window.__ready = true;
+
+</script>
+</body>
+</html>

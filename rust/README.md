@@ -4,6 +4,12 @@ This directory contains the Rust port of cuRobo. The shipped examples use only R
 
 The examples read the committed fixture artifact at `fixtures/artifacts/franka`. The artifact index is checked, its eight manifests are schema validated, and every tensor used by an example is checksum verified before it is decoded. The fixture contains no CUDA kernels and is for contract tests and examples, not for deployment.
 
+The detailed architecture document — layering, every crate's public surface, the
+request-to-trajectory call chain, the artifact and backend contracts, and the
+validation matrix — is [`RUST_ARCHITECTURE.md`](RUST_ARCHITECTURE.md). A worked,
+function-by-function trace of one planning request is
+[`RUST_PLANNING_WALKTHROUGH.md`](RUST_PLANNING_WALKTHROUGH.md).
+
 ## Build and run
 
 Use Rust 1.95 or newer. Run the commands from this `rust/` directory:

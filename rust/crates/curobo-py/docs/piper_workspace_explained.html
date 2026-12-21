@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>为什么 Piper 够不到 x = 0.50 — 姿态相关工作空间可视化</title>
+<style>
+  :root {
+    --bg: #0e1320;
+    --panel: #161d2e;
+    --panel2: #1d2639;
+    --ink: #e8edf6;
+    --muted: #9aa8c0;
+    --line: #2b3752;
+    --ok: #3ddc97;
+    --warn: #ffc857;
+    --bad: #ff6b6b;
+    --accent: #5aa9ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 24px 80px; }
+  h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: .2px; }
+  h2 { font-size: 20px; margin: 36px 0 12px; padding-left: 10px; border-left: 3px solid var(--accent); }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+          padding: 18px 20px; margin: 14px 0; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  figure { margin: 0; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; text-align: center; }
+  svg { width: 100%; height: auto; display: block; }
+  .tag { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+         font-weight: 600; }
+  .tag.ok { background: rgba(61,220,151,.15); color: var(--ok); }
+  .tag.warn { background: rgba(255,200,87,.15); color: var(--warn); }
+  .tag.bad { background: rgba(255,107,107,.15); color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  code { background: var(--panel2); padding: 1px 6px; border-radius: 5px; font-size: 13px; }
+  .callout { border-left: 4px solid var(--warn); background: rgba(255,200,87,.08);
+             padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0; }
+  .callout.bad { border-left-color: var(--bad); background: rgba(255,107,107,.08); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  ol li { margin: 8px 0; }
+  .small { font-size: 13px; color: var(--muted); }
+  .formula { background: var(--panel2); border-radius: 8px; padding: 10px 14px;
+             font-family: ui-monospace, monospace; color: #cfe0ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>为什么 Piper 够不到 <code>x = 0.50 m</code>？</h1>
+  <p class="sub">倒水示例 <code>mujoco_pour.py</code> 的 IK 在 <code>approach_kettle</code> 阶段失败（位置误差 0.063 m）· 原因：姿态相关的关节限位边界</p>
+
+  <div class="card">
+    <b>一句话结论</b>
+    <p>目标 <code>(0.50, 0, 0.21)</code> 配 <code>KETTLE_GRASP</code>（工具朝下）不是"绝对够不到"，而是<b>在保持朝下姿态的前提下够不到</b>。扫描表明可达边界在 <code>x ≈ 0.39–0.40 m</code>：越过边界后 <code>joint5</code> 撞上 <code>±1.22 rad</code> 的硬限位并饱和，IK 只能牺牲位置精度来满足姿态，误差随 x 增大而发散。</p>
+    <p class="small">数据来自本仓库 <code>curobo_py.Robot.solve_ik</code> 实测：固定 z = 0.21 m、y = 0，姿态 <code>KETTLE_GRASP</code>，从 PIPER_HOME 作为 seed 沿 x = 0.20 → 0.55 逐点求解。</p>
+  </div>
+
+  <h2>① 关节限位：joint5 是瓶颈</h2>
+  <div class="card">
+    <p>URDF 中六个关节的限位：</p>
+    <table>
+      <tr><th>关节</th><th>下限 (rad)</th><th>上限 (rad)</th><th>扫描中 x=0.40 时的值</th></tr>
+      <tr><td>joint1</td><td>−2.618</td><td>2.618</td><td>−0.004</td></tr>
+      <tr><td>joint2</td><td>0</td><td>3.14</td><td>2.042</td></tr>
+      <tr><td>joint3</td><td>−2.697</td><td>0</td><td>−1.605</td></tr>
+      <tr><td>joint4</td><td>−1.832</td><td>1.832</td><td>0.000</td></tr>
+      <tr style="background:rgba(255,107,107,.10)"><td><b>joint5</b></td><td>−1.22</td><td><b>1.22</b></td><td><b>1.219 ← 触顶</b></td></tr>
+      <tr><td>joint6</td><td>−3.14</td><td>3.14</td><td>1.567</td></tr>
+    </table>
+    <div class="callout">joint2 和 joint3 还有余量（2.04 &lt; 3.14，−1.61 &gt; −2.70），但 <b>joint5 已经贴着 1.22 的上限</b>。再往远处伸，joint5 无法继续增大，误差就开始累积。</div>
+  </div>
+
+  <h2>② 扫描曲线：误差从哪里开始发散</h2>
+  <div class="grid">
+    <figure class="card">
+      <svg viewBox="0 0 520 300" role="img" aria-label="IK 位置误差随 x 变化曲线">
+        <rect x="0" y="0" width="520" height="300" fill="#121a2a"/>
+        <!-- grid -->
+        <g stroke="#2b3752" stroke-width="1">
+          <line x1="60" y1="30" x2="60" y2="250"/>
+          <line x1="60" y1="250" x2="500" y2="250"/>
+        </g>
+        <!-- y ticks: error 0..0.05 mapped 250..30 -->
+        <g fill="#9aa8c0" font-size="11" text-anchor="end">
+          <text x="54" y="254">0</text>
+          <text x="54" y="209">0.01</text>
+          <text x="54" y="164">0.02</text>
+          <text x="54" y="119">0.03</text>
+          <text x="54" y="74">0.04</text>
+          <text x="54" y="34">0.05</text>
+        </g>
+        <!-- x ticks: x 0.20..0.55 mapped 60..500 -->
+        <g fill="#9aa8c0" font-size="11" text-anchor="middle">
+          <text x="60" y="268">0.20</text>
+          <text x="151" y="268">0.29</text>
+          <text x="243" y="268">0.38</text>
+          <text x="334" y="268">0.47</text>
+          <text x="500" y="268">0.55</text>
+        </g>
+        <text x="280" y="292" fill="#9aa8c0" font-size="12" text-anchor="middle">目标 x (m)</text>
+        <text x="14" y="145" fill="#9aa8c0" font-size="12" text-anchor="middle" transform="rotate(-90 14 145)">位置误差 (m)</text>
+        <!-- boundary x=0.395 -> px 305 -->
+        <rect x="60" y="30" width="245" height="220" fill="rgba(61,220,151,.06)"/>
+        <rect x="305" y="30" width="195" height="220" fill="rgba(255,107,107,.06)"/>
+        <line x1="305" y1="30" x2="305" y2="250" stroke="#ffc857" stroke-dasharray="5 4"/>
+        <text x="309" y="44" fill="#ffc857" font-size="11">边界 ≈0.395</text>
+        <!-- error polyline: x->px: 60 + (x-0.20)/0.35*440 ; err->py: 250 - err/0.05*220
+             sample points from scan -->
+        <polyline fill="none" stroke="#5aa9ff" stroke-width="2.5" points="
+          60,250 73,250 85,250 98,250 110,250 123,250 135,250 148,250 161,250 173,250
+          186,250 198,250 211,250 223,250 236,250 249,250 261,250 274,250 286,250 299,250
+          311,231 324,233 337,222 349,211 362,199 374,186 387,171 399,154 412,135 425,111
+          437,79 450,53 462,48 475,57 487,60 500,56
+        "/>
+        <!-- markers -->
+        <circle cx="236" cy="250" r="5" fill="#3ddc97"/>
+        <text x="236" y="240" fill="#3ddc97" font-size="11" text-anchor="middle">x=0.34 可达</text>
+        <circle cx="437" cy="79" r="6" fill="#ff6b6b"/>
+        <text x="437" y="69" fill="#ff6b6b" font-size="11" text-anchor="middle">x=0.50 误差 3.9 cm</text>
+      </svg>
+      <figcaption>位置误差曲线：0.39 之前为 0（精确可达），之后随 joint5 饱和单调发散</figcaption>
+    </figure>
+
+    <figure class="card">
+      <svg viewBox="0 0 520 300" role="img" aria-label="joint5 随 x 变化及限位线">
+        <rect x="0" y="0" width="520" height="300" fill="#121a2a"/>
+        <g stroke="#2b3752" stroke-width="1">
+          <line x1="60" y1="30" x2="60" y2="250"/>
+          <line x1="60" y1="250" x2="500" y2="250"/>
+        </g>
+        <g fill="#9aa8c0" font-size="11" text-anchor="end">
+          <text x="54" y="254">0.8</text>
+          <text x="54" y="205">0.9</text>
+          <text x="54" y="155">1.0</text>
+          <text x="54" y="105">1.1</text>
+          <text x="54" y="55">1.2</text>
+        </g>
+        <!-- joint5 limit 1.22 -> y = 250 - (1.22-0.8)/0.4*220 = 19 -> clamp near 30 -->
+        <line x1="60" y1="19" x2="500" y2="19" stroke="#ff6b6b" stroke-dasharray="6 4"/>
+        <text x="496" y="34" fill="#ff6b6b" font-size="11" text-anchor="end">joint5 上限 = 1.22 rad</text>
+        <!-- q5 curve from scan: y = 250 - (q5-0.8)/0.4*220 -->
+        <polyline fill="none" stroke="#5aa9ff" stroke-width="2.5" points="
+          60,113 73,114 87,114 100,113 113,114 127,114 140,114 153,116 167,117 180,118 193,119
+          207,120 220,122 233,124 247,126 260,128 274,130 287,133 301,135 314,138 328,140 341,143
+          355,147 368,150 382,155 395,159 409,160 422,160 436,160 449,160 463,160 476,160 490,160
+        "/>
+        <circle cx="247" cy="126" r="5" fill="#3ddc97"/>
+        <circle cx="395" cy="159" r="5" fill="#ffc857"/>
+        <g fill="#9aa8c0" font-size="11" text-anchor="middle">
+          <text x="60" y="268">0.20</text>
+          <text x="243" y="268">0.38</text>
+          <text x="449" y="268">0.50</text>
+        </g>
+        <text x="280" y="292" fill="#9aa8c0" font-size="12" text-anchor="middle">目标 x (m)</text>
+        <text x="14" y="145" fill="#9aa8c0" font-size="12" text-anchor="middle" transform="rotate(-90 14 145)">joint5 (rad)</text>
+      </svg>
+      <figcaption>joint5 随目标 x 增大而上升，在 x ≈ 0.39 处触及 1.22 rad 后进入饱和（平线）</figcaption>
+    </figure>
+  </div>
+
+  <h2>③ 侧视图：几何上发生了什么</h2>
+  <div class="card">
+    <figure>
+      <svg viewBox="0 0 1040 380" role="img" aria-label="Piper 侧视示意图">
+        <rect x="0" y="0" width="1040" height="380" fill="#121a2a"/>
+        <!-- ground -->
+        <line x1="40" y1="330" x2="1000" y2="330" stroke="#3a4a68"/>
+        <text x="1000" y="348" fill="#9aa8c0" font-size="11" text-anchor="end">桌面 z=0</text>
+        <!-- base -->
+        <rect x="80" y="300" width="60" height="30" fill="#46577a" rx="4"/>
+        <text x="110" y="322" fill="#e8edf6" font-size="11" text-anchor="middle">base</text>
+        <!-- reachable zone -->
+        <rect x="80" y="60" width="470" height="270" fill="rgba(61,220,151,.05)" stroke="rgba(61,220,151,.25)" stroke-dasharray="4 4"/>
+        <text x="300" y="80" fill="#3ddc97" font-size="13" text-anchor="middle">姿态 KETTLE_GRASP 下可达区 (x ≤ 0.39)</text>
+        <!-- far zone -->
+        <rect x="550" y="60" width="450" height="270" fill="rgba(255,107,107,.05)" stroke="rgba(255,107,107,.25)" stroke-dasharray="4 4"/>
+        <text x="775" y="80" fill="#ff6b6b" font-size="13" text-anchor="middle">joint5 饱和区 — 不可达</text>
+        <!-- x axis mapping: 0m -> x=80 ; 0.55m -> x=1000 => 1673 px/m -->
+        <!-- home arm pose: base(110,315) -> elbow1(240,250) -> elbow2(380,180) -> wrist(430,120) -->
+        <path d="M110 315 L240 250 L380 180 L430 120" fill="none" stroke="#5aa9ff" stroke-width="8" stroke-linecap="round"/>
+        <circle cx="110" cy="315" r="6" fill="#5aa9ff"/><circle cx="240" cy="250" r="6" fill="#5aa9ff"/>
+        <circle cx="380" cy="180" r="6" fill="#5aa9ff"/><circle cx="430" cy="120" r="6" fill="#5aa9ff"/>
+        <text x="430" y="108" fill="#5aa9ff" font-size="12" text-anchor="middle">home 工具</text>
+        <!-- reachable target x=0.34 -> px=80+0.34*1673=649 ; z=0.21 -> y=330-0.21*900=141 -->
+        <g>
+          <path d="M110 315 L300 230 L500 170 L649 141" fill="none" stroke="#3ddc97" stroke-width="4" stroke-dasharray="8 5"/>
+          <circle cx="649" cy="141" r="9" fill="none" stroke="#3ddc97" stroke-width="3"/>
+          <line x1="649" y1="141" x2="649" y2="200" stroke="#3ddc97" stroke-width="2"/>
+          <text x="649" y="220" fill="#3ddc97" font-size="12" text-anchor="middle">x=0.34 ✓ 误差 0</text>
+          <text x="649" y="237" fill="#3ddc97" font-size="11" text-anchor="middle">joint5=1.13 (余量 0.09)</text>
+        </g>
+        <!-- boundary x=0.395 -> 740 ; tool down arrow -->
+        <g>
+          <circle cx="740" cy="141" r="9" fill="none" stroke="#ffc857" stroke-width="3"/>
+          <text x="740" y="220" fill="#ffc857" font-size="12" text-anchor="middle">x≈0.40 边界</text>
+          <text x="740" y="237" fill="#ffc857" font-size="11" text-anchor="middle">joint5=1.22 饱和</text>
+        </g>
+        <!-- target x=0.50 -> 917 ; same z -->
+        <g>
+          <circle cx="917" cy="141" r="10" fill="none" stroke="#ff6b6b" stroke-width="3"/>
+          <line x1="917" y1="141" x2="917" y2="200" stroke="#ff6b6b" stroke-width="2"/>
+          <text x="917" y="220" fill="#ff6b6b" font-size="12" text-anchor="middle">x=0.50 ✗</text>
+          <text x="917" y="237" fill="#ff6b6b" font-size="11" text-anchor="middle">误差 3.9 cm</text>
+          <!-- gap arrow -->
+          <line x1="740" y1="128" x2="917" y2="128" stroke="#ff6b6b" stroke-width="2" stroke-dasharray="4 3"/>
+          <text x="828" y="120" fill="#ff6b6b" font-size="11" text-anchor="middle">够不到</text>
+        </g>
+        <!-- downward tool orientation icon -->
+        <g transform="translate(917,160)">
+          <line x1="0" y1="0" x2="0" y2="22" stroke="#ff6b6b" stroke-width="3"/>
+          <path d="M-5 18 L0 26 L5 18 Z" fill="#ff6b6b"/>
+        </g>
+        <text x="520" y="365" fill="#9aa8c0" font-size="12" text-anchor="middle">示意：为保持工具朝下，腕部关节 joint5 必须随 x 持续增大；限位 1.22 rad 在 x≈0.40 处触顶</text>
+      </svg>
+      <figcaption>侧视示意（非精确比例）：绿色为可达目标，红色为超出姿态相关工作空间边界的目标</figcaption>
+    </figure>
+  </div>
+
+  <h2>④ 实测数据表</h2>
+  <div class="card">
+    <table>
+      <tr><th>目标 x (m)</th><th>IK 结果</th><th>位置误差 (m)</th><th>joint2</th><th>joint3</th><th>joint5</th></tr>
+      <tr><td>0.26</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>1.580</td><td>−0.974</td><td>1.052</td></tr>
+      <tr><td>0.30</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>1.712</td><td>−1.135</td><td>1.080</td></tr>
+      <tr><td>0.34</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>1.843</td><td>−1.314</td><td>1.129</td></tr>
+      <tr><td>0.36</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>1.909</td><td>−1.412</td><td>1.160</td></tr>
+      <tr><td>0.38</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>1.977</td><td>−1.516</td><td>1.197</td></tr>
+      <tr><td>0.39</td><td><span class="tag ok">可达</span></td><td>0.00000</td><td>2.012</td><td>−1.572</td><td>1.218</td></tr>
+      <tr style="background:rgba(255,200,87,.10)"><td>0.40</td><td><span class="tag warn">临界</span></td><td>0.0044</td><td>2.042</td><td>−1.605</td><td><b>1.219 触顶</b></td></tr>
+      <tr><td>0.42</td><td><span class="tag bad">失败</span></td><td>0.0063</td><td>2.122</td><td>−1.753</td><td><b>1.22 饱和</b></td></tr>
+      <tr><td>0.44</td><td><span class="tag bad">失败</span></td><td>0.0116</td><td>2.202</td><td>−1.892</td><td><b>1.22 饱和</b></td></tr>
+      <tr><td>0.46</td><td><span class="tag bad">失败</span></td><td>0.0180</td><td>2.291</td><td>−2.052</td><td><b>1.22 饱和</b></td></tr>
+      <tr style="background:rgba(255,107,107,.12)"><td><b>0.50</b></td><td><span class="tag bad">失败</span></td><td><b>0.0389</b></td><td>2.551</td><td>−2.550</td><td><b>1.22 饱和</b></td></tr>
+    </table>
+    <p class="small" style="margin-top:12px">固定 z=0.21 m、y=0、姿态 <code>KETTLE_GRASP = (0, √½, √½, 0)</code>，seed 为 PIPER_HOME。完整的 0.20→0.55 逐点扫描共 36 个采样点。</p>
+  </div>
+
+  <h2>⑤ 机制总结</h2>
+  <div class="card">
+    <ol>
+      <li><b>目标姿态固定朝下。</b><code>KETTLE_GRASP</code> 的 FK 四元数为 <code>[0, −0.707, −0.707, 0]</code>，工具 Z 轴指向地面。要维持这个姿态，腕部必须"折回来"。</li>
+      <li><b>伸得越远，joint5 需求越大。</b>从 x=0.26 的 1.05 rad 一路升到 x=0.40 的 1.219 rad，几乎线性增长。</li>
+      <li><b>joint5 在 1.22 rad 触顶。</b>这是 URDF 里的硬限位。此后 joint2/joint3 虽有余量，但它们无法单独补偿姿态约束——IK 陷入"要么保姿态、要么保位置"的两难。</li>
+      <li><b>误差单调发散。</b>x=0.50 时位置误差达 3.9 cm（脚本里遇到的 6.3 cm 是另一个阶段的变体），远超 IK 收敛阈值，于是 <code>robot.solve_ik</code> 返回 <code>success=False</code>，`approach_kettle` 阶段崩溃。</li>
+    </ol>
+    <div class="callout bad"><b>README 里其实已经预告过同类限制：</b>"A true 90-degree side grasp at table height is not reachable with the Piper joint limits: joint2 is limited to [0, 3.14] and the side-grasp IK/planner fails." 当前倒水脚本未提交的改动把瓶子源位置移到了 x=0.50，正好落进这个不可达区。</div>
+    <p>README 记录的参考配置（源 <code>(0.26, 0, 0.06)</code>、抓取 <code>(0.26, −0.078, 0.138)</code>、倒水 <code>(0.30, 0.06, 0.21)</code>）实测全部 10 个阶段 IK 成功——这些 x 值都在 0.39 边界内。</p>
+  </div>
+
+  <h2>⑥ 修复方向</h2>
+  <div class="card">
+    <div class="formula">把瓶子源和目标移回 x ≤ 0.39 的可达区 → 所有阶段 IK 成功 → 脚本可完整运行（参考结果：11 段规划、1068 waypoint、contact_step=113，但因纯摩擦侧抓打滑，最终 kettle_lifted=False、FAIL）</div>
+    <p class="small">注意：即使 IK 修好，倒水物理结果仍是 FAIL（瓶子在腕部旋转时滑落，水没有真正倒进杯子），这是 README 明确记录的当前限制，不是 bug。本页只解决 IK 不可达导致的崩溃问题。</p>
+  </div>
+</div>
+</body>
+</html>

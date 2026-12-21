@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piper · cuRobo 控制页面</title>
+<style>
+  :root {
+    --bg:#0b0f18; --panel:rgba(17,23,36,.92); --line:#29334b; --ink:#e9eef7;
+    --muted:#94a3bd; --ok:#39d98a; --bad:#ff6b6b; --warn:#ffc857; --accent:#5aa9ff;
+    --magenta:#ff5fd2; --cyan:#33d6ff;
+  }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; overflow:hidden; background:var(--bg); color:var(--ink);
+    font:14px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  #stage { position:fixed; inset:0; background:#05070c; }
+  #view { position:absolute; inset:0; width:100%; height:100%; object-fit:contain;
+    cursor:crosshair; user-select:none; -webkit-user-drag:none; }
+  #loading { position:absolute; inset:0; display:grid; place-items:center; background:rgba(5,7,12,.82);
+    color:var(--muted); font-size:13px; letter-spacing:.5px; z-index:40; transition:opacity .25s; }
+  #loading.hidden { opacity:0; pointer-events:none; }
+  .panel { position:fixed; z-index:20; background:var(--panel); border:1px solid var(--line);
+    border-radius:14px; padding:14px 16px; backdrop-filter:blur(12px);
+    box-shadow:0 18px 40px rgba(0,0,0,.35); }
+  #left { top:16px; left:16px; width:344px; max-height:calc(100vh - 32px); overflow:auto; }
+  #right { top:16px; right:16px; width:264px; }
+  #hint { position:fixed; z-index:20; bottom:16px; left:50%; transform:translateX(-50%);
+    background:rgba(14,20,32,.86); border:1px solid var(--line); border-radius:10px;
+    padding:8px 14px; font-size:12px; color:var(--muted); white-space:nowrap; }
+  h1 { font-size:17px; margin:0 0 2px; letter-spacing:.2px; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:1.1px; color:var(--muted);
+    margin:10px 0 5px; font-weight:700; }
+  .sub { font-size:12px; color:var(--muted); margin:0 0 8px; }
+  .chip { display:inline-flex; align-items:center; gap:6px; font-size:11px; padding:3px 9px;
+    border-radius:999px; background:rgba(57,217,138,.13); color:var(--ok); font-weight:700; }
+  .chip.bad { background:rgba(255,107,107,.14); color:var(--bad); }
+  .chip i { width:7px; height:7px; border-radius:50%; background:currentColor; }
+  .row { display:flex; justify-content:space-between; align-items:baseline; gap:8px;
+    padding:0; font-variant-numeric:tabular-nums; line-height:1.45; }
+  .row .k { color:var(--muted); font-size:12px; }
+  .val { font-family:ui-monospace,"SF Mono",Menlo,monospace; font-size:12px; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border-radius:999px;
+    font-size:11px; font-weight:700; letter-spacing:.3px; }
+  .pill.ok { background:rgba(57,217,138,.13); color:var(--ok); }
+  .pill.bad { background:rgba(255,107,107,.14); color:var(--bad); }
+  .pill.idle { background:rgba(148,163,189,.13); color:var(--muted); }
+  .pill.warn { background:rgba(255,200,87,.14); color:var(--warn); }
+  .state-row { display:flex; justify-content:space-between; align-items:center;
+    padding:4px 0; border-top:1px dashed rgba(148,163,189,.18); }
+  .state-row:first-of-type { border-top:none; }
+  .detail { font-size:11px; color:var(--muted); margin:2px 0 0; font-variant-numeric:tabular-nums; }
+  label.slider { display:block; margin-top:5px; font-size:12px; color:var(--muted); }
+  label.slider .head { display:flex; justify-content:space-between; color:var(--ink); }
+  input[type=range] { width:100%; margin:3px 0 0; accent-color:var(--accent); }
+  select { width:100%; margin-top:6px; background:#1c2539; color:var(--ink);
+    border:1px solid var(--line); border-radius:8px; padding:6px 8px; font-size:12px; }
+  .presets { display:flex; gap:6px; margin-top:9px; }
+  .presets button { flex:1; padding:5px 4px; font-size:11px; }
+  button { background:#1c2539; color:var(--ink); border:1px solid var(--line); border-radius:8px;
+    padding:7px 10px; font-size:12px; cursor:pointer; transition:border-color .15s, background .15s; }
+  button:hover { border-color:var(--accent); }
+  button:active { background:#233048; }
+  .actions { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:8px; }
+  #run { grid-column:1 / -1; background:#1d4f8a; border-color:#2f6cb4; color:#fff; font-weight:700;
+    padding:10px; font-size:13px; letter-spacing:.5px; }
+  #run:hover { background:#2360a6; }
+  #run.running { background:#7a3d12; border-color:#a25a22; }
+  .progress { height:7px; border-radius:4px; background:#1a2335; overflow:hidden; margin:7px 0 2px; }
+  .progress > i { display:block; height:100%; width:0; border-radius:4px;
+    background:linear-gradient(90deg,#2b7cff,#33d6ff); transition:width .15s linear; }
+  .msg { margin-top:10px; font-size:12px; color:var(--warn); min-height:18px;
+    font-variant-numeric:tabular-nums; }
+  .help { font-size:12px; color:var(--muted); }
+  .help div { display:flex; gap:8px; padding:3px 0; }
+  .help b { color:var(--ink); font-weight:600; min-width:86px; }
+  .legend { display:flex; gap:10px; flex-wrap:wrap; font-size:11px; color:var(--muted); margin-top:6px; }
+  .legend span { display:inline-flex; align-items:center; gap:5px; }
+  .legend i { width:9px; height:9px; border-radius:50%; display:inline-block; }
+  .axes { margin-top:8px; font-size:11px; color:var(--muted); }
+  .axes em { font-style:normal; font-weight:700; }
+  @media (max-width: 980px) {
+    #left { width:310px; }
+    #right { display:none; }
+    #hint { white-space:normal; width:min(620px,94vw); text-align:center; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="view" alt="Piper 仿真视图" src="/stream.mjpg">
+  <div id="loading">正在建立仿真视图…</div>
+</div>
+
+<div class="panel" id="left">
+  <h1>Piper · cuRobo 控制</h1>
+  <p class="sub">拖动鼠标选择夹爪中心 TCP 位姿，cuRobo 自动规划并执行。</p>
+  <span class="chip" id="conn"><i></i><span id="connText">已连接</span></span>
+
+  <h2>目标位姿（夹爪中心 TCP）</h2>
+  <div class="row"><span class="k">X</span><span class="val" id="tx">-</span></div>
+  <div class="row"><span class="k">Y</span><span class="val" id="ty">-</span></div>
+  <div class="row"><span class="k">Z（工作平面高度）</span><span class="val" id="tz">-</span></div>
+  <div class="row"><span class="k">当前末端 TCP</span><span class="val" id="tool">-</span></div>
+
+  <label class="slider">
+    <span class="head"><span>高度 Z</span><span class="val" id="zv">-</span></span>
+    <input type="range" id="z" min="0.03" max="0.30" step="0.005" value="0.10">
+  </label>
+  <label class="slider">
+    <span class="head"><span>前倾 Pitch</span><span class="val" id="pv">-</span></span>
+    <input type="range" id="pitch" min="-90" max="90" step="1" value="0">
+  </label>
+  <label class="slider">
+    <span class="head"><span>偏航 Yaw</span><span class="val" id="yv">-</span></span>
+    <input type="range" id="yaw" min="-180" max="180" step="1" value="0">
+  </label>
+  <div class="presets">
+    <button data-preset="0">竖直向下</button>
+    <button data-preset="45">斜 45°</button>
+    <button data-preset="90">水平前伸</button>
+  </div>
+
+  <h2>求解状态</h2>
+  <div class="state-row"><span class="k">IK</span><span class="pill idle" id="ikPill">等待</span></div>
+  <p class="detail" id="ikDetail">位置误差 - · 旋转误差 -</p>
+  <div class="state-row"><span class="k">路径</span><span class="pill idle" id="planPill">等待</span></div>
+  <p class="detail" id="planDetail">路点 - · 耗时 -</p>
+
+  <h2>执行</h2>
+  <div class="progress"><i id="bar"></i></div>
+  <p class="detail" id="execDetail">空闲</p>
+
+  <div class="actions">
+    <button id="run">规划并执行</button>
+    <button id="replan">重新规划</button>
+    <button id="stop">停止</button>
+    <button id="home">回零</button>
+    <button id="resetView">视角复位</button>
+  </div>
+  <div class="msg" id="msg">正在准备…</div>
+</div>
+
+<div class="panel" id="right">
+  <h2 style="margin-top:0">鼠标操作</h2>
+  <div class="help">
+    <div><b>左键拖动</b><span>拖动目标位置（工作平面）</span></div>
+    <div><b>单击柱体</b><span>选中柱状障碍物</span></div>
+    <div><b>拖动柱体</b><span>移动障碍物并重新规划</span></div>
+    <div><b>右键拖动</b><span>旋转视角</span></div>
+    <div><b>Shift + 右键</b><span>调整俯仰 / 偏航</span></div>
+    <div><b>Shift + 滚轮</b><span>升降工作平面</span></div>
+    <div><b>滚轮</b><span>缩放视角</span></div>
+    <div><b>空格 / Esc</b><span>执行 / 停止</span></div>
+  </div>
+  <h2>图例</h2>
+  <div class="legend">
+    <span><i style="background:#ff5fd2"></i>目标位姿</span>
+    <span><i style="background:#33d6ff"></i>规划路径</span>
+  </div>
+  <div class="axes">工具坐标轴：<em style="color:#ff5b5b">X</em> · <em style="color:#4fe06a">Y</em> · <em style="color:#618fff">Z</em></div>
+  <h2>场景</h2>
+  <div class="state-row">
+    <span class="k">选中障碍</span><span class="pill idle" id="obsPill">无</span>
+  </div>
+  <p class="detail" id="obsDetail">单击柱体可选中，拖动可移动</p>
+  <h2>渲染</h2>
+  <div class="row"><span class="k">当前分辨率</span><span class="val" id="resLabel">-</span></div>
+  <select id="resolution">
+    <option value="720x480">720 × 480 · 标准</option>
+    <option value="960x640">960 × 640 · 清晰</option>
+    <option value="1200x800">1200 × 800 · 精细</option>
+  </select>
+  <h2>说明</h2>
+  <div class="help">
+    <div style="display:block;color:var(--muted)">
+      TCP 取在夹爪中心，即 link6 沿工具 +Z 前移 0.11 m 的两指之间。
+      按住左键在蓝色工作平面上拖动目标点，松手后自动求解；单击或拖动柱状障碍物
+      可选中并移动它，规划会绕开障碍物。右键拖动旋转视角，Shift+右键调整姿态。
+      竖直向下时低位目标更易到达，倾斜姿态可以覆盖更高的目标。
+    </div>
+  </div>
+</div>
+
+<div id="hint">左键拖动目标 / 柱体 · 右键拖动旋转视角 · Shift+右键改变姿态 · Shift+滚轮调高度 · 滚轮缩放</div>
+
+<script>
+let IMG_W = 720, IMG_H = 480;
+const view = document.getElementById('view');
+const loading = document.getElementById('loading');
+const conn = document.getElementById('conn');
+const connText = document.getElementById('connText');
+const els = {
+  tx: document.getElementById('tx'), ty: document.getElementById('ty'), tz: document.getElementById('tz'),
+  tool: document.getElementById('tool'), zv: document.getElementById('zv'), pv: document.getElementById('pv'),
+  yv: document.getElementById('yv'), ikPill: document.getElementById('ikPill'),
+  ikDetail: document.getElementById('ikDetail'), planPill: document.getElementById('planPill'),
+  planDetail: document.getElementById('planDetail'), bar: document.getElementById('bar'),
+  execDetail: document.getElementById('execDetail'), msg: document.getElementById('msg'),
+  run: document.getElementById('run'), resLabel: document.getElementById('resLabel'),
+  resolution: document.getElementById('resolution'), obsPill: document.getElementById('obsPill'),
+  obsDetail: document.getElementById('obsDetail'),
+};
+const sliders = { z: document.getElementById('z'), pitch: document.getElementById('pitch'), yaw: document.getElementById('yaw') };
+const sliderHold = { z: 0, pitch: 0, yaw: 0 };
+let resHold = 0;
+let connected = true;
+
+const PLAN_LABELS = { Success: '成功', AttemptsExhausted: '尝试次数耗尽（可能被障碍物阻挡）' };
+
+function fmt(value, digits = 3) { return Number.isFinite(value) ? value.toFixed(digits) : '-'; }
+
+function setPill(el, mode, text) {
+  el.className = 'pill ' + mode;
+  el.textContent = text;
+}
+
+async function post(url, payload) {
+  try {
+    await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}) });
+  } catch (error) { /* connection state is handled by the status poll */ }
+}
+
+async function postJson(url, payload) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  if (!response.ok) throw new Error(url + ' ' + response.status);
+  return await response.json();
+}
+
+// ---- status ---------------------------------------------------------------
+async function refresh() {
+  try {
+    const response = await fetch('/api/status', { cache: 'no-store' });
+    if (!response.ok) throw new Error('status ' + response.status);
+    const data = await response.json();
+    render(data);
+    if (!connected) { connected = true; conn.classList.remove('bad'); connText.textContent = '已连接'; }
+    if (!loadingHidden) setTimeout(hideLoading, 700);
+  } catch (error) {
+    if (connected) { connected = false; conn.classList.add('bad'); connText.textContent = '连接断开'; }
+  }
+  setTimeout(refresh, 160);
+}
+
+function render(data) {
+  if (Array.isArray(data.frame) && data.frame.length === 2) {
+    IMG_W = data.frame[0]; IMG_H = data.frame[1];
+    els.resLabel.textContent = IMG_W + ' × ' + IMG_H;
+    if (performance.now() > resHold) {
+      const value = IMG_W + 'x' + IMG_H;
+      if (![...els.resolution.options].some(option => option.value === value)) {
+        const option = new Option(value.replace('x', ' × '), value);
+        els.resolution.add(option);
+      }
+      els.resolution.value = value;
+    }
+  }
+  const target = data.target;
+  const tool = data.tool;
+  els.tx.textContent = fmt(target.position[0]) + ' m';
+  els.ty.textContent = fmt(target.position[1]) + ' m';
+  els.tz.textContent = fmt(target.position[2]) + ' m';
+  els.tool.textContent = `[${fmt(tool[0])}, ${fmt(tool[1])}, ${fmt(tool[2])}]`;
+  els.zv.textContent = fmt(target.position[2]);
+  els.pv.textContent = fmt(target.pitch, 1) + '°';
+  els.yv.textContent = fmt(target.yaw, 1) + '°';
+  const now = performance.now();
+  if (now > sliderHold.z) sliders.z.value = target.position[2];
+  if (now > sliderHold.pitch) sliders.pitch.value = target.pitch;
+  if (now > sliderHold.yaw) sliders.yaw.value = target.yaw;
+
+  if (data.ik.ok) {
+    setPill(els.ikPill, 'ok', 'IK 可解');
+    els.ikDetail.textContent = `位置误差 ${(data.ik.position_error * 1000).toFixed(2)} mm · 旋转误差 ${(data.ik.rotation_error * 57.2958).toFixed(2)}° · ${data.ik.ms.toFixed(1)} ms`;
+  } else {
+    setPill(els.ikPill, 'bad', 'IK 无解');
+    els.ikDetail.textContent = '当前目标可能被障碍物阻挡，或超出工作空间/姿态不可达';
+  }
+
+  if (data.plan.ok) {
+    setPill(els.planPill, 'ok', '路径就绪');
+    els.planDetail.textContent = `${data.plan.steps} 个路点 · ${data.plan.ms.toFixed(1)} ms`;
+  } else if (data.ik.ok) {
+    setPill(els.planPill, 'warn', '规划失败');
+    els.planDetail.textContent = `状态：${PLAN_LABELS[data.plan.status] || data.plan.status} · ${data.plan.ms.toFixed(1)} ms`;
+  } else {
+    setPill(els.planPill, 'idle', '待规划');
+  }
+
+  const progress = data.execution.active ? data.execution.progress : (data.execution.progress >= 1 ? 1 : 0);
+  els.bar.style.width = (progress * 100).toFixed(1) + '%';
+  if (data.execution.active) {
+    els.execDetail.textContent = `执行中 ${(progress * 100).toFixed(0)}%`;
+  } else if (progress >= 1) {
+    els.execDetail.textContent = '已到达目标位姿';
+  } else {
+    els.execDetail.textContent = '空闲';
+  }
+  els.run.classList.toggle('running', data.execution.active);
+  els.run.textContent = data.execution.active ? '执行中…' : '规划并执行';
+  const selected = Array.isArray(data.obstacles)
+    ? data.obstacles.find(obstacle => obstacle.selected)
+    : null;
+  if (selected) {
+    setPill(els.obsPill, 'ok', selected.label);
+    els.obsDetail.textContent =
+      `中心 (${fmt(selected.position[0])}, ${fmt(selected.position[1])}) · 半径 ${fmt(selected.radius)} m`;
+  } else {
+    setPill(els.obsPill, 'idle', '无');
+    els.obsDetail.textContent = '单击柱体可选中，拖动可移动';
+  }
+  els.msg.textContent = data.message || '';
+}
+
+// ---- stream ---------------------------------------------------------------
+let loadingHidden = false;
+function hideLoading() {
+  if (loadingHidden) return;
+  loadingHidden = true;
+  loading.classList.add('hidden');
+  loading.textContent = '';
+}
+view.addEventListener('load', hideLoading);
+view.addEventListener('error', () => {
+  loading.classList.remove('hidden');
+  loading.textContent = '视图连接中断，正在重试…';
+  setTimeout(() => { view.src = '/stream.mjpg?t=' + Date.now(); }, 1000);
+});
+
+// ---- mouse ----------------------------------------------------------------
+function imagePointAt(clientX, clientY) {
+  const rect = view.getBoundingClientRect();
+  const imageWidth = view.naturalWidth || IMG_W;
+  const imageHeight = view.naturalHeight || IMG_H;
+  const scale = Math.min(rect.width / imageWidth, rect.height / imageHeight);
+  const width = imageWidth * scale, height = imageHeight * scale;
+  const left = rect.left + (rect.width - width) / 2;
+  const top = rect.top + (rect.height - height) / 2;
+  const u = (clientX - left) / width;
+  const v = (clientY - top) / height;
+  return { u, v, inside: u >= 0 && u <= 1 && v >= 0 && v <= 1 };
+}
+
+function imagePoint(event) {
+  return imagePointAt(event.clientX, event.clientY);
+}
+
+let drag = null;
+let pending = {
+  orbit: { dx: 0, dy: 0 },
+  rotate: { dyaw: 0, dpitch: 0 },
+  pick: null,
+  obstacle: null,
+};
+let flushTimer = null;
+
+function scheduleFlush() {
+  if (flushTimer !== null) return;
+  flushTimer = setTimeout(flush, 30);
+}
+
+function queuePickAt(clientX, clientY) {
+  const point = imagePointAt(clientX, clientY);
+  if (!point.inside) return;
+  pending.pick = { u: point.u, v: point.v };
+  scheduleFlush();
+}
+
+function queueObstacleAt(clientX, clientY) {
+  const point = imagePointAt(clientX, clientY);
+  if (!point.inside) return;
+  pending.obstacle = { u: point.u, v: point.v };
+  scheduleFlush();
+}
+
+function queuePick(event) {
+  queuePickAt(event.clientX, event.clientY);
+}
+
+function queueObstacle(event) {
+  queueObstacleAt(event.clientX, event.clientY);
+}
+
+function flush() {
+  flushTimer = null;
+  const orbit = pending.orbit, rotate = pending.rotate;
+  if (Math.abs(orbit.dx) > 0.01 || Math.abs(orbit.dy) > 0.01) {
+    post('/api/input', { type: 'orbit', dx: orbit.dx, dy: orbit.dy });
+    orbit.dx = 0; orbit.dy = 0;
+  }
+  if (Math.abs(rotate.dyaw) > 0.01 || Math.abs(rotate.dpitch) > 0.01) {
+    post('/api/input', { type: 'rotate', dyaw: rotate.dyaw, dpitch: rotate.dpitch });
+    rotate.dyaw = 0; rotate.dpitch = 0;
+  }
+  if (pending.pick) {
+    post('/api/pick', pending.pick);
+    pending.pick = null;
+  }
+  if (pending.obstacle) {
+    post('/api/drag_obstacle', pending.obstacle);
+    pending.obstacle = null;
+  }
+}
+
+view.addEventListener('pointerdown', event => {
+  if (event.button === 0) {
+    const point = imagePoint(event);
+    if (!point.inside) return;
+    drag = { mode: 'pending', x: event.clientX, y: event.clientY };
+    postJson('/api/press', { u: point.u, v: point.v })
+      .then(result => {
+        if (!drag || drag.mode !== 'pending') return;
+        drag.mode = result.mode === 'obstacle' ? 'obstacle' : 'target';
+        if (drag.mode === 'obstacle') {
+          queueObstacleAt(drag.x, drag.y);
+        } else {
+          queuePickAt(drag.x, drag.y);
+        }
+      })
+      .catch(() => { if (drag && drag.mode === 'pending') drag = null; });
+  } else if (event.button === 2) {
+    drag = {
+      mode: event.shiftKey ? 'rotate' : 'orbit',
+      x: event.clientX, y: event.clientY,
+    };
+  } else {
+    return;
+  }
+  view.setPointerCapture(event.pointerId);
+});
+
+view.addEventListener('pointermove', event => {
+  if (!drag) return;
+  const dx = event.clientX - drag.x;
+  const dy = event.clientY - drag.y;
+  drag.x = event.clientX; drag.y = event.clientY;
+  if (drag.mode === 'pending') {
+    return;
+  } else if (drag.mode === 'target') {
+    queuePick(event);
+  } else if (drag.mode === 'obstacle') {
+    queueObstacle(event);
+  } else if (drag.mode === 'orbit') {
+    pending.orbit.dx += dx; pending.orbit.dy += dy;
+    scheduleFlush();
+  } else {
+    pending.rotate.dyaw += dx * 0.65;
+    pending.rotate.dpitch += -dy * 0.55;
+    scheduleFlush();
+  }
+});
+
+view.addEventListener('pointerup', event => {
+  if (!drag) return;
+  if (drag.mode === 'target') queuePick(event);
+  else if (drag.mode === 'obstacle') queueObstacle(event);
+  drag = null;
+});
+
+view.addEventListener('pointercancel', () => { drag = null; });
+view.addEventListener('contextmenu', event => event.preventDefault());
+view.addEventListener('wheel', event => {
+  event.preventDefault();
+  if (event.shiftKey) {
+    post('/api/input', { type: 'height', delta: event.deltaY });
+  } else {
+    post('/api/input', { type: 'zoom', delta: event.deltaY });
+  }
+}, { passive: false });
+
+// ---- sliders and buttons --------------------------------------------------
+function sendTarget(patch) { post('/api/target', patch); }
+
+sliders.z.addEventListener('input', () => {
+  sliderHold.z = performance.now() + 2200;
+  els.zv.textContent = sliders.z.value;
+  sendTarget({ z: Number(sliders.z.value) });
+});
+sliders.pitch.addEventListener('input', () => {
+  sliderHold.pitch = performance.now() + 2200;
+  els.pv.textContent = Number(sliders.pitch.value).toFixed(1) + '°';
+  sendTarget({ pitch: Number(sliders.pitch.value) });
+});
+sliders.yaw.addEventListener('input', () => {
+  sliderHold.yaw = performance.now() + 2200;
+  els.yv.textContent = Number(sliders.yaw.value).toFixed(1) + '°';
+  sendTarget({ yaw: Number(sliders.yaw.value) });
+});
+
+document.querySelectorAll('[data-preset]').forEach(button => {
+  button.addEventListener('click', () => {
+    const pitch = Number(button.dataset.preset);
+    sliders.pitch.value = pitch;
+    sliders.yaw.value = 0;
+    sliderHold.pitch = performance.now() + 2200;
+    sliderHold.yaw = performance.now() + 2200;
+    sendTarget({ pitch, yaw: 0 });
+    els.pv.textContent = pitch.toFixed(1) + '°';
+    els.yv.textContent = '0.0°';
+  });
+});
+
+els.run.addEventListener('click', () => post('/api/command', { command: 'execute' }));
+els.resolution.addEventListener('change', () => {
+  const parts = els.resolution.value.split('x');
+  resHold = performance.now() + 1500;
+  post('/api/command', {
+    command: 'resolution',
+    width: Number(parts[0]),
+    height: Number(parts[1]),
+  });
+});
+document.getElementById('replan').addEventListener('click', () => post('/api/command', { command: 'plan' }));
+document.getElementById('stop').addEventListener('click', () => post('/api/command', { command: 'stop' }));
+document.getElementById('home').addEventListener('click', () => post('/api/command', { command: 'home' }));
+document.getElementById('resetView').addEventListener('click', () => post('/api/command', { command: 'reset_view' }));
+
+window.addEventListener('keydown', event => {
+  if (event.target instanceof HTMLInputElement) return;
+  if (event.code === 'Space') { event.preventDefault(); post('/api/command', { command: 'execute' }); }
+  if (event.key === 'Escape') { post('/api/command', { command: 'stop' }); }
+});
+
+refresh();
+</script>
+</body>
+</html>
