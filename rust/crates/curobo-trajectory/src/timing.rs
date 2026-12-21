@@ -18,7 +18,7 @@ pub const SPEED_SPANS: usize = SPEED_CONTROLS - CUBIC_DEGREE;
 /// Sixth-order Gauss-Legendre nodes mapped to `[0, 1]`, as
 /// `np.polynomial.legendre.leggauss(6)` is mapped in Python.
 pub(crate) const GAUSS_NODES: [f32; 6] = [
-    0.033_765_243,
+    0.033_765_24,
     0.169_395_31,
     0.380_690_4,
     0.619_309_6,
