@@ -19,7 +19,7 @@ import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -797,6 +797,57 @@ def _parse_urdf_joints(urdf_path: Path) -> Dict[str, Dict[str, Any]]:
     return joints
 
 
+def _limit_pair(value: object, context: str) -> Tuple[float, float]:
+    """Validate a two-element numeric limit pair."""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise value_error(context, f"expected a [lower, upper] pair, got {value!r}")
+    return (
+        _finite_float(value[0], f"{context}[0]"),
+        _finite_float(value[1], f"{context}[1]"),
+    )
+
+
+def _extra_link_limits(
+    link_name: str, link: Dict[str, Any], joint_name: str
+) -> Tuple[float, float, Tuple[float, float], float]:
+    """Return position, velocity, and effort limits from an extra_links entry."""
+    joint_type = link.get("joint_type")
+    if not isinstance(joint_type, str) or not joint_type.strip():
+        raise value_error(
+            f"extra_links[{link_name}]",
+            f"joint '{joint_name}' must declare a non-empty joint_type",
+        )
+    if joint_type.upper() == "FIXED":
+        raise value_error(
+            f"extra_links[{link_name}]",
+            f"joint '{joint_name}' is fixed and has no motion limits",
+        )
+    if link.get("joint_limits") is None:
+        raise value_error(
+            f"extra_links[{link_name}]",
+            f"joint '{joint_name}' is missing joint_limits",
+        )
+    lower, upper = _limit_pair(
+        link["joint_limits"], f"extra_links[{link_name}].joint_limits"
+    )
+    velocity = _limit_pair(
+        link.get("joint_velocity_limits", [-2.0, 2.0]),
+        f"extra_links[{link_name}].joint_velocity_limits",
+    )
+    effort_raw = link.get("joint_effort_limit", [10000.0])
+    if effort_raw is None:
+        effort_raw = [10000.0]
+    if not isinstance(effort_raw, (list, tuple)) or not effort_raw:
+        raise value_error(
+            f"extra_links[{link_name}].joint_effort_limit",
+            f"expected a non-empty list of effort limits, got {effort_raw!r}",
+        )
+    effort = _finite_float(
+        effort_raw[0], f"extra_links[{link_name}].joint_effort_limit[0]"
+    )
+    return lower, upper, velocity, effort
+
+
 def _movable_joint_names(urdf_path: Path) -> List[str]:
     return [
         name
@@ -813,27 +864,62 @@ def _build_joint_limits(
         raise value_error("KinematicsCfg", "cspace is required to build joint limits")
     urdf_path = _resolve_urdf_path(config)
     joints = _parse_urdf_joints(urdf_path)
+    extra_by_joint: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    for link_name, link in (config.extra_links or {}).items():
+        joint_name = link.get("joint_name")
+        if not isinstance(joint_name, str) or not joint_name:
+            continue
+        if joint_name in extra_by_joint:
+            raise value_error(
+                "extra_links",
+                f"duplicate joint_name '{joint_name}' in extra links "
+                f"'{extra_by_joint[joint_name][0]}' and '{link_name}'",
+            )
+        extra_by_joint[joint_name] = (link_name, link)
     names = list(kinematics.joint_names)
     lower: List[float] = []
     upper: List[float] = []
-    velocity: List[float] = []
+    velocity_lower: List[float] = []
+    velocity_upper: List[float] = []
     effort: List[float] = []
     for name in names:
-        entry = joints.get(name)
-        if entry is None:
-            raise value_error("URDF", f"Joint '{name}' not found in URDF '{urdf_path}'")
-        if entry["type"] == "fixed":
-            raise value_error("URDF", f"Joint '{name}' is fixed in URDF '{urdf_path}'")
         clip = float(cspace.position_limit_clip[len(lower)])
-        lower.append(entry["lower"] + clip)
-        upper.append(entry["upper"] - clip)
-        velocity.append(entry["velocity"])
-        effort.append(entry["effort"])
+        entry = joints.get(name)
+        if entry is not None:
+            if entry["type"] == "fixed":
+                raise value_error("URDF", f"Joint '{name}' is fixed in URDF '{urdf_path}'")
+            lower_value = entry["lower"] + clip
+            upper_value = entry["upper"] - clip
+            vel_lower = -entry["velocity"]
+            vel_upper = entry["velocity"]
+            effort_value = entry["effort"]
+        else:
+            extra = extra_by_joint.get(name)
+            if extra is None:
+                raise value_error("URDF", f"Joint '{name}' not found in URDF '{urdf_path}'")
+            link_name, link = extra
+            pos_lower, pos_upper, velocity_pair, effort_value = _extra_link_limits(
+                link_name, link, name
+            )
+            lower_value = pos_lower + clip
+            upper_value = pos_upper - clip
+            vel_lower, vel_upper = velocity_pair
+        lower.append(lower_value)
+        upper.append(upper_value)
+        velocity_lower.append(vel_lower)
+        velocity_upper.append(vel_upper)
+        effort.append(effort_value)
     position = np.asarray([lower, upper], dtype=np.float32)
     velocity_arr = np.asarray(
         [
-            [-value * float(scale) for value, scale in zip(velocity, cspace.velocity_scale)],
-            [value * float(scale) for value, scale in zip(velocity, cspace.velocity_scale)],
+            [
+                value * float(scale)
+                for value, scale in zip(velocity_lower, cspace.velocity_scale)
+            ],
+            [
+                value * float(scale)
+                for value, scale in zip(velocity_upper, cspace.velocity_scale)
+            ],
         ],
         dtype=np.float32,
     )

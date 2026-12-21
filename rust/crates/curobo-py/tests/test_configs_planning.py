@@ -37,7 +37,7 @@ from curobo_py.inverse_kinematics import (
     RobotStateTransitionCfg,
     SolverCoreCfg,
 )
-from curobo_py.kinematics import RobotCfg
+from curobo_py.kinematics import KinematicsCfg, RobotCfg
 from curobo_py.model_predictive_control import (
     ModelPredictiveControlCfg,
     MPCSolverCfg,
@@ -1711,6 +1711,71 @@ class MPCSolverCfgTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
                     dataclasses.replace(cfg, **kwargs)
+
+
+class ExtraLinksJointLimitsTests(unittest.TestCase):
+    def test_g1_retarget_extra_links_limits_with_assets(self) -> None:
+        with _assets_env():
+            robot = KinematicsCfg.from_robot_yaml_file(
+                "unitree_g1_29dof_retarget.yml"
+            )
+            limits = robot.get_joint_limits()
+            self.assertEqual(limits.joint_names, list(robot.cspace.joint_names))
+            self.assertEqual(len(limits.joint_names), 35)
+            expected = {
+                "base_j_x": ((-10.0, 10.0), (-1.0, 1.0)),
+                "base_j_y": ((-10.0, 10.0), (-1.0, 1.0)),
+                "base_j_z": ((-10.0, 10.0), (-1.0, 1.0)),
+                "base_j_xtheta": ((-16.0, 16.0), (-0.5, 0.5)),
+                "base_j_ytheta": ((-16.0, 16.0), (-0.5, 0.5)),
+                "base_j_ztheta": ((-16.0, 16.0), (-0.5, 0.5)),
+            }
+            for name, (position, velocity) in expected.items():
+                index = limits.joint_names.index(name)
+                _assert_close(self, limits.position[0, index], position[0])
+                _assert_close(self, limits.position[1, index], position[1])
+                _assert_close(self, limits.velocity[0, index], velocity[0])
+                _assert_close(self, limits.velocity[1, index], velocity[1])
+                _assert_close(self, limits.effort[0, index], -10000.0)
+                _assert_close(self, limits.effort[1, index], 10000.0)
+            self.assertEqual(
+                robot.cspace.default_joint_position[:6].tolist(),
+                [0.0] * 6,
+            )
+            cfg = MotionRetargeterCfg.create(
+                robot="unitree_g1_29dof_retarget.yml",
+                tool_pose_criteria=_criteria(),
+            )
+            self.assertEqual(cfg.robot, "unitree_g1_29dof_retarget.yml")
+            self.assertIsInstance(cfg, MotionRetargeterCfg)
+            self.assertEqual(robot.tool_frames[0], "pelvis")
+
+    def test_g1_retarget_defaults_without_assets(self) -> None:
+        saved = os.environ.pop("CUROBO_CONTENT_ROOT", None)
+        try:
+            cfg = MotionRetargeterCfg.create(
+                robot="unitree_g1_29dof_retarget.yml",
+                tool_pose_criteria=_criteria(),
+            )
+            self.assertEqual(cfg.robot, "unitree_g1_29dof_retarget.yml")
+            robot = KinematicsCfg.from_robot_yaml_file(
+                "unitree_g1_29dof_retarget.yml"
+            )
+            self.assertIsNone(robot.kinematics_config.joint_limits)
+            with self.assertRaises(FileNotFoundError):
+                robot.get_joint_limits()
+        finally:
+            if saved is not None:
+                os.environ["CUROBO_CONTENT_ROOT"] = saved
+
+    def test_unknown_urdf_joint_still_raises_with_assets(self) -> None:
+        data = _franka_dict()
+        names = data["robot_cfg"]["kinematics"]["cspace"]["joint_names"]
+        names[names.index("panda_joint7")] = "panda_joint_unknown"
+        with _assets_env():
+            with self.assertRaises(ValueError) as caught:
+                KinematicsCfg.from_robot_yaml_file(data)
+        self.assertIn("panda_joint_unknown", str(caught.exception))
 
 
 class MotionRetargeterCfgTests(unittest.TestCase):
