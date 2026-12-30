@@ -53,3 +53,47 @@ cargo run -p curobo-bench --bin fetch-robometrics -- \
 
 The benchmark exits 2 whenever a gate is `blocked` or `fail`. The report path is
 printed on stdout and defaults to `rust/target/curobo-bench/report-<backend>-<mode>.json`.
+
+## Measured cross-implementation comparison (2026-12)
+
+Same robot (`franka.yml`), same 20-problem corpus, warm medians over 30 samples
+per problem, `native_cpu` on both Rust hosts. The Python column is the
+SHA-matched reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on
+`cuda:0` of an A100-SXM4-80GB with its default `use_cuda_graph=True`. Times are
+`median of per-problem medians` in milliseconds; Rust workloads are the
+`curobo-bench` adapters, the Python workloads the equivalent public calls.
+
+| workload | Rust CPU, x86 host | Rust CPU, M1 Max | Python CUDA, A100 |
+| --- | --- | --- | --- |
+| `fk` | 0.006 | 0.002 | 0.230 |
+| `ik` | 1.774 | 0.627 | 2.083 |
+| `collision` (1 cuboid scene) | 0.012 | 0.005 | not probed |
+| `trajopt` | 0.143 | 0.081 | 8.880 |
+| `plan_cspace` (= `planning`) | 0.245 | 0.136 | 10.746 |
+| `plan_pose` | not ported as a separate adapter | | 12.494 |
+| `mpc` | 0.006 | 0.003 | not probed |
+| `mapping` | 0.077 | 0.023 | not probed |
+
+Interpretation, in the order it matters:
+
+* A single planning request is launch-bound for the GPU reference: every call
+  runs several Warp kernels plus a synchronize, so the Rust CPU reference answers
+  faster on `fk`, `trajopt` and `plan_cspace` (38x, 62x, 44x on the same x86
+  host). `ik` is close (1.17x) because its work is dominated by the optimizer,
+  not by launch count.
+* At batch scale the accelerated route wins. `portable_2x_cpu` on this host:
+  32,768 self-collision states take 191.3 ms on `native_cpu` and 0.95 ms through
+  `cubecl_wgpu` (200.6x), outputs equal to `max_abs_diff = 2.3e-10`; on the M1
+  Max the same fixture is 52.1 ms vs 1.75 ms (29.8x). The capability probe
+  confirms the route really ran on the GPU:
+  `NVIDIA A100-SXM4-80GB (cubecl-wgpu, vulkan)`, `max_units_per_cube = 1024`,
+  `max_shared_memory_bytes = 49152`, `subgroup = [32, 32]`.
+* The comparison is not iteration-equal. The Rust bench uses `ik_seeds = 16`,
+  `lbfgs_iterations = 32`, `initial_max_iters = 12`, finetune 25; the Python
+  reference uses its shipped optimizer YAML, whose L-BFGS only accepts
+  `num_iters` that are multiples of `inner_iters` (80 for IK, 25 for trajopt),
+  so an equal-budget run is not expressible through the public arguments.
+* The Python reference has no usable CPU backend here (`q is not on cuda: cpu`),
+  and the Rust port has no CUDA compute path, so this compares Rust-CPU against
+  Python-CUDA. The `cuda_1_5x` and `baseline_present` gates stay `blocked`: there
+  is still no RTX 5090 baseline fixture.
