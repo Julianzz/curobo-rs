@@ -5,6 +5,8 @@
 ## Latest Commit
 
 ### New Features
+- Add GPU occupied-cell clustering for enclosing sphere fits in Python and C++,
+  with reusable workspace, CUDA graph capture, and a mesh-fitting strategy.
 - Improve RRT growth sampling to have signifcantly higher chance of finding a path.
 - Add flag to disable inverse dynamics during motion planning, including TimeOpt
   and final validation.
@@ -14,6 +16,22 @@
 
 ### Bug Fixes & Misc.
 
+- Speed up Python scene reloads by batching obstacles by type and reusing collision
+  buffers. Reloading one environment preserves the scenes in other environments.
+- Check obstacle poses, cache capacity, and voxel feature counts before replacing
+  a Python scene so failed checks leave the current scene intact.
+- Fix the Python collision checker's `get_voxel_grid()` to return oriented bounds
+  in meters and `update_voxel_data()` to update selected cells in place using
+  zero-based `(x, y, z)` indices. Pass `name` when an environment has multiple grids.
+- Compile the tiled collision kernels per obstacle type, so a second solver whose cache gives
+  one obstacle type the size another type has in an earlier solver no longer rebuilds a Warp
+  module under the earlier solver's CUDA graphs (CUDA error 716 or 700).
+- Fit attached-object spheres in the obstacle frame. In Python, `attach_from_scene()`
+  defaults to the current pose in each environment, including changes made with
+  `update_obstacle_pose()`. An explicit `world_objects_pose_offset` takes precedence.
+- Fix `AttachmentManager.update` crashing when a single sphere is attached with a pose offset.
+- Turn `torch.compile` off automatically when Triton is not installed (for example on Jetson),
+  instead of printing a failure traceback for every compiled function and slowing startup.
 - Honor `self_collision_check=False` during solver validation as well as optimization.
 - Preserve omitted URDF link inertials at configured locked positions and retain
   moving mimic branches in the dynamics model. Re-export affected C++ models.

@@ -166,7 +166,7 @@ class AttachmentManager:
                     position=obj_to_link_poses.position[i: i + 1],
                     quaternion=obj_to_link_poses.quaternion[i: i + 1],
                 )
-                transformed = env_pose.transform_points(centers).squeeze(0)
+                transformed = env_pose.transform_points(centers).reshape(-1, 3)
             else:
                 transformed = centers
 
@@ -247,6 +247,8 @@ class AttachmentManager:
             surface_radius: Radius for surface-sampled spheres.
             sphere_fit_type: Fitting algorithm.
             world_objects_pose_offset: Obstacle world pose(s) [num_envs] or [1] (broadcast).
+                None uses the first obstacle's current world pose in each environment.
+                The obstacles must form the same rigid group in every environment.
         """
         if self._scene_collision is None:
             log_and_raise(
@@ -258,17 +260,28 @@ class AttachmentManager:
                 "attach_from_scene requires scene_collision.scene_model to be set."
             )
 
-        if isinstance(scene_model, list):
-            scene_model = scene_model[0]
+        if not obstacle_names:
+            log_and_raise("At least one obstacle is required for attachment")
+        scenes = scene_model if isinstance(scene_model, list) else [scene_model]
+        num_envs = self._get_num_envs(joint_states)
+        if not 0 < num_envs <= len(scenes):
+            log_and_raise("Expected one scene per attachment environment")
 
+        # Fit one rigid group in its first obstacle's frame. Resolve the world
+        # transform separately for every environment before disabling any objects.
         obstacles = []
-        for name in obstacle_names:
-            obs = scene_model.get_obstacle(name)
-            if obs is None:
-                log_and_raise(
-                    f"Obstacle '{name}' not found in scene_collision.scene_model."
-                )
-            obstacles.append(obs)
+        poses = []
+        for env_idx, scene in enumerate(scenes[:num_envs]):
+            for index, name in enumerate(obstacle_names):
+                obs = scene.get_obstacle(name)
+                if obs is None or not self._scene_collision.check_obstacle_exists(name, env_idx):
+                    log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
+                if env_idx == 0:
+                    obstacles.append(obs)
+                if index == 0:
+                    poses.append(obs.pose)
+        if world_objects_pose_offset is None and poses[0] is not None:
+            world_objects_pose_offset = Pose.from_batch_list(poses, device_cfg=self._device_cfg)
 
         self.attach(
             joint_states,
@@ -322,17 +335,20 @@ class AttachmentManager:
             obstacles: Obstacle primitives to combine.
 
         Returns:
-            trimesh.Trimesh: Combined mesh in obstacle frame.
+            trimesh.Trimesh: Combined mesh in the frame of the first obstacle, so that
+            ``world_objects_pose_offset`` (the obstacle world pose) maps it to the world.
         """
+        import numpy as np
         import trimesh
 
-        meshes = []
-        for obs in obstacles:
-            mesh = obs.get_trimesh_mesh(transform_with_pose=True)
-            meshes.append(mesh)
-        if len(meshes) == 1:
-            return meshes[0]
-        return trimesh.util.concatenate(meshes)
+        meshes = [obs.get_trimesh_mesh(transform_with_pose=True) for obs in obstacles]
+        mesh = meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+        ref_pose = obstacles[0].pose
+        if ref_pose is not None:
+            world_from_obstacle = trimesh.transformations.quaternion_matrix(ref_pose[3:7])
+            world_from_obstacle[:3, 3] = ref_pose[:3]
+            mesh.apply_transform(np.linalg.inv(world_from_obstacle))
+        return mesh
 
     @staticmethod
     def _get_num_envs(joint_states: JointState) -> int:
