@@ -57,5 +57,9 @@ wgpu path uses software capture.
 - Cluster sphere fit, obstacle-frame attachment, and sample feasibility carry
   Tier 1 analytical/self-consistency evidence only; their Python-oracle and CUDA
   parity remain blocked under gate G3.
+- The trajectory optimizer is a deterministic relaxation over three cost groups
+  (c-space, tool pose, scene collision), not the upstream batched L-BFGS-B /
+  B-spline / retiming pipeline, so its trajectory quality parity is unmeasured.
+  `RUST_ARCHITECTURE.md` §7.2.1 records why and the convergence path.
 - A Metal or CUDA job without a configured matching runner records an explicit
   blocked artifact. It does not silently pass and does not block CPU-only PRs.

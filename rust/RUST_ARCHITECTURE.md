@@ -743,7 +743,7 @@ approx-Wolfe 三尺度线搜索、history 26，见
 `curobo/content/configs/task/trajopt/lbfgs_bspline_trajopt.yml`）→ B-spline 控制点 +
 retiming → 结果标量与插值计划回读主机。代价与约束是五组：scene collision
 （`use_sweep` + `use_speed_metric`，权重 1e5）、self collision（1e4）、c-space 五维权重
-`[1e4, 1e4, 100, 50, 100]` 加速度/加速度/jerk/能量正则、tool pose（1e6/1e5）。
+`[1e4, 1e4, 100, 50, 100]` 速度/加速度/jerk/能量正则、tool pose（1e6/1e5）。
 
 本端口 `TrajOptSolver::solve_cspace`（`crates/curobo-solver/src/trajopt.rs:542`）是
 确定性松弛：`linear_controls`（`:937`）线性种子 → `path_cost`（`:1003`）评估三组代价 →
