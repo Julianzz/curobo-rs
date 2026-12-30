@@ -93,6 +93,15 @@ Interpretation, in the order it matters:
   reference uses its shipped optimizer YAML, whose L-BFGS only accepts
   `num_iters` that are multiples of `inner_iters` (80 for IK, 25 for trajopt),
   so an equal-budget run is not expressible through the public arguments.
+* A single request is host- and launch-bound, not arithmetic-bound. Measured on
+  the same A100: an empty `add_` plus `synchronize` costs 60 us and one async
+  launch 27 us; one `plan_cspace` issues **8,671** kernel events (profiled:
+  ~1,261 device-to-device copies, 772 elementwise kernels, 344 reductions,
+  168 FK-spheres kernels, 150 L-BFGS steps). With `use_cuda_graph=False` the
+  eager path takes 310.5 ms; the captured route replays the same call in
+  11.5 ms, and cuRobo's own `solve_time` for that call reads 0.004 ms, so the
+  remaining wall time is host-side dispatch. Batch scaling makes the fixed cost
+  visible on its own: IK takes 2.42 ms for 1 problem and 3.04 ms for 64.
 * The Python reference has no usable CPU backend here (`q is not on cuda: cpu`),
   and the Rust port has no CUDA compute path, so this compares Rust-CPU against
   Python-CUDA. The `cuda_1_5x` and `baseline_present` gates stay `blocked`: there
