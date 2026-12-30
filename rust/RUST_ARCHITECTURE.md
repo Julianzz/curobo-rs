@@ -1013,6 +1013,7 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | 网格体素化的 SAT 容差有 1 µm 绝对下限 | `separated_along` 的 `scale.max(1.0)` 让亚毫米网格的投影容差不再随尺度缩小，壳层偏厚（保守，不会漏覆盖） | 与 `ROUNDING_GUARD` 一并可调 |
 | `MotionPlannerError::Graph(String)` | 丢失 `GraphError` 结构，测试匹配 Debug 文本 | 需要类型化变体 |
 | 大网格分配不可失败 | `cluster_fit_mesh` 的 `MAX_GRID_POINTS` 上限内用 infallible `vec!` | 可加 `try_reserve` 或下调上限 |
+| `TrajOptSolver` 的 cspace/pose 求解是启发式松弛 | 线性种子 + `alpha = 0.1·step/horizon` 向目标松弛；成本项只有 cspace / tool-pose / scene collision，无批量种子、自碰撞、retiming/能量/jerk 项，也不是梯度型路径优化器 | 与 Python 的 L-BFGS-B + B-spline 流水线不等价；轨迹质量 parity 仍待 Tier 2（G3） |
 
 ### 17.1 上游 Python 同步记录（`origin/main` 至 `6ff3042`）
 

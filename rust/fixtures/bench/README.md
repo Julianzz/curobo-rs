@@ -76,6 +76,25 @@ SHA-matched reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on
 
 Interpretation, in the order it matters:
 
+* **What each side actually runs.** `plan_cspace` in the Python reference is the
+  production GPU pipeline: `num_seeds` batched seeds, a linear or graph seed fit,
+  an optional pre-optimization seed evaluation through the metrics rollout, then
+  `TrajOptSolver.solve_cspace` with the shipped YAML (`num_iters = 50`,
+  `inner_iters = 25`, approx-Wolfe line search at three scales, history 26,
+  `fixed_iters`), a five-group rollout cost (scene collision with sweep and speed
+  metric at weight 1e5, self collision 1e4, c-space weights
+  `[1e4, 1e4, 100, 50, 100]` plus velocity/acceleration/jerk/energy
+  regularization, tool pose 1e6/1e5), B-spline controls with retiming, and host
+  readback of `success`/`solve_time`/errors plus the interpolated plan. The Rust
+  `TrajOptSolver::solve_cspace` is a deterministic relaxation: one linear control
+  seed, then a loop that evaluates a three-group cost (c-space, tool pose, scene
+  collision) and moves each interior control by `alpha = 0.1 * step / horizon`
+  toward the goal - no batched seeds, no self-collision, no retiming, energy or
+  jerk terms, no gradient-based path optimizer, and no host readback because
+  `native_cpu` tensors already live in host memory. The `trajopt` and `planning`
+  rows therefore compare *different algorithms*, not one algorithm on two
+  machines; trajectory quality parity for the Rust relaxation is still
+  unmeasured (Tier 2 remains `blocked`).
 * A single planning request is launch-bound for the GPU reference: every call
   runs several Warp kernels plus a synchronize, so the Rust CPU reference answers
   faster on `fk`, `trajopt` and `plan_cspace` (38x, 62x, 44x on the same x86
