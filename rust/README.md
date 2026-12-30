@@ -8,7 +8,8 @@ The detailed architecture document — layering, every crate's public surface, t
 request-to-trajectory call chain, the artifact and backend contracts, and the
 validation matrix — is [`RUST_ARCHITECTURE.md`](RUST_ARCHITECTURE.md). A worked,
 function-by-function trace of one planning request is
-[`RUST_PLANNING_WALKTHROUGH.md`](RUST_PLANNING_WALKTHROUGH.md).
+[`RUST_PLANNING_WALKTHROUGH.md`](RUST_PLANNING_WALKTHROUGH.md). The prioritized
+follow-up plan is [`ROADMAP.md`](ROADMAP.md).
 
 ## Build and run
 

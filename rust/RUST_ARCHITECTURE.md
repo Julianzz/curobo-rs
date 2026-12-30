@@ -1030,6 +1030,8 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 
 ## 17. 已知差距与路线
 
+分阶段、带验收标准的改进计划见 [`ROADMAP.md`](ROADMAP.md)。
+
 | 差距 | 影响 | 现状 |
 | --- | --- | --- |
 | 无 CUDA 宿主 | Python-oracle 与 CUDA parity 无法测量（门禁 G3） | 只声明 Tier 1 自洽 |
