@@ -839,6 +839,7 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_collision_stage(
         &mut self,
         workspace: &mut PoseWorkspace,

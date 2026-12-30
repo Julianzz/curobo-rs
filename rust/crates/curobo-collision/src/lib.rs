@@ -49,6 +49,7 @@ mod mesh;
 mod primitive;
 mod scene;
 mod sphere_fit;
+mod sphere_fit_cluster;
 mod sphere_fit_morphit;
 mod storage;
 mod swept;
@@ -67,6 +68,10 @@ pub use scene::{MultiEnvScene, Scene};
 pub use sphere_fit::{
     MAX_GRID_POINTS, SphereFitConfig, SphereFitError, SphereFitMetricCfg, SphereFitMetrics,
     SphereFitResult, compute_sphere_fit_metrics, estimate_sphere_count, fit_spheres_to_mesh,
+};
+pub use sphere_fit_cluster::{
+    ClusterFitError, ClusterFitResult, ClusterMeshFitConfig, ClusterMeshFitResult,
+    ClusterSphereFitConfig, ClusterSphereFitter, cluster_fit_mesh,
 };
 pub use sphere_fit_morphit::{
     MorphItConfig, MorphItError, MorphItLossWeights, MorphItLosses, MorphItObjective,

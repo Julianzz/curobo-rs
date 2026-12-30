@@ -5,6 +5,7 @@ use curobo_graph::{
     BidirectionalRrt, EdgeValidator, GraphError, GraphPath, GraphPlannerConfig, HaltonSchedule,
     PlannerStatus, PrmPlanner, validate_path,
 };
+use std::cell::{Cell, RefCell};
 
 const LOWER: [f32; 7] = [
     -2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973,
@@ -349,4 +350,198 @@ fn prm_construct_is_seed_replayable() {
         .expect("valid construction");
     assert!(first_count > 0);
     assert_eq!(first_count, replay_count);
+}
+
+/// Counts `state_valid` calls so a test can prove an empty batch never consults
+/// the validator. The counting is the point: reaching the validator would mean
+/// the empty-mask early return is missing.
+struct CountingValidator {
+    inner: Corridor,
+    calls: Cell<usize>,
+}
+
+impl CountingValidator {
+    fn open() -> Self {
+        Self {
+            inner: Corridor::open(),
+            calls: Cell::new(0),
+        }
+    }
+
+    fn state_valid_calls(&self) -> usize {
+        self.calls.get()
+    }
+}
+
+impl EdgeValidator for CountingValidator {
+    fn state_valid(&self, state: &[f32]) -> bool {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.state_valid(state)
+    }
+
+    fn edge_valid(&self, from: &[f32], to: &[f32]) -> bool {
+        self.inner.edge_valid(from, to)
+    }
+}
+
+/// Accepts a sample only when its first joint reaches the requested environment
+/// index, and records every index so forwarding can be asserted.
+struct EnvGate {
+    seen: RefCell<Vec<usize>>,
+}
+
+impl EdgeValidator for EnvGate {
+    fn state_valid(&self, state: &[f32]) -> bool {
+        Corridor::in_bounds(state)
+    }
+
+    fn state_valid_with_env(&self, state: &[f32], env: usize) -> bool {
+        self.seen.borrow_mut().push(env);
+        Corridor::in_bounds(state) && state[0] >= env as f32
+    }
+
+    fn edge_valid(&self, from: &[f32], to: &[f32]) -> bool {
+        self.state_valid(from) && self.state_valid(to)
+    }
+}
+
+fn feasibility_samples() -> [Vec<f32>; 3] {
+    let mut colliding = START.to_vec();
+    colliding[0] = 0.0;
+    let mut out_of_bounds = START.to_vec();
+    out_of_bounds[0] = 3.5;
+    [START.to_vec(), colliding, out_of_bounds]
+}
+
+#[test]
+fn feasibility_accepts_planned_start_and_rejects_collision_or_bounds() {
+    // Exactness matters: the start the planner already accepted must come back
+    // feasible, and a sample inside a configured obstacle or outside joint
+    // limits must not, or later planning would reject an edge this mask
+    // promised.
+    let planner = BidirectionalRrt::with_seed(config(), 0).expect("valid Franka profile");
+    let open = Corridor::open();
+    let result = planner
+        .find_path(&START, &GOAL, &open)
+        .expect("valid query");
+    assert_eq!(result.status, PlannerStatus::Success);
+
+    let closed = Corridor::closed();
+    let samples = feasibility_samples();
+    let mask = planner
+        .check_samples_feasibility(&samples, &closed, None)
+        .expect("valid feasibility request");
+    assert_eq!(
+        mask,
+        vec![true, false, false],
+        "START is feasible in the closed corridor, the origin is inside its block, and joint 0 = 3.5 is outside the limits"
+    );
+}
+
+#[test]
+fn feasibility_mask_order_is_batch_independent() {
+    // The mask must be indexed by request order, so a batch result equals the
+    // per-sample results in the same order regardless of how they are grouped.
+    let planner = BidirectionalRrt::new(config()).expect("valid Franka profile");
+    let closed = Corridor::closed();
+    let mut reordered = feasibility_samples();
+    reordered.reverse();
+    let batched = planner
+        .check_samples_feasibility(&reordered, &closed, None)
+        .expect("valid feasibility request");
+    let mut individually = Vec::new();
+    for sample in &reordered {
+        let mask = planner
+            .check_samples_feasibility(std::slice::from_ref(sample), &closed, None)
+            .expect("valid one-sample request");
+        assert_eq!(mask.len(), 1);
+        individually.push(mask[0]);
+    }
+    assert_eq!(batched, individually);
+    assert_eq!(batched, vec![false, false, true]);
+}
+
+#[test]
+fn feasibility_empty_batch_returns_empty_mask_without_validation() {
+    let planner = BidirectionalRrt::new(config()).expect("valid Franka profile");
+    let validator = CountingValidator::open();
+    let mask = planner
+        .check_samples_feasibility(&[], &validator, None)
+        .expect("an empty batch is valid");
+    assert!(mask.is_empty());
+    assert_eq!(
+        validator.state_valid_calls(),
+        0,
+        "an empty batch must not consult the validator"
+    );
+    let with_env = planner
+        .check_samples_feasibility(&[], &validator, Some(&[]))
+        .expect("an empty env list matches an empty batch");
+    assert!(with_env.is_empty());
+    assert_eq!(validator.state_valid_calls(), 0);
+}
+
+#[test]
+fn feasibility_reports_typed_shape_errors() {
+    let planner = BidirectionalRrt::new(config()).expect("valid Franka profile");
+    let closed = Corridor::closed();
+    let short = vec![0.0f32; 6];
+    let error = planner
+        .check_samples_feasibility(&[short], &closed, None)
+        .expect_err("a six-joint sample is malformed");
+    assert_eq!(
+        error,
+        GraphError::InvalidDimension {
+            what: "sample",
+            expected: 7,
+            found: 6,
+        }
+    );
+
+    let samples = [START.to_vec(), GOAL.to_vec()];
+    let error = planner
+        .check_samples_feasibility(&samples, &closed, Some(&[0]))
+        .expect_err("one environment index cannot serve two samples");
+    assert_eq!(
+        error,
+        GraphError::InvalidDimension {
+            what: "env_query_idx",
+            expected: 2,
+            found: 1,
+        }
+    );
+
+    let error = planner
+        .check_samples_feasibility(&samples, &closed, Some(&[0, 128]))
+        .expect_err("lane 128 is past the configured lane count");
+    assert_eq!(
+        error,
+        GraphError::EnvIndexOutOfRange {
+            requested: 128,
+            limit: 128,
+        }
+    );
+}
+
+#[test]
+fn feasibility_forwards_environment_index_per_sample() {
+    let planner = BidirectionalRrt::new(config()).expect("valid Franka profile");
+    let gate = EnvGate {
+        seen: RefCell::new(Vec::new()),
+    };
+    let mut samples = Vec::new();
+    for first in [0.0f32, 1.0, 2.0] {
+        let mut sample = START.to_vec();
+        sample[0] = first;
+        samples.push(sample);
+    }
+    let mask = planner
+        .check_samples_feasibility(&samples, &gate, Some(&[2, 2, 2]))
+        .expect("valid feasibility request with environments");
+    assert_eq!(
+        mask,
+        vec![false, false, true],
+        "only the sample reaching the requested environment passes"
+    );
+    assert_eq!(*gate.seen.borrow(), vec![2, 2, 2]);
 }

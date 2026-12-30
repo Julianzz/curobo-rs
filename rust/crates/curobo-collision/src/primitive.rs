@@ -57,6 +57,13 @@ pub(crate) fn require_positive(field: &'static str, value: f32) -> Result<(), Sc
 }
 
 pub(crate) trait Primitive {
+    /// Caller-supplied obstacle name.
+    ///
+    /// Names are caller-owned metadata, not identity: a scene rejects a
+    /// same-category duplicate name at insert time, mirroring Python's
+    /// per-type name lists, while cross-category duplicates stay allowed.
+    fn name(&self) -> &str;
+
     fn pose(&self) -> Se3;
     fn set_pose(&mut self, pose: Se3);
     fn local_sdf(&self, local: Vec3) -> f32;
@@ -200,6 +207,10 @@ impl Cuboid {
 }
 
 impl Primitive for Cuboid {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }
@@ -352,6 +363,10 @@ impl Capsule {
 }
 
 impl Primitive for Capsule {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }
@@ -469,6 +484,10 @@ impl Cylinder {
 }
 
 impl Primitive for Cylinder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }
@@ -556,6 +575,10 @@ impl Sphere {
 }
 
 impl Primitive for Sphere {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }
@@ -647,6 +670,30 @@ impl VoxelGrid {
         Ok(grid)
     }
 
+    /// Oriented world bounds of this grid, with extents in **meters**.
+    ///
+    /// The returned [`Cuboid`] keeps the grid's name and pose, so the box frame
+    /// is the grid center, exactly the Python `get_voxel_grid` contract. Its
+    /// `dimensions` are world extents in meters, `count * voxel_size` per axis,
+    /// which is the unit conversion upstream #812 fixed: [`VoxelGrid::dimensions`]
+    /// are voxel counts, and copying them into a [`Cuboid`] reported a box
+    /// `1 / voxel_size` times too large.
+    ///
+    /// A grid that passed [`VoxelGrid::validate`] has positive voxel counts and
+    /// a finite, positive voxel size, so every extent here is finite and
+    /// positive; no axis can report a zero extent.
+    pub fn bounds(&self) -> Cuboid {
+        let mut dimensions = [0.0f32; 3];
+        for (axis, &count) in self.dimensions.iter().enumerate() {
+            dimensions[axis] = self.voxel_size * count as f32;
+        }
+        Cuboid {
+            name: self.name.clone(),
+            pose: self.pose,
+            dimensions,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), SceneError> {
         for &dimension in &self.dimensions {
             if dimension == 0 {
@@ -675,6 +722,99 @@ impl VoxelGrid {
             .ok_or(SceneError::VoxelOverflow {
                 field: "voxel count",
             })
+    }
+
+    /// Flat C-order index of a zero-based grid-local `(x, y, z)` cell.
+    ///
+    /// The index is `x * ny * nz + y * nz + z`, the layout [`VoxelGrid::esdf`]
+    /// stores and [`VoxelGrid::sample_nearest`] reads, so a value written through
+    /// this index is the value the sampler returns at that cell. Each coordinate
+    /// must be inside its grid dimension; the arithmetic is checked.
+    pub(crate) fn flat_cell_index(&self, coordinate: [u32; 3]) -> Result<usize, SceneError> {
+        let [nx, ny, nz] = self.dimensions;
+        let dimensions = [nx, ny, nz];
+        let axes = ["x", "y", "z"];
+        for axis in 0..3 {
+            if u64::from(coordinate[axis]) >= dimensions[axis] as u64 {
+                return Err(SceneError::VoxelCoordinate {
+                    obstacle: self.name.clone(),
+                    coordinate,
+                    axis: axes[axis],
+                    voxels: dimensions[axis],
+                });
+            }
+        }
+        let yz = (coordinate[1] as usize)
+            .checked_mul(nz)
+            .and_then(|yz| yz.checked_add(coordinate[2] as usize))
+            .ok_or(SceneError::VoxelOverflow {
+                field: "voxel cell index",
+            })?;
+        (coordinate[0] as usize)
+            .checked_mul(ny)
+            .and_then(|x| x.checked_mul(nz))
+            .and_then(|x| x.checked_add(yz))
+            .ok_or(SceneError::VoxelOverflow {
+                field: "voxel cell index",
+            })
+    }
+
+    /// Write one ESDF value per unique zero-based cell coordinate, in place.
+    ///
+    /// Every check runs before the first write, so a rejected request leaves
+    /// the stored values and the pose untouched. An empty request writes
+    /// nothing and returns zero. Duplicate coordinates are ambiguous (the last
+    /// value would silently win) and are rejected, matching the Python
+    /// `update_features_at` contract.
+    pub(crate) fn write_cells(
+        &mut self,
+        coordinates: &[[u32; 3]],
+        values: &[f32],
+    ) -> Result<usize, SceneError> {
+        if coordinates.len() != values.len() {
+            return Err(SceneError::VoxelShape {
+                field: "cell value count",
+                expected: coordinates.len(),
+                found: values.len(),
+            });
+        }
+        if let Some(&value) = values.iter().find(|value| !value.is_finite()) {
+            return Err(SceneError::NonFinite {
+                field: "voxel esdf value",
+                value,
+            });
+        }
+        if coordinates.is_empty() {
+            return Ok(0);
+        }
+        let expected = self.voxel_count()?;
+        if self.esdf.len() != expected {
+            return Err(SceneError::VoxelShape {
+                field: "voxel esdf length",
+                expected,
+                found: self.esdf.len(),
+            });
+        }
+        let mut cells = Vec::with_capacity(coordinates.len());
+        for (position, &coordinate) in coordinates.iter().enumerate() {
+            cells.push((
+                self.flat_cell_index(coordinate)?,
+                coordinate,
+                values[position],
+            ));
+        }
+        cells.sort_unstable_by_key(|(index, _, _)| *index);
+        if let Some(pair) = cells.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(SceneError::DuplicateVoxelCoordinate {
+                obstacle: self.name.clone(),
+                coordinate: pair[1].1,
+            });
+        }
+        let count = cells.len();
+        for (index, _, value) in cells {
+            self.esdf[index] = value;
+        }
+        Ok(count)
     }
 
     fn validate_features(&self, esdf: &[f32]) -> Result<(), SceneError> {
@@ -818,6 +958,10 @@ impl VoxelGrid {
 }
 
 impl Primitive for VoxelGrid {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }

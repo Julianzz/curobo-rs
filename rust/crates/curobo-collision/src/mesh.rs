@@ -804,10 +804,11 @@ impl TriangleMesh {
 /// contract, or at the query sphere's adjusted radius when that is larger.
 ///
 /// The reported gradient is `d(-sdf)/d(point)`, uniform with the closed-form
-/// primitives. `data_mesh.compute_local_sdf_with_grad` returns the outward
-/// normal outside the surface, the opposite direction from every other obstacle
-/// type; this port keeps the single contract that makes the emitted collision
-/// gradient the true derivative of the cost with respect to the query center.
+/// primitives. `data_mesh.compute_local_sdf_with_grad` returns
+/// `sign * delta / |delta|` with `delta = closest - point`, that is
+/// `-grad(sdf)`, so it points into the obstacle on both sides of the surface,
+/// matching this port; the emitted collision gradient therefore stays the true
+/// derivative of the cost with respect to the query center.
 #[derive(Clone, Debug)]
 pub struct MeshObstacle {
     /// Obstacle name, matching the Python `Obstacle.name`.
@@ -850,8 +851,9 @@ impl MeshObstacle {
         let inside = self.mesh.contains(local);
         let sign = if inside { -1.0f32 } else { 1.0 };
         let signed = sign * closest.distance;
-        // delta points from the surface to the query, so -sign * delta is the
-        // gradient of -signed_distance, the direction into the obstacle.
+        // Python writes `sign * delta / |delta|` with `delta = closest - point`,
+        // that is `-grad(sdf)`: into the obstacle on both sides. Here
+        // `local - closest.point` is `-delta`, so this is the same expression.
         let gradient = if closest.distance > SDF_EPS {
             (local - closest.point) * (-sign / closest.distance)
         } else {
@@ -862,6 +864,10 @@ impl MeshObstacle {
 }
 
 impl Primitive for MeshObstacle {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn pose(&self) -> Se3 {
         self.pose
     }
@@ -1173,4 +1179,150 @@ fn parse_obj_face<'a>(
 
 fn unit_or_zero(vector: Vec3) -> Vec3 {
     vector.normalized().unwrap_or(Vec3::ZERO)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{MeshObstacle, Se3, TriangleMesh, Vec3};
+    use crate::primitive::Primitive;
+
+    /// The committed closed unit cube, whose faces sit at `±0.5` m.
+    fn unit_cube() -> TriangleMesh {
+        TriangleMesh::from_obj_file(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unit_cube.obj"),
+        )
+        .expect("the unit cube fixture loads")
+    }
+
+    fn point(values: [f32; 3]) -> Vec3 {
+        Vec3::from_array(values).expect("a test point is finite")
+    }
+
+    fn close(actual: f32, expected: f32, atol: f32) -> bool {
+        (actual - expected).abs() <= atol
+    }
+
+    /// Central difference of `-signed_distance` along one axis.
+    fn finite_difference(mesh: &TriangleMesh, at: Vec3, axis: usize, step: f32) -> f32 {
+        let mut forward = at.to_array();
+        let mut backward = at.to_array();
+        forward[axis] += step;
+        backward[axis] -= step;
+        let along = |values: [f32; 3]| mesh.signed_distance(point(values));
+        -(along(forward) - along(backward)) / (2.0 * step)
+    }
+
+    #[test]
+    fn mesh_sdf_gradient_points_into_the_cube_from_both_sides() {
+        let mesh = unit_cube();
+        assert!(
+            mesh.is_watertight(),
+            "the interior direction assumes a closed cube"
+        );
+        let obstacle = MeshObstacle::new("cube", Se3::IDENTITY, mesh.clone());
+
+        // Interior: the nearest face is `y = 0.5`, so "further inside" is `-y`,
+        // away from that face rather than toward the closest surface point.
+        let inside = point([0.1, 0.2, 0.1]);
+        let (signed, gradient) = obstacle.local_sdf_with_gradient(inside, 0.0);
+        assert!(
+            close(signed, -0.3, 1.0e-4),
+            "the interior point is 0.3 m from the nearest face, found {signed}"
+        );
+        assert!(
+            close(gradient.y(), -1.0, 1.0e-4),
+            "the interior gradient leaves the nearest face, found {gradient:?}"
+        );
+        assert!(
+            close(gradient.x(), 0.0, 1.0e-4) && close(gradient.z(), 0.0, 1.0e-4),
+            "the interior gradient is along one axis, found {gradient:?}"
+        );
+
+        // Exterior: the nearest face is `x = 0.5`, so the gradient points back
+        // toward the cube, the direction every collision cost descends.
+        let outside = point([1.2, 0.0, 0.0]);
+        let (signed, gradient) = obstacle.local_sdf_with_gradient(outside, 0.0);
+        assert!(
+            close(signed, 0.7, 1.0e-4),
+            "the exterior point is 0.7 m from the nearest face, found {signed}"
+        );
+        assert!(
+            close(gradient.x(), -1.0, 1.0e-4),
+            "the exterior gradient points toward the cube, found {gradient:?}"
+        );
+        assert!(
+            close(gradient.y(), 0.0, 1.0e-4) && close(gradient.z(), 0.0, 1.0e-4),
+            "the exterior gradient is along one axis, found {gradient:?}"
+        );
+
+        for gradient in [
+            obstacle.local_sdf_with_gradient(inside, 0.0).1,
+            obstacle.local_sdf_with_gradient(outside, 0.0).1,
+        ] {
+            assert!(
+                close(gradient.norm(), 1.0, 1.0e-3),
+                "a point away from the 1e-8 surface band has a unit gradient, found {}",
+                gradient.norm()
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_sdf_gradient_matches_the_negated_signed_distance_derivative() {
+        let mesh = unit_cube();
+        let obstacle = MeshObstacle::new("cube", Se3::IDENTITY, mesh.clone());
+        let step = 1.0e-3f32;
+        for at in [point([0.1, 0.2, 0.1]), point([1.2, 0.0, 0.0])] {
+            let (_, gradient) = obstacle.local_sdf_with_gradient(at, 0.0);
+            for (axis, actual) in [gradient.x(), gradient.y(), gradient.z()]
+                .into_iter()
+                .enumerate()
+            {
+                let numeric = finite_difference(&mesh, at, axis, step);
+                assert!(
+                    close(actual, numeric, 1.0e-3),
+                    "axis {axis} of the reported gradient {actual} matches the \
+                     finite difference {numeric} of -signed_distance"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oriented_gradient_keeps_the_outward_morphit_contract() {
+        let mesh = unit_cube();
+        let obstacle = MeshObstacle::new("cube", Se3::IDENTITY, mesh.clone());
+
+        // The MorphIt losses query `+grad(sdf)`, which points away from the
+        // surface inside and outside; the emitter queries its negation.
+        let outside = point([1.2, 0.0, 0.0]);
+        let (signed, outward) = mesh.oriented_signed_distance_with_gradient(outside);
+        assert!(close(signed, 0.7, 1.0e-4), "oriented outside distance");
+        assert!(
+            close(outward.x(), 1.0, 1.0e-4),
+            "the outside oriented gradient is outward, found {outward:?}"
+        );
+
+        let inside = point([0.1, 0.2, 0.1]);
+        let (signed, outward) = mesh.oriented_signed_distance_with_gradient(inside);
+        assert!(close(signed, -0.3, 1.0e-4), "oriented inside distance");
+        assert!(
+            close(outward.y(), 1.0, 1.0e-4),
+            "the inside oriented gradient follows +grad(sdf), found {outward:?}"
+        );
+
+        for at in [inside, outside] {
+            let (_, outward) = mesh.oriented_signed_distance_with_gradient(at);
+            let (_, into) = obstacle.local_sdf_with_gradient(at, 0.0);
+            assert!(
+                close(into.x() + outward.x(), 0.0, 1.0e-4)
+                    && close(into.y() + outward.y(), 0.0, 1.0e-4)
+                    && close(into.z() + outward.z(), 0.0, 1.0e-4),
+                "the emitted gradient is the negation of the oriented one, \
+                 found {into:?} against {outward:?}"
+            );
+        }
+    }
 }

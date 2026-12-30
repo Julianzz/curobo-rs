@@ -72,6 +72,13 @@ pub enum GraphError {
         /// Configured limit.
         limit: usize,
     },
+    /// A per-sample environment index is outside the configured lane count.
+    EnvIndexOutOfRange {
+        /// Requested environment index.
+        requested: usize,
+        /// Configured lane count.
+        limit: usize,
+    },
     /// A returned path exceeded the configured node capacity.
     PathTooLong {
         /// Number of waypoints found.
@@ -99,6 +106,10 @@ impl std::fmt::Display for GraphError {
             Self::PathTooLong { found, limit } => write!(
                 formatter,
                 "path has {found} waypoints, configured maximum is {limit}"
+            ),
+            Self::EnvIndexOutOfRange { requested, limit } => write!(
+                formatter,
+                "environment index {requested} exceeds configured lane count {limit}"
             ),
         }
     }
@@ -130,6 +141,20 @@ pub enum PlannerStatus {
 pub trait EdgeValidator {
     /// Return whether one configuration is collision-free and in bounds.
     fn state_valid(&self, state: &[f32]) -> bool;
+
+    /// Return whether `state` is feasible in the environment selected by `env`.
+    ///
+    /// [`BidirectionalRrt::check_samples_feasibility`] calls this when the
+    /// caller supplies a per-sample environment index, mirroring the Python
+    /// `env_query_idx` argument that selects one batched environment per
+    /// sample. The default implementation ignores `env` and forwards to
+    /// [`EdgeValidator::state_valid`] (`let _ = env;`), so implementors that
+    /// hold a single environment compile unchanged. Override it to select a
+    /// different scene or constraint set per environment.
+    fn state_valid_with_env(&self, state: &[f32], env: usize) -> bool {
+        let _ = env;
+        self.state_valid(state)
+    }
 
     /// Return whether the whole segment from `from` to `to` is feasible.
     fn edge_valid(&self, from: &[f32], to: &[f32]) -> bool;
@@ -851,6 +876,77 @@ impl BidirectionalRrt {
             results.push(self.plan_lane(lane, start, goal, validator)?);
         }
         Ok(BatchedGraphResult { results })
+    }
+
+    /// Evaluate exact per-sample state feasibility, in request order.
+    ///
+    /// This is the Rust surface for the Python `BiRRTPlanner.check_samples_feasibility`
+    /// contract: each `(batch, dof)` row is tested with
+    /// [`EdgeValidator::state_valid`] alone, with no interpolation and no
+    /// segment sampling. Feasibility is exact rather than approximate because
+    /// a cheaper approximation could report a sample as feasible that the
+    /// planner later rejects when it validates the state or the edge into it.
+    ///
+    /// The Python argument `clone_output` has no analogue here: the returned
+    /// mask is owned, so there is no internal buffer to borrow or clone.
+    ///
+    /// `env_query_idx`, when present, must hold one environment index per
+    /// sample, matching the Python `(batch_size,)` shape rule. Indices are
+    /// resolved through [`EdgeValidator::state_valid_with_env`]. Without it,
+    /// samples are tested with [`EdgeValidator::state_valid`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::InvalidDimension`] when a sample does not have
+    /// [`GraphPlannerConfig::num_dof`] values or when `env_query_idx` does not
+    /// have one entry per sample, and [`GraphError::EnvIndexOutOfRange`] when
+    /// an environment index is not below
+    /// [`GraphPlannerConfig::max_batched_lanes`]. An empty `samples` slice is
+    /// valid and returns an empty mask without consulting the validator.
+    pub fn check_samples_feasibility(
+        &self,
+        samples: &[Vec<f32>],
+        validator: &dyn EdgeValidator,
+        env_query_idx: Option<&[usize]>,
+    ) -> Result<Vec<bool>, GraphError> {
+        let env = env_query_idx;
+        if let Some(indices) = env {
+            if indices.len() != samples.len() {
+                return Err(GraphError::InvalidDimension {
+                    what: "env_query_idx",
+                    expected: samples.len(),
+                    found: indices.len(),
+                });
+            }
+            for &index in indices {
+                if index >= self.config.max_batched_lanes {
+                    return Err(GraphError::EnvIndexOutOfRange {
+                        requested: index,
+                        limit: self.config.max_batched_lanes,
+                    });
+                }
+            }
+        }
+        // Validate every row before asking the validator anything, so a
+        // malformed request has no partial evaluation side effects.
+        for sample in samples {
+            if sample.len() != self.config.num_dof {
+                return Err(GraphError::InvalidDimension {
+                    what: "sample",
+                    expected: self.config.num_dof,
+                    found: sample.len(),
+                });
+            }
+        }
+        let mut mask = Vec::with_capacity(samples.len());
+        for (lane, sample) in samples.iter().enumerate() {
+            let feasible = match env {
+                Some(indices) => validator.state_valid_with_env(sample, indices[lane]),
+                None => validator.state_valid(sample),
+            };
+            mask.push(feasible);
+        }
+        Ok(mask)
     }
 
     fn plan_lane(

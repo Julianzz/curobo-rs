@@ -323,13 +323,21 @@ graph TD
   多环境场景。
 * **关键类型**：`Scene`、`SceneCapacity`、`MultiEnvScene`、`Cuboid`、`Capsule`、
   `Cylinder`、`Sphere`、`VoxelGrid`、`TriangleMesh`、`MeshObstacle`、`SelfCollision`、
-  `SceneCollision`、`SweptCollision`、`AttachmentManager`、`ObstacleHandle`。
+  `SceneCollision`、`SweptCollision`、`AttachmentManager`、`ObstacleHandle`、
+  `ClusterSphereFitter`、`ClusterSphereFitConfig`、`ClusterFitResult`、
+  `ClusterMeshFitConfig`、`ClusterMeshFitResult`。
 * **关键方法**：`Scene::new(SceneCapacity)`、`add_cuboid(Cuboid)`、
   `add_sphere(Sphere)`、`Scene::swept_sphere_outside(...)`、
-  `fit_spheres_to_mesh(...)`、`morphit_sphere_fit(...)`、
-  `compute_sphere_fit_metrics(...)`。
+  `fit_spheres_to_mesh(...)`、`cluster_fit_mesh(...)`、`morphit_sphere_fit(...)`、
+  `compute_sphere_fit_metrics(...)`、`Scene::voxel_bounds(handle)`、
+  `Scene::update_voxel_cells(handle, coords, values)`、
+  `Scene::find_by_name(kind, name)`、`Scene::validate_obstacle_pose(name, pose)`。
 * **要点**：查询不分配；默认容量就是部署契约的 `{cuboid: 8, mesh: 2}`；
   `swept_sphere_outside` 是保守上界，用于跳过昂贵的精确查询。
+  `VoxelGrid.dimensions` 是**体素个数**，`bounds()` 才给出米制有向包围；
+  `update_voxel_cells` 用零基唯一 `(x, y, z)` 索引原地写 ESDF，重复或越界是类型化错误；
+  `find_by_name` 与 Python 的 `names` 一样与 enable 掩码无关；
+  障碍物位姿的四元数范数 ≤ `1e-6` 在原始 7 值入口（`validate_obstacle_pose`）被拒。
 * **依赖**：model, types, nalgebra。
 
 ### 5.6 `curobo-cost` — 代价项与代价管理器
@@ -747,6 +755,14 @@ attempt 0            attempt 1            attempt 2 ...
 `EdgeValidator` 决定，而规划器传入的是与轨迹校验相同的精确扫掠碰撞。
 `HaltonSchedule` 保证同一 `sampler_seed` 下采样顺序完全一致。
 
+`BidirectionalRrt::check_samples_feasibility(samples, validator, env_query_idx)`
+与 `MotionPlanner::check_samples_feasibility(samples: &Tensor)` 是 Python
+`BiRRTPlanner.check_samples_feasibility` 的 Rust 对应面：逐行精确 `state_valid`，
+不做插值或分段采样；空批次返回空掩码且不触碰 validator；`env_query_idx` 必须
+每样本一项且小于 `max_batched_lanes`，经 `EdgeValidator::state_valid_with_env`
+解析（默认实现忽略环境并转发 `state_valid`，既有实现者无需改动）。Python 的
+`clone_output` 在 Rust 没有对应物——返回的掩码是自有的。
+
 ### 7.5 批量规划
 
 `BatchMotionPlanner` 为每个容量槽位持有一个独立 `MotionPlanner`（构造期建好）。
@@ -794,10 +810,16 @@ URDF/资产 ──▶ KinematicsModel.spheres ──▶ 每链接球体（可 fi
   voxels_per_grid }`，默认 `{cuboid: 8, mesh: 2}`，与部署契约一致。
 * **网格**：`TriangleMesh` = 三角列表 + 确定性 BVH + 最近点/有符号距离/射线查询。
 * **球体拟合**：`fit_spheres_to_mesh` 在确定性体素网格上取内切球，
+  `cluster_fit_mesh` 用 Cluster 法（占用体素单元 → 最远点种子 → Lloyd 质心 →
+  精确最远角包围半径）给出**完整包含每个单元**的可变半径球，
   `morphit_sphere_fit` 用 MorphIt Adam 目标精修，`compute_sphere_fit_metrics`
-  报告覆盖率/突出量/空隙。
+  报告覆盖率/突出量/空隙。Cluster 的 CPU 端口以顺序 `f32` 归约代替 Warp tile
+  归约，末位可能与 GPU 不同，但确定性一致。
 * **附着体**：`AttachmentManager` 把抓取物的球体装进指定链接，并可与链接惯量
-  合并；不需要重建规划器或模型。
+  合并；不需要重建规划器或模型。`attach_from_scene` 在**首个障碍物坐标系**
+  拟合（与 Python `#763` 一致），默认跟随该障碍物的**当前**世界位姿；
+  `attach_from_scene_with_offset` 用显式 offset 覆盖，`Se3::IDENTITY` 复现旧的
+  世界系拟合行为。
 * **多环境**：`MultiEnvScene` 每环境一个独立 `Scene`，
   `SceneCollision::forward_multi_env` 按批行索引环境，环境间不可越界访问。
 
@@ -981,6 +1003,38 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | `curobo-rollout` 仅占位 | 无独立 rollout API | 语义暂由 cost/optim 承担 |
 | 映射与碰撞示例用合成输入 | 不含相机/仿真器/硬件 I/O | 示例范围内可接受 |
 | 无 C ABI | 只能通过 artifact 契约或 PyO3 集成 | 刻意设计 |
+| curobo-py 门面未暴露新公开名 | `ClusterSphereFitter`、`check_samples_feasibility`、具名 voxel 访问器在旧 7 符号 shim 中尚不可达 | 面层正在 `rust-python-api-parity` 分支重写，随其落地 |
+| 原始位姿入口的阈值只在 curobo-py | `Se3` 构造已在 `1e-7` 前重归一，`1e-7..=1e-6` 带只能由 `Scene::validate_obstacle_pose` 拦下 | 已接入 `curobo-py::pose_to_se3`；其他原始 7 值入口按需接入 |
+| `#773` 的 `goal_query_idx` 未移植 | 本端口一次查询一个 goal，`check_samples_feasibility` 只覆盖 `env_query_idx` | 已在 API 文档记录；多 goal 查询需要时再加 |
+| 按环境区分的附着 offset 未移植 | 上游 `#812` 用 `Pose.from_batch_list` 每环境解析 offset，`AttachmentManager` 只接受一个 `&mut Scene` | 单环境 API 限制，记录而非伪装 |
+| `add_*`/`update_*` 仍列出 `DegeneratePose` | 已校验的 `Se3` 不可能携带退化四元数，该分支实际不可达 | 真正的 `1e-6` 门禁在 `Scene::validate_obstacle_pose`；文档已注明不可达，收敛留待下一 pass |
+| `cluster_fit_mesh` 对平面网格更严格 | 零厚度包围盒直接 `MeshVolume` 错误，上游会继续体素化 | 刻意偏差，测试已固化 |
+| `ClusterMeshFitResult.fit` 保留禁用槽 | 上游 `cluster_fit_mesh` 只返回启用球 | 便于审计 `cell_groups`，文档标注 |
+| 网格体素化的 SAT 容差有 1 µm 绝对下限 | `separated_along` 的 `scale.max(1.0)` 让亚毫米网格的投影容差不再随尺度缩小，壳层偏厚（保守，不会漏覆盖） | 与 `ROUNDING_GUARD` 一并可调 |
+| `MotionPlannerError::Graph(String)` | 丢失 `GraphError` 结构，测试匹配 Debug 文本 | 需要类型化变体 |
+| 大网格分配不可失败 | `cluster_fit_mesh` 的 `MAX_GRID_POINTS` 上限内用 infallible `vec!` | 可加 `try_reserve` 或下调上限 |
+
+### 17.1 上游 Python 同步记录（`origin/main` 至 `6ff3042`）
+
+2026-12 合并了官方 15 个提交（基线 `163e335`）。逐条判定：
+
+| 提交 | 结论 |
+| --- | --- |
+| #812 场景缓存统一 / voxel 单位与局部写 | **已移植**：`bounds`、`update_voxel_cells`、`find_by_name`、位姿校验；先查容量、再拒同类别重名（跨类别允许；mesh 的重名规则比上游更严） |
+| #763 / #764 附着拟合坐标系与单球 batch 维 | **已移植** #763：在首个障碍物坐标系拟合，默认跟随其当前位姿，显式 offset 覆盖；#764 N/A（`Vec` 不存在 batch 维挤压问题） |
+| #811 碰撞 kernel 按障碍物类型编译 | N/A：CubeCL 路线无 AOT cubin 与 CUDA graph；若导出 AOT 需按类型独立编译 |
+| #787 mesh SDF 梯度符号 | **已一致**：本端口早就返回 `-grad(sdf)`；本次只改文档并加内部/外部梯度测试 |
+| #786 Cluster 球拟合 | **已移植**：`sphere_fit_cluster.rs` + `cluster_fit_mesh` |
+| #773 RRT 样本可行性 | **已移植**：`BidirectionalRrt` / `MotionPlanner::check_samples_feasibility`；`goal_query_idx` 未移植（单 goal 查询） |
+| #775 CUDA 设备属性统一 | N/A：无 CUDA 后端；`curobo-gpu::DeviceProperties` 是 CubeCL adapter 限制 |
+| #780/#781 Pose 单位置构造 / squeeze 后同步 batch | N/A：`Pose` 恒持 position + quaternion，`from_position` 已支持任意 batch |
+| #779 camera resolution clone | N/A：`CameraObservation` 无 resolution 元数据，`Clone` 即深拷贝 |
+| #784 MPC `multi_env` / `max_batch_size` | N/A：Rust MPC 单环境；多环境 MPC 落地时须沿用该规则 |
+| #790 MPC `tool_frames` 子集校验 | N/A：Rust 无该用户输入面；IK 的 `reordered_goals` 与 Python `reorder_links` 同规则（goal 必须覆盖模型全部帧） |
+| #778 无 Triton 关闭 `torch.compile`、#805 文档构建 | N/A：纯 Python/CI |
+
+**Tier 2 说明**：Cluster 拟合、附着坐标系、样本可行性均只有 Tier 1（解析/自洽）
+证据；本机无 CUDA 宿主，Python-oracle 与 CUDA parity 仍按门禁 G3 记为 blocked。
 
 ---
 

@@ -51,5 +51,11 @@ wgpu path uses software capture.
   conditional CUDA graph path is not shipped.
 - Only the committed Franka fixture is supported by the examples. Mapping and
   collision examples use synthetic in-memory inputs.
+- The `curobo-py` shim still exports the legacy surface: `ClusterSphereFitter`,
+  `MotionPlanner::check_samples_feasibility`, and the named voxel accessors are
+  available from the Rust crates but not yet bound in the Python facade.
+- Cluster sphere fit, obstacle-frame attachment, and sample feasibility carry
+  Tier 1 analytical/self-consistency evidence only; their Python-oracle and CUDA
+  parity remain blocked under gate G3.
 - A Metal or CUDA job without a configured matching runner records an explicit
   blocked artifact. It does not silently pass and does not block CPU-only PRs.

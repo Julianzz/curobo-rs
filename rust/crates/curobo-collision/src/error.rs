@@ -16,6 +16,22 @@ pub enum SceneError {
         /// Configured capacity of that category.
         capacity: usize,
     },
+    /// A same-category obstacle already holds this name.
+    ///
+    /// Python rejects a duplicate name inside one category on add for
+    /// `data_cuboid`, `data_capsule`, `data_cylinder`, and `data_voxel`, and it
+    /// checks capacity first. Its name lists include disabled obstacles, and no
+    /// type de-duplicates names on a batch reload. `data_mesh.add` checks capacity
+    /// only, so this port's mesh rule is deliberately stricter than upstream: it
+    /// keeps [`crate::Scene::find_by_name`] unambiguous. Names stay free across
+    /// categories, so a cuboid and a voxel grid may share one.
+    #[error("{kind:?} obstacle named '{name}' already exists in this scene")]
+    DuplicateName {
+        /// Category the name is already used in.
+        kind: ObstacleType,
+        /// Duplicate name.
+        name: String,
+    },
     /// The handle is stale (removed, cleared, or never issued by this scene).
     #[error("obstacle {handle:?} is not present in this scene")]
     UnknownObstacle {
@@ -69,6 +85,37 @@ pub enum SceneError {
     VoxelOverflow {
         /// Name of the overflowing field.
         field: &'static str,
+    },
+    /// A voxel cell coordinate is outside its grid's dimensions.
+    #[error(
+        "voxel coordinate {coordinate:?} of obstacle {obstacle:?} is outside the grid: \
+         axis {axis} has {voxels} voxels"
+    )]
+    VoxelCoordinate {
+        /// Name of the voxel grid obstacle.
+        obstacle: String,
+        /// Zero-based grid-local coordinate supplied by the caller.
+        coordinate: [u32; 3],
+        /// Out-of-range axis: `"x"`, `"y"`, or `"z"`.
+        axis: &'static str,
+        /// Voxel count of the grid along that axis.
+        voxels: usize,
+    },
+    /// The same voxel cell coordinate was written twice, which is ambiguous.
+    #[error("voxel coordinate {coordinate:?} of obstacle {obstacle:?} is written more than once")]
+    DuplicateVoxelCoordinate {
+        /// Name of the voxel grid obstacle.
+        obstacle: String,
+        /// Grid-local coordinate that the caller repeated.
+        coordinate: [u32; 3],
+    },
+    /// An obstacle pose carries a quaternion too close to zero to be a rotation.
+    #[error("obstacle {obstacle:?} pose quaternion norm {norm} is at or below 1e-6")]
+    DegeneratePose {
+        /// Name of the obstacle whose pose failed the check.
+        obstacle: String,
+        /// Measured quaternion norm.
+        norm: f32,
     },
     /// A collision buffer could not be built for the query shape.
     #[error("invalid query shape: {0}")]

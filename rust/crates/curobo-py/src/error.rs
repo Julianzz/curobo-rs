@@ -21,6 +21,12 @@ pub(crate) fn require_finite(name: &str, values: &[f32]) -> PyResult<()> {
 
 pub(crate) fn pose_to_se3(name: &str, pose: [f32; 7]) -> PyResult<Se3> {
     require_finite(name, &pose)?;
+    // Parity with Python `validate_obstacle_pose`: a raw seven-value pose whose
+    // quaternion norm is at or below 1e-6 is a caller error. `Se3` construction
+    // renormalizes above 1e-7, so only this raw front door can reject the
+    // 1e-7..=1e-6 band that upstream rejects.
+    curobo_collision::Scene::validate_obstacle_pose(name, pose)
+        .map_err(|error| value_error("pose quaternion", error))?;
     let translation = Vec3::from_array([pose[0], pose[1], pose[2]])
         .map_err(|error| value_error("pose translation", error))?;
     let rotation = Quat::from_array([pose[3], pose[4], pose[5], pose[6]])

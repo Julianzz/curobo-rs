@@ -688,6 +688,24 @@ impl MotionPlanner {
             })
     }
 
+    /// Validator used by every graph search and sample-feasibility query.
+    ///
+    /// A single constructor keeps the acceptance used for planned starts and
+    /// for [`MotionPlanner::check_samples_feasibility`] identical.
+    fn edge_validator(&self) -> BoundsValidator<'_> {
+        BoundsValidator {
+            kinematics: self.trajopt.kinematics(),
+            scene: self.trajopt.scene(),
+            lower: &self.lower,
+            upper: &self.upper,
+            joint_names: self.trajopt.joint_names(),
+            enabled_links: &self.enabled_links,
+            sphere_owners: &self.sphere_owners,
+            steps: self.cfg.edge_validation_steps,
+            margin: self.cfg.collision_margin,
+        }
+    }
+
     fn graph_attempt(
         &mut self,
         start: &JointState,
@@ -696,17 +714,7 @@ impl MotionPlanner {
         let start_values = start.position().data().to_vec();
         let goal_values = goal.position().data().to_vec();
         let query = {
-            let validator = BoundsValidator {
-                kinematics: self.trajopt.kinematics(),
-                scene: self.trajopt.scene(),
-                lower: &self.lower,
-                upper: &self.upper,
-                joint_names: self.trajopt.joint_names(),
-                enabled_links: &self.enabled_links,
-                sphere_owners: &self.sphere_owners,
-                steps: self.cfg.edge_validation_steps,
-                margin: self.cfg.collision_margin,
-            };
+            let validator = self.edge_validator();
             self.graph
                 .find_path(&start_values, &goal_values, &validator)
         }
@@ -975,6 +983,78 @@ impl MotionPlanner {
         max_attempts: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
         self.plan_joint_goal(start, goal, max_attempts, true)
+    }
+
+    /// Evaluate exact per-sample state feasibility through the graph validator.
+    ///
+    /// This is the Rust API-parity surface for Python
+    /// `BiRRTPlanner.check_samples_feasibility`: `samples` is a rank-2
+    /// `[batch, dof]` tensor whose rows are tested with the same exact state
+    /// validator the planner's own graph search uses. Exactness matters here:
+    /// an approximation could accept a start the planner later rejects as
+    /// `InvalidStart`, or a waypoint whose exact edge segment it later
+    /// rejects, so a cheap approximation would disagree with the planner.
+    ///
+    /// The Python `clone_output` flag has no analogue: the returned mask is
+    /// owned, so there is no borrowed internal buffer to clone or lend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MotionPlannerError::Destroyed`] after [`MotionPlanner::destroy`],
+    /// [`MotionPlannerError::InvalidInput`] when `samples` is not rank 2, does
+    /// not have one column per joint, or is not finite, and
+    /// [`MotionPlannerError::Graph`] for a malformed or out-of-range
+    /// `env_query_idx`. An empty batch returns an empty mask without
+    /// consulting the validator.
+    pub fn check_samples_feasibility(
+        &self,
+        samples: &Tensor,
+    ) -> Result<Vec<bool>, MotionPlannerError> {
+        self.check_samples_feasibility_with_env(samples, None)
+    }
+
+    /// [`MotionPlanner::check_samples_feasibility`] with per-sample environments.
+    ///
+    /// The composed planner owns one world, so its graph configuration exposes
+    /// a single environment lane; an index other than `0` is rejected. The
+    /// validator's default [`EdgeValidator::state_valid_with_env`] ignores the
+    /// index, so every sample is tested against that same world.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`MotionPlanner::check_samples_feasibility`],
+    /// plus a [`MotionPlannerError::Graph`] error for a wrong-length or
+    /// out-of-range index list.
+    pub fn check_samples_feasibility_with_env(
+        &self,
+        samples: &Tensor,
+        env_query_idx: Option<&[usize]>,
+    ) -> Result<Vec<bool>, MotionPlannerError> {
+        self.ensure_active()?;
+        let shape = samples.shape();
+        if shape.len() != 2 {
+            return Err(MotionPlannerError::InvalidInput(
+                "samples must be a rank-2 tensor",
+            ));
+        }
+        let dof = self.joint_names().len();
+        if shape[1] != dof {
+            return Err(MotionPlannerError::InvalidInput(
+                "samples must have one column per joint",
+            ));
+        }
+        if !samples.is_finite() {
+            return Err(MotionPlannerError::InvalidInput("samples must be finite"));
+        }
+        let rows = samples
+            .data()
+            .chunks_exact(dof)
+            .map(<[f32]>::to_vec)
+            .collect::<Vec<_>>();
+        let validator = self.edge_validator();
+        self.graph
+            .check_samples_feasibility(&rows, &validator, env_query_idx)
+            .map_err(|error| MotionPlannerError::Graph(format!("{error:?}")))
     }
 
     /// Plan a tool-pose path using the planner's single owned IK solver.

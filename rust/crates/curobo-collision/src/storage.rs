@@ -196,6 +196,19 @@ impl<T: Primitive> Storage<T> {
                 kind: self.kind,
                 capacity: self.slots.len(),
             })?;
+        // Python checks capacity first and then rejects a duplicate name inside
+        // one category (`data_cuboid.add`, `data_capsule.add`, ...). Its name
+        // lists include disabled obstacles, so this scans every live entry rather
+        // than the collision-visible ones. Names stay free across categories.
+        if self
+            .iter_all()
+            .any(|(_, entry)| entry.data.name() == data.name())
+        {
+            return Err(SceneError::DuplicateName {
+                kind: self.kind,
+                name: data.name().to_owned(),
+            });
+        }
         let slot = &mut self.slots[index];
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.entry = Some(Entry::new(data));
@@ -236,6 +249,19 @@ impl<T: Primitive> Storage<T> {
     }
 
     pub(crate) fn replace(&mut self, handle: ObstacleHandle, data: T) -> Result<(), SceneError> {
+        let target = self.slot_index(handle)?;
+        // A replacement carries its own name, so it can rename an obstacle. Keep
+        // one name per category here as well, otherwise a name lookup would
+        // become ambiguous. Python updates address obstacles by their (immutable)
+        // name and therefore needs no equivalent check.
+        if self.iter_all().any(|(other, entry)| {
+            other.index() as usize != target && entry.data.name() == data.name()
+        }) {
+            return Err(SceneError::DuplicateName {
+                kind: self.kind,
+                name: data.name().to_owned(),
+            });
+        }
         self.get_mut(handle)?.replace(data);
         Ok(())
     }
@@ -278,18 +304,25 @@ impl<T: Primitive> Storage<T> {
         }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
+    /// Every live obstacle, whether or not the collision queries visit it.
+    ///
+    /// Name lookups use this so a disabled obstacle still resolves, matching
+    /// Python's `names` lists, which are independent of the enable mask. Every
+    /// collision and swept query uses [`Storage::iter`], which skips disabled
+    /// entries.
+    pub(crate) fn iter_all(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
-            slot.entry
-                .as_ref()
-                .filter(|entry| entry.enabled)
-                .map(|entry| {
-                    (
-                        ObstacleHandle::new(self.kind, index as u32, slot.generation),
-                        entry,
-                    )
-                })
+            slot.entry.as_ref().map(|entry| {
+                (
+                    ObstacleHandle::new(self.kind, index as u32, slot.generation),
+                    entry,
+                )
+            })
         })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObstacleHandle, &Entry<T>)> {
+        self.iter_all().filter(|(_, entry)| entry.enabled)
     }
 
     pub(crate) fn nearest(&self, world: Vec3) -> Option<(ObstacleHandle, f32)> {

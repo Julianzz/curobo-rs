@@ -701,6 +701,8 @@ fn sphere_attachment_golden_rejects_over_capacity_and_fits_mesh_obstacles() {
     let handle = scene
         .add_mesh(MeshObstacle::new("finger", obstacle_pose, mesh))
         .expect("the finger fits the scene");
+    // The fit is in the obstacle frame, so the world-to-link transform at this
+    // obstacle pose maps it back onto the mesh's own bounds.
     let fitted = manager
         .attach_from_scene(
             &mut scene,
@@ -710,7 +712,7 @@ fn sphere_attachment_golden_rejects_over_capacity_and_fits_mesh_obstacles() {
                 num_spheres: 4,
                 minimum_radius: 0.0,
             },
-            obstacle_pose,
+            obstacle_pose.inverse(),
         )
         .expect("the finger obstacle attaches");
     assert!(!fitted.spheres.is_empty(), "the finger fit found centers");
@@ -722,8 +724,8 @@ fn sphere_attachment_golden_rejects_over_capacity_and_fits_mesh_obstacles() {
         .to_vec();
     for sphere in &installed[..fitted.spheres.len()] {
         for axis in 0..3 {
-            let minimum = lower[axis] + 2.0 * obstacle_pose.translation().to_array()[axis];
-            let maximum = upper[axis] + 2.0 * obstacle_pose.translation().to_array()[axis];
+            let minimum = lower[axis];
+            let maximum = upper[axis];
             assert!(
                 sphere.center[axis] >= minimum && sphere.center[axis] <= maximum,
                 "installed sphere {axis} {} is inside the posed finger bounds [{minimum}, {maximum}]",

@@ -14,8 +14,8 @@
 //!   preallocated slots, disabling unused slots with a `-100` radius, the C++
 //!   `LinkSphereAttachment` contract;
 //! * [`AttachmentManager::attach_from_scene`] additionally fits the spheres from
-//!   scene obstacles and disables their world copies, mirroring
-//!   `attach_from_scene` in Python;
+//!   scene obstacles in the first obstacle's frame and disables their world
+//!   copies, mirroring `attach_from_scene` in Python;
 //! * [`AttachmentManager::detach`] restores the nominal spheres, the nominal
 //!   inertial properties, and the world obstacles, and is a documented no-op
 //!   when nothing is attached;
@@ -326,13 +326,32 @@ impl AttachmentManager {
     /// Fit the named scene obstacles, install them in `link`, and disable their
     /// world copies.
     ///
-    /// The obstacles are combined in the scene's world frame and fitted there,
-    /// so `object_in_link` must map the world frame into `link` (that is, the
-    /// link pose inverse). Their world entries stay allocated with their handles
-    /// and geometry, and only stop taking part in the collision queries; a later
+    /// The group is fitted in the frame of its *first* obstacle, as the Python
+    /// `_obstacles_to_trimesh` does: a mesh contributes its own vertices, a
+    /// cuboid its corners in its own local frame, and every later obstacle is
+    /// expressed in that frame with `first_pose.inverse().compose(handle_pose)`,
+    /// so a mixed cuboid and mesh group is combined rigidly.
+    ///
+    /// The returned [`SphereFitResult`] is therefore in that obstacle frame, and
+    /// the fit follows the obstacle's *current* pose: a pose changed by
+    /// [`Scene::update_pose`] places the installed spheres at its new world
+    /// position, exactly as Python `attach_from_scene` defaults
+    /// `world_objects_pose_offset` to the first obstacle's scene pose. To fit
+    /// against a fixed pose instead, use
+    /// [`AttachmentManager::attach_from_scene_with_offset`].
+    ///
+    /// `object_in_link` maps the world frame into `link`, so a fitted center
+    /// lands at `object_in_link(first_pose(center))` in the link frame. The
+    /// obstacles' world entries stay allocated with their handles and geometry,
+    /// and only stop taking part in the collision queries; a later
     /// [`AttachmentManager::detach`] re-enables them. An existing attachment on
     /// the same link is detached first, so its world obstacles are re-enabled
     /// before the new fit is installed.
+    ///
+    /// The Python sibling of this fit also keeps the sphere batch dimension when
+    /// a single sphere is fitted (#764, reshaping the transformed centers to
+    /// `[n, 3]`); spheres are a `Vec` here, so that shape regression has no
+    /// analogue in this port.
     ///
     /// # Errors
     ///
@@ -347,14 +366,68 @@ impl AttachmentManager {
         config: SphereFitConfig,
         object_in_link: Se3,
     ) -> Result<SphereFitResult, AttachmentError> {
+        self.attach_from_scene_with_offset(scene, link, handles, config, object_in_link, None)
+    }
+
+    /// [`AttachmentManager::attach_from_scene`] with an explicit fit-frame pose.
+    ///
+    /// `world_objects_pose_offset` is the pose of the frame the group is fitted
+    /// in, the Python `world_objects_pose_offset`: `None` uses the first
+    /// obstacle's current scene pose, while a supplied offset wins. With an
+    /// explicit offset the fitted spheres are placed by it rather than by the
+    /// obstacle, and its inverse expresses every obstacle in the fit frame with
+    /// `offset.inverse().compose(handle_pose)`.
+    ///
+    /// The pre-#763 public behavior, a fit in the world frame installed with
+    /// `object_in_link` as a world-to-link transform, is reachable only through
+    /// this path, with [`Se3::IDENTITY`] as the offset: the identity fit frame
+    /// keeps the world geometry unchanged, and `object_in_link` then maps it into
+    /// the link exactly once.
+    ///
+    /// The returned [`SphereFitResult`] is in the fit frame; see
+    /// [`AttachmentManager::attach_from_scene`] for the containment, disable, and
+    /// detach contracts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`AttachmentManager::attach_from_scene`] errors, and the
+    /// [`SceneError`] of reading the first obstacle's pose when
+    /// `world_objects_pose_offset` is `None`.
+    pub fn attach_from_scene_with_offset(
+        &mut self,
+        scene: &mut Scene,
+        link: &str,
+        handles: &[ObstacleHandle],
+        config: SphereFitConfig,
+        object_in_link: Se3,
+        world_objects_pose_offset: Option<Se3>,
+    ) -> Result<SphereFitResult, AttachmentError> {
         let position = self.position(link)?;
         if handles.is_empty() {
             return Err(AttachmentError::NoSpheres);
         }
-        let mesh = combined_mesh(scene, handles)?;
+        let first = handles.first().copied().ok_or(AttachmentError::NoSpheres)?;
+        let reference_pose = match world_objects_pose_offset {
+            Some(offset) => offset,
+            None => obstacle_pose(scene, first)?,
+        };
+        let mesh = combined_mesh(scene, handles, reference_pose)?;
         let fitted = fit_spheres_to_mesh(&mesh, config)?;
+        let world_spheres: Vec<curobo_model::CollisionSphere> = fitted
+            .spheres
+            .iter()
+            .enumerate()
+            .map(|(index, sphere)| {
+                let local = Vec3::from_array(sphere.center)
+                    .map_err(|_| AttachmentError::NonFiniteSphere { index })?;
+                Ok(curobo_model::CollisionSphere {
+                    center: reference_pose.transform_point(local).to_array(),
+                    radius: sphere.radius,
+                })
+            })
+            .collect::<Result<_, AttachmentError>>()?;
         self.detach(scene, Some(link))?;
-        self.install(position, &fitted.spheres, object_in_link)?;
+        self.install(position, &world_spheres, object_in_link)?;
         let record = self.attachments.entry(link.to_string()).or_default();
         for handle in handles {
             scene.set_obstacle_enabled(*handle, false)?;
@@ -633,28 +706,53 @@ fn add_parallel_axis(inertia: &mut [f32; 6], mass: f32, offset: Vec3) {
     inertia[5] -= mass * y * z;
 }
 
-/// Combine the selected scene obstacles into one world-frame triangle mesh.
+/// Current world pose of one attachable obstacle.
+fn obstacle_pose(scene: &Scene, handle: ObstacleHandle) -> Result<Se3, AttachmentError> {
+    match handle.obstacle_type() {
+        ObstacleType::Cuboid => Ok(scene.cuboid(handle)?.pose),
+        ObstacleType::Mesh => Ok(scene.mesh(handle)?.pose),
+        kind => Err(AttachmentError::UnsupportedObstacle { kind }),
+    }
+}
+
+/// Combine the selected scene obstacles into one mesh in `reference_pose`'s
+/// frame.
+///
+/// Each obstacle contributes its own local geometry — the mesh vertices
+/// unchanged, the cuboid corners in the cuboid frame — and is then expressed by
+/// `reference_pose.inverse().compose(handle_pose)`. With the first obstacle's
+/// own pose as reference that transform is the identity for the first obstacle
+/// and `first_pose.inverse().compose(handle_pose)` for every later one, matching
+/// Python `_obstacles_to_trimesh`.
 fn combined_mesh(
     scene: &Scene,
     handles: &[ObstacleHandle],
+    reference_pose: Se3,
 ) -> Result<TriangleMesh, AttachmentError> {
     let mut vertices: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
     for handle in handles {
-        let (mesh_vertices, mesh_triangles) = match handle.obstacle_type() {
+        let (local_vertices, local_triangles, pose) = match handle.obstacle_type() {
             ObstacleType::Cuboid => {
                 let cuboid = scene.cuboid(*handle)?;
-                cuboid_mesh(cuboid)
+                let (vertices, triangles) = cuboid_local_mesh(cuboid);
+                (vertices, triangles, cuboid.pose)
             }
             ObstacleType::Mesh => {
                 let obstacle = scene.mesh(*handle)?;
-                transformed_mesh(&obstacle.mesh, obstacle.pose)
+                let (vertices, triangles) = local_mesh(&obstacle.mesh);
+                (vertices, triangles, obstacle.pose)
             }
             kind => return Err(AttachmentError::UnsupportedObstacle { kind }),
         };
+        let relative = reference_pose.inverse().compose(pose);
         let offset = vertices.len() as u32;
-        vertices.extend(mesh_vertices);
-        for triangle in mesh_triangles {
+        vertices.extend(
+            local_vertices
+                .into_iter()
+                .map(|vertex| relative.transform_point(vertex)),
+        );
+        for triangle in local_triangles {
             triangles.push([
                 triangle[0] + offset,
                 triangle[1] + offset,
@@ -665,8 +763,8 @@ fn combined_mesh(
     Ok(TriangleMesh::from_triangles(vertices, triangles)?)
 }
 
-/// World-frame corners and triangles of a cuboid.
-fn cuboid_mesh(cuboid: &crate::primitive::Cuboid) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+/// Corners and triangles of a cuboid in its own frame.
+fn cuboid_local_mesh(cuboid: &crate::primitive::Cuboid) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let half = [
         cuboid.dimensions[0] * 0.5,
         cuboid.dimensions[1] * 0.5,
@@ -685,14 +783,12 @@ fn cuboid_mesh(cuboid: &crate::primitive::Cuboid) -> (Vec<Vec3>, Vec<[u32; 3]>) 
     let vertices = corners
         .iter()
         .map(|corner| {
-            cuboid.pose.transform_point(
-                Vec3::from_array([
-                    corner[0] * half[0],
-                    corner[1] * half[1],
-                    corner[2] * half[2],
-                ])
-                .expect("a validated cuboid has finite corners"),
-            )
+            Vec3::from_array([
+                corner[0] * half[0],
+                corner[1] * half[1],
+                corner[2] * half[2],
+            ])
+            .expect("a validated cuboid has finite corners")
         })
         .collect();
     let triangles = vec![
@@ -712,16 +808,14 @@ fn cuboid_mesh(cuboid: &crate::primitive::Cuboid) -> (Vec<Vec3>, Vec<[u32; 3]>) 
     (vertices, triangles)
 }
 
-/// World-frame copies of a mesh obstacle's triangles.
-fn transformed_mesh(mesh: &TriangleMesh, pose: Se3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+/// Copies of a mesh obstacle's triangles in the mesh frame.
+fn local_mesh(mesh: &TriangleMesh) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let count = mesh.triangle_count();
     let mut vertices = Vec::with_capacity(count * 3);
     let mut triangles = Vec::with_capacity(count);
     for index in 0..count {
         let corners = mesh.triangle(index).expect("a triangle index is in range");
-        for corner in corners {
-            vertices.push(pose.transform_point(corner));
-        }
+        vertices.extend(corners);
         let base = (index * 3) as u32;
         triangles.push([base, base + 1, base + 2]);
     }

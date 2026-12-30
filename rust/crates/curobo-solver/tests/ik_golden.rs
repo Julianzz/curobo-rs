@@ -54,6 +54,13 @@ const TWO_LINK_URDF: &str = r#"<?xml version="1.0"?>
 const LINK_LENGTHS: [f32; 2] = [1.0, 0.5];
 
 fn two_link_kinematics(with_spheres: bool) -> Kinematics {
+    two_link_kinematics_with_tool_frames(with_spheres, vec!["tool".to_owned()])
+}
+
+fn two_link_kinematics_with_tool_frames(
+    with_spheres: bool,
+    tool_frames: Vec<String>,
+) -> Kinematics {
     let collision_link_names = if with_spheres {
         vec!["link1".to_owned(), "link2".to_owned(), "tool".to_owned()]
     } else {
@@ -93,7 +100,7 @@ fn two_link_kinematics(with_spheres: bool) -> Kinematics {
         collision_sphere_buffer: Some(SphereBuffer::Scalar(0.0)),
         collision_spheres,
         cspace: None,
-        tool_frames: vec!["tool".to_owned()],
+        tool_frames,
         extra_collision_spheres: None,
         extra_links: Vec::new(),
         lock_joints: None,
@@ -474,6 +481,70 @@ fn ik_golden_unknown_tool_frame_is_typed() {
     match solver.solve_pose(&goal, None, None, 1) {
         Err(IkError::UnknownToolFrame { name }) => assert_eq!(name, "missing_tool"),
         other => panic!("expected a typed unknown tool frame, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn ik_golden_multi_frame_goal_order_is_caller_independent() {
+    // Python `GoalToolPose.reorder_links` requires the model's frames to be a
+    // subset of the goal's frames and then selects them in model order, so the
+    // caller's frame order is not significant while a missing model frame is an
+    // error. Upstream #790 changed the MPC-side membership check from a list
+    // comparison to a set test; this pins the matching rule on the Rust side so
+    // a future refactor of `reordered_goals` cannot silently flip it.
+    let kinematics =
+        two_link_kinematics_with_tool_frames(false, vec!["tool".to_owned(), "link2".to_owned()]);
+    assert_eq!(kinematics.tool_frames().len(), 2);
+    let mut solver = IkSolver::new(kinematics.clone(), two_link_cfg()).expect("the solver builds");
+    let target_state = joint_state(&kinematics, &[0.4, -0.35], false);
+    let target_kinematics = kinematics
+        .forward(&target_state)
+        .expect("forward kinematics evaluates");
+    let targets = target_kinematics.tool_poses();
+    let tool_pose = targets
+        .get_link_pose("tool")
+        .expect("tool is a configured frame");
+    let link2_pose = targets
+        .get_link_pose("link2")
+        .expect("link2 is a configured frame");
+    // The goal names both frames in the reverse of the model order.
+    let goal = GoalToolPose::from_poses(
+        &[
+            ("link2".to_owned(), link2_pose.clone()),
+            ("tool".to_owned(), tool_pose.clone()),
+        ],
+        1,
+    )
+    .expect("the goal builds");
+    let current = joint_state(&kinematics, &[0.0, 0.0], false);
+    let result = solver
+        .solve_pose(&goal, Some(&current), None, 1)
+        .expect("a goal naming every configured frame is accepted whatever its order");
+    assert!(
+        result.any_success(),
+        "a reachable two-frame goal must solve after model-order reordering"
+    );
+    let solved = kinematics
+        .forward(&result.solution_joint_state())
+        .expect("forward kinematics evaluates the solution")
+        .tool_poses()
+        .get_link_pose("link2")
+        .expect("link2 is a configured frame");
+    for axis in 0..3 {
+        assert!(
+            (solved.position().data()[axis] - link2_pose.position().data()[axis]).abs() <= 5.0e-3,
+            "solved link2 position axis {axis} reproduces the named goal"
+        );
+    }
+    // A goal that omits a configured frame is rejected by the reorder contract.
+    let partial = GoalToolPose::from_poses(&[("link2".to_owned(), link2_pose)], 1)
+        .expect("the one-frame goal builds");
+    match solver.solve_pose(&partial, Some(&current), None, 1) {
+        Err(IkError::UnknownToolFrame { name }) => assert_eq!(name, "tool"),
+        other => panic!(
+            "expected the missing configured frame to be typed, got {:?}",
+            other.err()
+        ),
     }
 }
 
