@@ -54,6 +54,36 @@ cargo run -p curobo-bench --bin fetch-robometrics -- \
 The benchmark exits 2 whenever a gate is `blocked` or `fail`. The report path is
 printed on stdout and defaults to `rust/target/curobo-bench/report-<backend>-<mode>.json`.
 
+## CI baseline comparison
+
+`.github/workflows/rust-bench-baseline.yml` turns the report into a baseline
+check on the fork (`Julianzz/curobo-rs`).
+
+* **CPU job** runs on a GitHub-hosted runner with
+  `CUROBO_BENCH_PORTABLE=0` (no Vulkan adapter there, so the portable gate stays
+  `blocked` instead of aborting the run), then compares every workload median
+  with the most recent *successful* run of the same workflow. The baseline is
+  therefore measured on the same runner class, not on an unrelated machine. The
+  first successful run only records a reference; the comparison is printed in
+  the job summary and the report is kept as the `curobo-bench-report` artifact.
+* **GPU job** is skipped unless the repository variables
+  `CUROBO_GPU_BENCH_ENABLED=true` and `CUROBO_GPU_RUNNER_LABELS` (a JSON label
+  array such as `["self-hosted","gpu-bench"]`) are set. It records the skip in
+  the summary; it never looks like a pass.
+* Missing fixtures (`baseline-rtx5090.json`, `metal-first.json`) are not
+  created by this workflow, so `baseline_present`, `cuda_1_5x` and
+  `metal_first_1_2x` stay `blocked` and are repeated in the comparison output.
+* `workflow_dispatch` takes `samples` and `regression_threshold`. Compare
+  reports locally with:
+
+```bash
+python3 rust/tools/compare_bench_reports.py old.json new.json --threshold 2.0
+```
+
+Failure conditions are a workload median above `baseline × threshold` or new
+failing samples; a workload missing from either report is reported as
+incomparable rather than counted as a pass.
+
 ## Measured cross-implementation comparison (2026-12)
 
 Same robot (`franka.yml`), same 20-problem corpus, warm medians over 30 samples
