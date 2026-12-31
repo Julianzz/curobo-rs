@@ -125,8 +125,6 @@ jobs:
     name: Linux CPU + cubecl-wgpu (Vulkan lavapipe)
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    env:
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     defaults:
       run:
         working-directory: rust
@@ -146,6 +144,20 @@ jobs:
 
       - name: Install lavapipe
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Locate the software Vulkan ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          ls -l /usr/share/vulkan/icd.d/ | tee artifacts/icd-list.txt
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -iname 'lvp_icd*.json' | head -n 1)
+          if [ -z "$icd" ]; then
+            echo 'LAVAPIPE_ICD_MISSING' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          echo "using software ICD: $icd" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify software Vulkan adapter
         shell: bash
@@ -171,6 +183,7 @@ jobs:
         with:
           name: rust-linux-adapter-limits
           path: |
+            rust/artifacts/icd-list.txt
             rust/artifacts/vulkaninfo.txt
             rust/artifacts/wgpu-adapter-limits.txt
           if-no-files-found: warn
