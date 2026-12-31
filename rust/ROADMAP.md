@@ -1,8 +1,8 @@
 # cuRobo Rust 端口 · 后续改进计划 v2
 
-基线：`local_main` @ `b511faf`（领先 `origin/main` @ `6ff3042` 共 78 个提交）。
+基线：`local_main` @ `2767370`（领先 `origin/main` @ `6ff3042` 共 87 个提交）。
 完整 facade 与 API gap matrix 在 `rust-python-api-parity` 分支；两分支自 `e438e48`
-分叉，本地侧改动 117 个文件、分支侧 209 个、重叠 6 个文件（见 §4.1）。
+分叉，本地侧改动 123 个文件、分支侧 209 个、重叠 7 个文件（见 §4.1）。
 
 这是一份**带证据**的计划：每条都写明现状（`path:line`）、要动的文件/函数、能实际执行的
 验收命令、风险，以及"在没有 CUDA 宿主的条件下能否证明"。v1 里三处技术判断经复核
@@ -92,7 +92,8 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 `BOUND_TESTED`、1280 `RUST_CAPABLE_UNBOUND`、325 `RUST_MISSING`、48
 `EXPLICITLY_UNSUPPORTED`），校验脚本 `tests/check_gap_matrix.py`。
 
-分叉重叠只有 6 个文件，但都是高改动面：
+分叉重叠共 7 个文件，都是高改动面：
+`.github/workflows/rust-ci.yml`（分支为绑定加了 curobo-py job）、
 `rust/crates/curobo-collision/src/{lib,scene}.rs`、`rust/crates/curobo-motion/src/planner.rs`、
 `rust/crates/curobo-solver/src/solver.rs`、`rust/crates/curobo-trajectory/src/timing.rs`、
 `rust/crates/curobo-py/README.md`。
@@ -180,6 +181,9 @@ T2 完成后补 trajopt 的迭代/分配预算。
 
 ---
 
+逐任务的执行形态（任务卡、验收命令、依赖、决策门）见
+[`EXECUTION_PLAN.md`](EXECUTION_PLAN.md)。
+
 ## 7. 批次与依赖
 
 | 批 | 内容 | 依赖 | 门禁 |
@@ -189,7 +193,7 @@ T2 完成后补 trajopt 的迭代/分配预算。
 | **B3** | T3 自碰撞 + 代价管理器 | B1 | 修复型测试 + 语料成功率不降 |
 | **B4** | T6 retiming | B1 | `timeopt_golden` + dt 断言 |
 | **B5** | T5 多 seed、T4 STATE cspace | B1、B3 | 各自解析/差分测试 |
-| **B6** | P0-2、P0-4、P0-5、P0-9、P0-10（互不相干，可并行） | — | 各带 focused test |
+| **B6** | P0-2、P0-4、P0-5、P0-6、P0-7、P0-9、P0-10（focused test；`planner.rs`/`trajopt.rs` 的改动需串行） | — | 各带 focused test |
 | **B7** | 4.1 分支桥接 | — | 三件套 + `check_gap_matrix.py` |
 | **B8** | 4.2 批次 A→D；4.3 MPC 范围决策 | B7 | facade contract 测试 |
 | **B9** | P2-1…P2-7 harness 与脚本 | — | 报告 schema 与 CI 自检 |

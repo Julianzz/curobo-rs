@@ -9,7 +9,9 @@ request-to-trajectory call chain, the artifact and backend contracts, and the
 validation matrix — is [`RUST_ARCHITECTURE.md`](RUST_ARCHITECTURE.md). A worked,
 function-by-function trace of one planning request is
 [`RUST_PLANNING_WALKTHROUGH.md`](RUST_PLANNING_WALKTHROUGH.md). The prioritized
-follow-up plan is [`ROADMAP.md`](ROADMAP.md).
+follow-up plan is [`ROADMAP.md`](ROADMAP.md), and its executable form — task
+cards, commands, dependencies and decision gates — is
+[`EXECUTION_PLAN.md`](EXECUTION_PLAN.md).
 
 ## Build and run
 
