@@ -1,103 +1,226 @@
-# cuRobo Rust 端口 · 后续改进计划
+# cuRobo Rust 端口 · 后续改进计划 v2
 
-状态基线：`local_main` @ `7bcbf14`（官方 `origin/main` 已合并至 `6ff3042`；本节对应
-`RUST_ARCHITECTURE.md` §17 的已知差距与 §7.2.1 的轨迹优化差异说明）。
+基线：`local_main` @ `b511faf`（领先 `origin/main` @ `6ff3042` 共 78 个提交）。
+完整 facade 与 API gap matrix 在 `rust-python-api-parity` 分支；两分支自 `e438e48`
+分叉，本地侧改动 117 个文件、分支侧 209 个、重叠 6 个文件（见 §4.1）。
 
-优先级：**P0 正确性/契约 → P1 parity/API → P2 性能与证据 → P3 工程清理**。
-每项独立提交，P0 每项必须带 focused test，并在结算态跑
-`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
-`cargo fmt --all -- --check`。
+这是一份**带证据**的计划：每条都写明现状（`path:line`）、要动的文件/函数、能实际执行的
+验收命令、风险，以及"在没有 CUDA 宿主的条件下能否证明"。v1 里三处技术判断经复核
+不成立，已在 §1 勘误。
 
-## P0 · 正确性与契约
+---
 
-### P0-1 轨迹优化升级为梯度型优化（当前最大的行为差距）
-- **现状**：`TrajOptSolver::solve_cspace` 是线性种子 + `alpha = 0.1·step/horizon`
-  松弛；`path_cost` 已算 c-space/力矩/场景球梯度但未使用；`TimeOptSolver` 未被调用；
-  代价只有 c-space、tool-pose、scene collision 三组。
-- **动作**（全部在 `crates/curobo-solver` 与 `crates/curobo-trajectory` 内）：
-  1. 用 `path_cost` 的梯度接 `curobo-optim` 的 L-BFGS 线搜索，替换 `relax_towards_goal`；
-  2. 把 `SelfCollision`、`Bounds` 接进代价栈，权重从
-     `curobo/content/configs/task/trajopt/lbfgs_bspline_trajopt.yml` 映射；
-  3. 用 `SeedFitter` + `TimeOptSolver` 产出 `TimeOptTiming`，对齐 retiming。
-- **验收**：新增"代价单调下降 + 收敛到目标 + 无碰撞"的解析测试；franka 20 题语料
-  100% 成功且末端误差不劣于现状；更新 §7.2.1 与 §17 中"三组代价/启发式松弛"的表述。
-- **阻塞**：轨迹质量与上游的数值 parity 仍属 Tier 2（A100 oracle），见 P2-9。
+## 1. 对 v1 的勘误（先读这一节）
 
-### P0-2 `#773` 的 `goal_query_idx` 未移植
-- `BidirectionalRrt::check_samples_feasibility` 与 `MotionPlanner` 变体增加
-  `goal_query_idx: Option<&[usize]>`，或在文档中把"单 goal 查询"固化为契约并加测试。
-
-### P0-3 `MotionPlannerError::Graph(String)` 丢失结构
-- 改为持 `GraphError` 的变体；`feasibility_golden` 从匹配 Debug 文本改为匹配结构。
-
-### P0-4 大网格分配不可失败
-- `cluster_fit_mesh` 的 `vec![false; cells]`、增长中的 `centers` 改用 `try_reserve`
-  或下调 `MAX_GRID_POINTS`；失败转 `ClusterFitError::Allocation`。
-
-### P0-5 `DegeneratePose` 的文档与守卫收敛
-- 已校验的 `Se3` 不可能携带退化四元数：把 `add_*`/`update_*` 的 `# Errors` 改成
-  "仅 `validate_obstacle_pose` 的原始 7 值入口可触发"，或移除死守卫。
-
-### P0-6 按环境的附着 offset
-- 上游 `#812` 用 `Pose.from_batch_list` 每环境解析 offset；`AttachmentManager` 目前只
-  接受一个 `&mut Scene`。提供 `MultiEnvScene` 入口或 per-env offset 列表。
-
-## P1 · parity 与 API 面
-
-### P1-7 `curobo-py` facade 补齐新公开名
-- 绑定 `ClusterSphereFitter`/`cluster_fit_mesh`、`MotionPlanner::check_samples_feasibility
-  (_with_env)`、`Scene::voxel_bounds/update_voxel_cells/find_by_name/validate_obstacle_pose`。
-- 与 `rust-python-api-parity` 分支合并时同步 gap matrix 与 contract 测试；
-  UNSUPPORTED 登记只允许四类理由。
-
-### P1-8 上游同步流程化
-- 每次 `origin/main` 前进：`git merge` → 列出 Python 侧改动 → 逐条判定 Rust 语义
-  （**已移植 / N/A 理由 / 债务**）→ 更新 §17.1 表与 golden baseline SHA。
-- 把"§17.1 一行一提交"作为固定动作；`N/A` 必须写理由，不得留空。
-
-## P2 · 性能与证据
-
-### P2-9 Tier 2 oracle 固化（把人工 SSH 变成可重复脚本）
-- 本轮已验证：8×A100-SXM4 主机上 `curobo f492df22` + torch 2.7.1+cu126 + warp 1.20.1
-  可跑通 5 套 suite。把环境准备（rsync、独立 Rust 1.95 分发包、rsproxy 镜像、oracle
-  venv）、suite 运行、结果回收写成脚本，记录 SHA 与硬件指纹。
-- 目标：`python_oracle` 的 5 套从 `blocked` 变为 `measured`（不声称性能 SLA）。
-- 注意：主机访问需显式授权；不要在仓库里提交 SSH 主机/用户明文。
-
-### P2-10 单请求延迟
-- 现状已有 `constructed_solvers = 1`、`reused_calls` 递增的证据；补一条 allocation
-  回归基准（`plan_pose`/`plan_cspace` 热路径零分配），并在 P0-1 完成后给 trajopt 设
-  耗时预算。
-
-### P2-11 批量加速路线
-- `cubecl-wgpu`（Vulkan）已在 A100 实测：32,768 状态自碰撞 191.3 ms → 0.95 ms
-  （200.6×，输出差 2.3e-10）；能力探针确认 `NVIDIA A100-SXM4-80GB (cubecl-wgpu, vulkan)`。
-- 待办：把该路线纳入常规基准产物；CUDA graph 契约继续需要 NVIDIA runner，否则记录
-  `blocked`（当前纪律：不伪造 PASS）。
-
-### P2-12 性能对比可复现
-- 把本轮对比脚本（Python 探针 + bench 环境变量 + 两列口径说明）收进 `rust/tools/`，
-  使 `fixtures/bench/README.md` 的表可一键复现；F3 证据保留在 `fixtures/bench/` 的
-  基线 schema 内，不新增临时产物。
-
-## P3 · 工程清理
-
-- **P3-13** `cargo doc` 的私有链接警告（`Cuboid::validate` 等）改为指向公开项或去掉链接。
-- **P3-14** 图配置的 `max_batched_lanes` 兼任环境上界：拆出独立 env 上界，或在文档
-  明确"lanes == envs"。
-- **P3-15** `ObstacleHandle::index()` 语义说明：Rust 复用最低空槽，Python 追加
-  `current_count`，两者索引不保证一致（handle 是唯一身份）。
-- **P3-16** `Storage::count()` 计入禁用项的理由写进文档（与 Python 容量语义对齐）。
-
-## 节奏与验收
-
-| 阶段 | 内容 | 门禁 |
+| v1 说法 | 复核结果 | 证据 |
 | --- | --- | --- |
-| 第一轮 | P0-1 ～ P0-6 | focused tests + 全量三件套；P0-1 需一次 oracle 评审 |
-| 第二轮 | P1-7、P1-8 | facade contract 测试 + gap matrix 同步 |
-| 第三轮 | P2-9 ～ P2-12 | 远程 suite 证据落盘；无 SSH 明文；blocked 如实记录 |
-| 收尾 | P3 | 仅文档/警告清理，无行为变更 |
+| 松弛步"代价只有 cspace / tool-pose / scene collision 三组" | **下降过程只算两组**：`path_cost(&positions, None)` 不传 goal，tool pose 不参与下降；它只在 `evaluate_seed` 打分时算一次（`:1082`），随后被丢弃（`:1037-1041`） | `trajopt.rs:565`、`:1082` |
+| "`path_cost` 已算 c-space/力矩/场景球梯度但未使用" | cspace 位置梯度存在，但在**合法的线性种子上恒为 0**（输入无 `current`/`state_dt`、`cspace_target_weight` 未设）；力矩梯度缓冲区被分配但**永远为 0**（`compute_effort(false)` 且权重 `[cspace_weight, 0.0]`）；场景球梯度存在但无人消费；**knot 空间（轨迹层）梯度根本不存在**——缺的是 spline 伴随，不是"接线" | `trajopt.rs:403-413`、`:411`、`:741-773`、`cspace.rs:551` |
+| 验收"franka 20 题语料 100% 成功且末端误差不劣于现状" | 该语料是本地合成 `delta` 夹具（文件自述 "replace with robometrics subset after fetch"），bench 报告**没有末端误差字段**；仓库里唯一的末端断言是两连杆 `planner_golden_twenty_pose_problems` 的 ±0.02 | `fixtures/bench/corpus-subset-20.json`、`planner_golden.rs:167-212` |
+| P0-2 `#773 goal_query_idx` 是未移植的能力 | 上游 `e170ad6` **只加了一层委托**；Rust 既无 goal 表也无 rollout 工具位姿度量，索引无处可选。真正缺的是文档契约，不是参数 | `resources_rrt_planner.py`、`curobo-graph/src/lib.rs:906-951` |
+| P0-1"全部在 curobo-solver 与 curobo-trajectory 内" | 还要动 `curobo-optim`（实现 `Objective`）、`curobo-cost`（`CostManager` 与自碰撞项）、`curobo-kinematics`（`Dynamics`） | §3.1 |
+| P1-7"facade 补齐新公开名" | 完整 facade 不在本分支；且在 parity 分支上这些新名字**同样未绑定**。必须先桥接分支 | `rust/crates/curobo-py/src/lib.rs:30-38`、`git grep` 于分支 |
+| bench 表"两列各 30 次采样、finetune 25" | 代码默认 `trajopt_finetune_iterations = 6`（无 env 覆盖），README 写 25；Python 探针实际重复策略是 `{warm:3, fk:30, ik:10, plan:8}` | `bench/config.rs:163`、`fixtures/bench/README.md:112-113`、`.omo/evidence/.../bench_py.log:38` |
 
-不可解决的既定限制（不作为待办）：端口没有 CUDA 计算路径（`native_cpu` 为参考实现，
-GPU 加速走 CubeCL wgpu/Vulkan）；`cuda_1_5x`、`baseline_present` 需要 RTX 5090 基线
-夹具，当前 `blocked`。
+---
+
+## 2. 可验证性分层（决定每项能声称什么）
+
+| 层 | 现在能否证明 | 适用项 |
+| --- | --- | --- |
+| **T1 解析/自洽** | 可以，确定性夹具 | 梯度中心差分、TimeOpt/SeedFitter/插值 golden、代价项数值、错误类型、分配上限拒绝 |
+| **T2 oracle 数值** | **blocked**，需授权的 CUDA 主机（G3） | 与 Python Warp kernel 的迭代/代价逐位比较、CUDA 线搜索、seed 排序在数值不一致时的取舍 |
+| **T3 硬件基线** | **blocked by design**，需 RTX 5090 夹具 | `cuda_1_5x`、`baseline_present` 门禁 |
+
+纪律不变：T2/T3 一律记 `blocked`，不写 PASS、不填数字。
+
+---
+
+## 3. P0 · 正确性与契约
+
+### 3.1 轨迹优化重构（v1 的 P0-1，拆成 8 个可独立提交的子项）
+
+现状一句话：`solve_cspace`（`:542`）用线性种子，循环里只算两组代价，更新是把内点
+朝目标推 `alpha = 0.1·step/horizon`（`:950`）；端点永不移动，因此 `solve_cspace` 的
+端点误差恒为 0，碰撞是**拒绝**而非修复（`:566`、`:649`、`:662`）。
+
+| 子项 | 动作（文件 / 函数） | 验收（T1） | 风险 | 量 |
+| --- | --- | --- | --- | --- |
+| **T1 knot 伴随** | 新模块 `curobo-solver/src/trajectory_objective.rs`：实现 `curobo_optim::Objective`（`line_search.rs:32-43`），参数为展平 `K×D` knot；用 `complete_cubic_controls`（`boundary.rs:90`）+ `cubic_basis` 位置行（`basis.rs:36`）把逐样本代价回推到 knot；把 `chain_spheres`（`objective.rs:244`）与 `sphere_joint_columns`（`solver.rs:1020`）从私有提升为 `pub(crate)` | 全轨迹目标函数的中心差分校验（两连杆 + cuboid + 末端位姿权重），容差模式照 `objective.rs:318-419` | 低（不接线前是纯新增） | L |
+| **T2 接 L-BFGS** | `solve_cspace`/`solve_cspace_values` 改调 `Lbfgs::minimize_with_workspace`（`lbfgs.rs:773`）+ `LineSearchStrategy`（`line_search.rs:260`）；**核心优化器没有 box 约束**，用 IK 的既有先例"每步后夹到关节限位"（`solver.rs:892`）；删除 `relax_towards_goal`（`:950`） | 新增 golden：代价随迭代单调下降、端点误差 ≤1e-6、`dt ∈ (0, knot_dt]`；`cargo test -p curobo-solver --test trajopt_golden`、`-p curobo-motion --test planner_golden` 全绿 | **高**：两连杆 ±0.02 末端断言、`telemetry.successes==21`、margin 无解的 reason 字符串（见 P0-8） | L |
+| **T3 自碰撞 + 代价管理器** | 用 `RobotCostManagerCfg::build`（`manager_cfg.rs:156-206`）组装代价（今天是手搓三项 `:395-424`）；加 `self_collision_weight`（上游 yml 1e4、activation 0.0025）与"无球模型则跳过"规则；夹具改用带球的 `two_link_kinematics(true)` | 碰撞种子被**修复**（代价下降、末态碰撞为 0）；Franka 起始位姿自碰撞项为 0 | 中：起始位姿若有近接触会翻转语料成功率 | M |
+| **T4 STATE cspace** | 五维权重 `[1e4,1e4,1e2,50,1e2]` + l2 `[1e3,1e4,5,0,1e4]` + activation 0.01；用 `JointStateBuffer` 的速度/加速度/jerk 与 dt 喂 `StateCSpaceCost`，并把基函数的导数行接进 T1 的伴随 | 解析值 + 过 spline 的差分梯度 | 中：会改变最优解形态 | L |
+| **T5 多 seed + SeedFitter** | 新增种子入口（`solve_cspace_seeds`/`solve_pose_seeds`），用 `SeedFitter::fit` 的 `num_lanes` 轴（`seed_fitter.rs:876`）一次拟合多种子，`BestTracker` 选优；默认 `num_seeds=1` 保持现有语义，上游默认 4 作为 opt-in | 双 lane 拟合给出各自 `required_dt`，选优确定性可复现 | 中：`return_seeds` 语义被 `MotionPlanner` 消费 | M |
+| **T6 TimeOpt retiming** | `TrajOptSolver` 持有 `Dynamics`（`curobo-kinematics`）；`TimeOptConfig::new(K,1,dof).with_reference(true)` + `TimeOptRequest` → `TimeOptTiming`；把"dt 由 `max_dt` 决定"换成上游语义"由动作增量与关节限位推导、夹在 [0.002, 0.2]"（`rollout_robot.py:350-390`） | 复用 `timeopt_golden` 夹具；断言 duration 与时间律一致、插值尊重它 | 中：会拒绝今天能过的路径（转 `TrajectoryError`） | M |
+| **T7 结果契约** | `PathMetrics`（`:1120-1127`）暴露逐项代价 + 末端位置/旋转误差；`success` 改为容差判据（位置 0.005、旋转 0.05，`processor_trajopt_result.py:1060-1085`） | 两连杆末端误差等于解析 FK 误差 | 低 | S |
+| **T8 配置面与文档** | 加 `num_seeds`、独立 `knot_count`（今天 `trajectory_steps` 兼作"控制点数−1"且被 `validate_control_count ≥ 12` 约束，`layout.rs:253`）、容差、retime 开关、自碰撞权重；同步改写 §7.2.1 与 §17（"两组代价 / 无 knot 梯度"） | `cargo doc` 无新警告；§7.2.1 与代码一致 | 低 | S |
+
+顺序：**T1 → T2 → T7 → T3 → T6 → T5 → T4 → T8**。T1/T2 让"真的有优化器"成立；
+T7 先把结果契约补上，后面每一步的验收才有可比较的指标；T4 最后，因为它需要三阶
+导数行且会改变最优解形态。
+
+`curobo-trajectory` 一侧的 `SeedFitter`/`TimeOptSolver` 已有零调用；T5/T6 是**接线**，
+不是新算法，这是本阶段相对乐观的依据。
+
+### 3.2 契约与资源安全（v1 的 P0-2…P0-6 + 复核新增 4 项）
+
+| 编号 | 现状 | 动作 | 验收 | 量 |
+| --- | --- | --- | --- | --- |
+| **P0-2** `goal_query_idx` 文档契约 | Rust 只接 `env_query_idx`（`graph/lib.rs:906-951`），注释谈了 `clone_output` 却没说 `goal_query_idx` 为何缺席 | 在 `lib.rs:883-905` 与 `planner.rs:991-1026` 写明"单 goal 契约"，并在 `feasibility_golden.rs` 加断言：掩码与 `plan_cspace(start,start)` 的接受度一致 | 测试表达了"加索引也不许改变结果" | S |
+| **P0-3** 错误类型结构化 | `MotionPlannerError::Graph(String)`（`planner.rs:22-42`）把 `GraphError{EnvIndexOutOfRange,InvalidDimension,...}` 抹成 Debug 文本；`Solver(String)` 同理 | 改 `Graph(#[from] GraphError)`、`Solver(#[from] TrajOptError)`；`TrajOptError::Cost` 也持 `CostError`——**需先给 `CostError` 补 `Clone, PartialEq`**（`cost/error.rs:9-10` 目前没有）；改 4 处 `map_err`（`:542/:544/:721/:1057`）与 13 处 `Solver(String)` | `feasibility_golden.rs:174-197` 从比对 Debug 文本改为比对结构体 | M（因跨 crate derive） |
+| **P0-4** 网格分配可失败 | `cluster_fit_mesh` 在 `MAX_GRID_POINTS = 50_000_000`（`sphere_fit.rs:46`）上限内用 `vec![false; cells]`（`:756`、`:776`）、`queue`（`:777`）、`centers`（`:825`），合法输入即可要 >2 GB；`Allocation` 变体已存在（`:312-320`）却只有 `reserve` 路径用 | 换 `try_reserve`/`try_new_vec`，失败转 `Allocation`；把 `Allocation` 补进 `# Errors`（`:683-694`） | 新增测试：`cells == MAX_GRID_POINTS+1` 在**任何分配前**返回 `MeshGridTooLarge`；巨大 capacity 返回 `Allocation` | M |
+| **P0-5** `DegeneratePose` 守卫与文档 | `Se3` 全部构造器都校验（`se3.rs:37-45`、`quat.rs:109-119`），`validate_pose`（`scene.rs:63-78`）不可能得到 ≤1e-6 的四元数；`DegeneratePose` 只能由原始 7 值入口 `validate_obstacle_pose`（`:470-477`）触发；14 行 `# Errors` 写错 | 改写 14 行文档；`validate_pose` 标注"按构造不可达"或降级为内部 `InvalidPose` | 新增单元测试：5e-7 的四元数被重归一化后通过（现有 `voxel_access.rs:505-552` 已证明） | S |
+| **P0-6** 按环境附着 | `attach_from_scene(_with_offset)` 只收 `&mut Scene`（`attachment.rs:361-437`）；`MultiEnvScene` 已存在（`scene.rs:781-808`）但没接 `AttachmentManager` | 加 `attach_from_scene_multi(&mut MultiEnvScene, per-env handles, …, offsets)`：在 env0 首障碍坐标系拟合一次，逐环境解析世界变换；加 `MultiEnvScene::obstacle_pose(env, handle)` | 新测试：env0 位姿 A / env1 位姿 B ⇒ 两环境球分别在 A、B；显式 offsets 覆盖两者 | M |
+| **P0-7**（新）地平线上界 | `max_dt` 只校验 `finite && > 0`（`trajopt.rs:362`），`max_steps = (duration/max_dt).ceil() as usize + 1`（`planner.rs:553-566`）后 `vec![0.0; max_steps * dof]`（未检查乘法），且 **1024 个结果槽各持一个 `[1, max_steps, dof]`**（`planner.rs:56`、`:567`、`:213`）；`max_dt` 取 1e-6 级别即 GB 级分配，`as` 饱和后 `*dof` 回绕 → 后续越界 | `validate` 加 `max_dt` 下界与 `max_steps` 上限（typed `InvalidConfig`）；`checked_mul`；结果槽按配置上限分配或按需扩展 | 新测试：极小 `max_dt` 得到 `InvalidConfig` 而非 OOM/panic | M |
+| **P0-8**（新）失败分类 | `planner.rs:687` 与 `:749` 用 `unwrap_or_else` 把 `TrajOptError` 转成 `no_solution`，把畸形输入的 `TrajOptError` 变成 `NoSolution`，与真正不可行无法区分 | 传播 `MotionPlannerError::Solver/TrajOptError`；`no_solution` 只保留给优化器耗尽 | `trajopt_golden` 的 margin 无解用例改成匹配结构（与 P0-3 同批） | S |
+| **P0-9**（新）容量截断 | `Storage::insert` 把索引 `as u32`（`storage.rs:209-215`），`SceneCapacity` 字段是无校验 `usize`（`:71-100`），`Scene::new` 不可失败（`scene.rs:100`）→ capacity ≥ 2³² 静默别名 | 加 `Scene::try_new`（`Scene::new` 保留为 `try_new().expect` 或 debug_assert），容量 ≤ `u32::MAX` | 新测试：超限容量得到 typed 错误；handle 不再别名 | S |
+| **P0-10**（新）附着非原子 | `attach_from_scene_with_offset` 先 `detach`→`install`→循环 `set_obstacle_enabled(...)?`（`:429-435`），中途失败会留下"球已装、障碍已部分禁用"的半附着状态 | 先校验全部 handle（存活、类型支持、互不重复），再变更；install 放最后 | 新测试：含失效 handle 的请求返回错误且 scene 与 fit 状态不变 | S |
+
+---
+
+## 4. P1 · parity 与 API 面
+
+### 4.1 分支桥接（新的前置项，非 v1 原条目）
+
+完整 facade 在 `rust-python-api-parity`：28 个 `src/*.rs`（含 `trajopt_solver.rs`、
+`timeopt.rs`、`batch_planner.rs`、`mpc.rs`、`sphere_fit.rs`、`retarget.rs`、`viewer.rs`），
+gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行：419
+`BOUND_TESTED`、1280 `RUST_CAPABLE_UNBOUND`、325 `RUST_MISSING`、48
+`EXPLICITLY_UNSUPPORTED`），校验脚本 `tests/check_gap_matrix.py`。
+
+分叉重叠只有 6 个文件，但都是高改动面：
+`rust/crates/curobo-collision/src/{lib,scene}.rs`、`rust/crates/curobo-motion/src/planner.rs`、
+`rust/crates/curobo-solver/src/solver.rs`、`rust/crates/curobo-trajectory/src/timing.rs`、
+`rust/crates/curobo-py/README.md`。
+
+动作：以 `local_main` 为基底合并该分支（或反之，取决于哪边是主线决定），逐文件解冲突，
+合并后**立即**跑三件套 + `check_gap_matrix.py`，并把新增公开名在矩阵里回填为
+`RUST_CAPABLE_UNBOUND`（不是 `BOUND_TESTED`）。验收：合并提交 + 矩阵无
+"体系外理由"的 UNSUPPORTED（允许的只有 `CUDA_ONLY`/`OPTIONAL_DEP_BEHAVIOR`/
+`RUST_BLOCKED_ALGORITHM`/`OUT_OF_SCOPE_INTERNALS` 四类）。
+
+> 这项需要你确认主线归属。若 parity 分支已过期，也可以选择"只移植
+> `curobo-py/{docs,tests}` + 逐文件重建 facade"。
+
+### 4.2 绑定批次（在 4.1 之后）
+
+| 批次 | 内容 | 测试 | 量 |
+| --- | --- | --- | --- |
+| **A 薄名字** | `MotionPlanner::check_samples_feasibility(_with_env)`、`Scene::{voxel_bounds, update_voxel_cells, find_by_name, validate_obstacle_pose, add_mesh, remove, add_capsule, add_cylinder}` | 每名一条 happy + 一条错误路径（重名、1e-7..1e-6 四元数带）；`cargo test -p curobo-py` | S/项 |
+| **B 球拟合句柄** | `ClusterSphereFitter` + `cluster_fit_mesh` + 两个 cfg 与两个 result（含 `fit` 禁用槽、metrics） | Franka `panda_link*` 网格走 `Robot` 资产根，覆盖率/外凸与 Rust golden 一致；两处刻意偏差（零厚度 `MeshVolume`、保留禁用槽）作为文档化参数 | M |
+| **C 有状态句柄** | `BatchMotionPlanner`、`MpcController`、`AttachmentManager`、`TimeOptSolver` | 复用测试（构造一次、两次规划、telemetry 不降）；容量/`Destroyed` 错误；候选排序形状 | M/项 |
+| **D 错误映射** | `curobo-py/src/error.rs:9-16` 把所有错误压成 `PyValueError`；`planner.rs:72` 把 `status` 变 `Debug` 字符串 | 配置错→`ValueError`、输入错→`TypeError`、求解失败→`RuntimeError`；`status` 以稳定枚举名暴露 | S |
+
+### 4.3 MPC 与 §17.1 登记纠偏（复核新增）
+
+- Rust `MpcConfig` 只有 8 个标量字段（`mpc.rs:138-218`），无 `tool_frames`、无 multi-env、
+  单固定关节目标；上游 `MPCSolver` 58 个成员、36 字段 cfg。这是**仅次于轨迹优化的
+  用户可见差距**。
+- §17.1 把上游 `#784`（MPC multi_env/max_batch_size）与 `#790`（MPC tool_frames 子集校验）
+  标成 N/A，理由是"Rust 无该用户输入面"——那正是缺口本身，不是等价性。改为"债务"行。
+- 动作：先做 `tool_frames`（Rust 已有 `MultiEnvScene`/`BatchMotionPlanner` 做 multi-env
+  的基础），再评估 multi-env 的公开面；两行 §17.1 同步改写，`N/A` 必须带真实理由。
+
+### 4.4 上游同步流程化
+
+保留 v1 的"一提交一行"做法，并补两条硬规则：
+1. `N/A` 必须写**等价性理由**（不是"我们没这个输入"）。
+2. 涉及公开 API 的条目，同步更新 gap matrix 与 §17.1，否则视为未完成。
+
+---
+
+## 5. P2 · 证据与性能
+
+复核发现 bench harness 有 7 处会削弱证据可信度的问题，逐条修：
+
+| 编号 | 问题（证据） | 动作 | 验收 |
+| --- | --- | --- | --- |
+| **P2-1** | `backend` 只是标签：adapter 完全忽略它（`adapters/mod.rs:73-79`），`portable` 又硬编码 `CubeClWgpu`（`portable.rs:27`），于是 `native_cpu` 报告里同时存在 wgpu 数字 | 报告区分 `adapter_backend` 与 `portable_backend`；加 `CUROBO_BENCH_PORTABLE=0/1` | 报告 schema 字段自洽；CPU-only 主机可完全跳过 GPU 段 |
+| **P2-2** | CI 把退出码 2 当通过，只要出现两条 `blocked`（`rust-ci.yml:74-85`） | 只接受"预期 blocked 集合"；出现非预期 `Fail` 即失败 | CI job 对注入的假失败能红 |
+| **P2-3** | README 预算漂移：finetune 25 vs 代码 6（`config.rs:163`）；"两列 30 次"vs Python 3/30/10/8（`bench_py.log:38`） | 预算从报告里读、README 由报告生成；Python 重复策略写进报告字段 | README 表格不再手写这些数字 |
+| **P2-4** | `plan_pose` 无 adapter，Python 的 12.494 ms 没有对手 | 加 `Adapter::PlanPose`（`adapters/mod.rs:37-45` + `arm.rs`，`RobotEnv::tool_goal` 已有 `robot.rs:114-133`） | `jq` 统计 `.measurements` 中 `adapter=="plan_pose"` 的行数 == 20 |
+| **P2-5** | 只有 `PortableComparison` 一处 GPU 批量数字，不是标准测量行 | 把 32,768 行自碰撞批测写成普通 `Measurement`（`adapter:"wgpu_self_collision_batch"`），wgpu 不可用时保持 blocked | `portable_2x_cpu` 与测量行同源同值 |
+| **P2-6** | 跨实现结果只存在 `.omo/evidence/`（未跟踪），无 schema | 新增 `rust/fixtures/bench/measured/<impl>-<sha7>-<hw>-<backend>-<mode>.json`：`PerformanceReport` + `implementation`/`probe_repeat_policy`/`host_fingerprint`；配 JSON Schema | 旧 `BaselineContract` 读取忽略新字段；表可由这些文件生成 |
+| **P2-7** | 对比流程全靠手工 SSH，探针只活在远端 | `rust/tools/probe_python.py` + `rust/tools/bench_reproduce.py`：pin `f492df22…`、torch 2.7.1+cu126、warp 1.20.1、python 3.11.18、`Cargo.lock` 哈希、`nvidia-smi name/driver`；主机/凭据只从 env 读 | 一条命令产出与 README 同形的表；仓库内无 SSH 明文 |
+
+P2-8（原 P2-9）oracle 套件：仍在**主机授权**之后，把 5 套从 `blocked` 变 `measured`；
+不声称性能 SLA。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
+T2 完成后补 trajopt 的迭代/分配预算。
+
+---
+
+## 6. P3 · 清理（其中 3 项是复核新增的真实 panic 风险）
+
+- **P3-1** `cargo doc` 私有链接警告（`Cuboid::validate` 等）。
+- **P3-2** `max_batched_lanes` 兼任环境上界：拆独立 env 上界或文档写明 "lanes == envs"。
+- **P3-3** `ObstacleHandle::index()` 语义：Rust 复用最低空槽、Python 追加 `current_count`。
+- **P3-4** `Storage::count()` 计入禁用项的理由。
+- **P3-5**（新）`sphere_fit` 的 `expect` 在近 `f32::MAX` 坐标上会 inf 溢出 panic
+  （`sphere_fit.rs:189/370/424`、`sphere_fit_morphit.rs:284/317/766`）→ typed `NonFinite`。
+- **P3-6**（新）`attachment.rs:749-760` 的 `as u32` 与 `triangle[i] + offset`（>2³² 顶点
+  时截断/回绕）。
+- **P3-7**（新）`MotionPlanner::update_world`/`TrajOptSolver::update_world` 返回 `()`
+  （`planner.rs:1199`、`trajopt.rs:534`）：容量不匹配与空场景无法区分 → 返回 `Result`。
+- **P3-8**（新）`SelfCollision::setup_buffers` 的 `vec![0; batch*horizon*count]` 未检查乘法
+  （`collision.rs:597`）、`batch.rs:138` 的 `with_capacity` 无上界 → 与 P0-7 同一类，按
+  同一模式加上界（若 T2 后热路径允许，则合并进 P0-7 的提交）。
+
+---
+
+## 7. 批次与依赖
+
+| 批 | 内容 | 依赖 | 门禁 |
+| --- | --- | --- | --- |
+| **B1** | T1 + T2（伴随 + L-BFGS），P0-8 同批（原因：T2 会改无解路径的分类） | — | trajopt/planner golden 全绿；三件套 |
+| **B2** | T7 + T8 + P0-3（结果契约、配置面、错误结构化，一起改文档） | B1 | `feasibility_golden` 结构化断言 |
+| **B3** | T3 自碰撞 + 代价管理器 | B1 | 修复型测试 + 语料成功率不降 |
+| **B4** | T6 retiming | B1 | `timeopt_golden` + dt 断言 |
+| **B5** | T5 多 seed、T4 STATE cspace | B1、B3 | 各自解析/差分测试 |
+| **B6** | P0-2、P0-4、P0-5、P0-9、P0-10（互不相干，可并行） | — | 各带 focused test |
+| **B7** | 4.1 分支桥接 | — | 三件套 + `check_gap_matrix.py` |
+| **B8** | 4.2 批次 A→D；4.3 MPC 范围决策 | B7 | facade contract 测试 |
+| **B9** | P2-1…P2-7 harness 与脚本 | — | 报告 schema 与 CI 自检 |
+| **B10** | P3 | — | 仅文档/警告/typed panic |
+
+B7 与 B1–B6 可以并行（写作用域不重叠），但 B8 必须等 B7。
+B1 是唯一"高风险且不可跳过"的一批；若 B1 的 ±0.02 与 telemetry 断言反复失败，退路是
+保留松弛实现但把新优化器作为 `TrajOptConfig.optimizer` 的可选路径（明确标注非默认）。
+
+---
+
+## 8. blocked、需授权、明确不做
+
+**blocked（不伪造）**
+- G3 的 Python-oracle / CUDA 数值 parity：需授权 CUDA 主机。
+- `cuda_1_5x`、`baseline_present`：需 RTX 5090 夹具，仓库里**故意没有**。
+- 条件 CUDA 图（waypoint 规划）在捕获后仍是主机循环：需 NVIDIA runner + 图捕获契约。
+
+**需你决定/授权**
+1. 4.1 的主线归属：以 `local_main` 合并 parity 分支，还是重建 facade。
+2. P2-7 若进 CI，需要主机访问授权（脚本只从 env 读，不落明文）。
+3. `/Users/liuzhenzhong/rustbuild`（75 GB cargo 缓存）是否删除。
+
+**明确不做（带理由）**
+- `curobo-rollout` 充实为独立 API：语义目前由 `curobo-cost`/`curobo-optim` 承担，拆出
+  只会造第二个抽象层。
+- perception 的 `SDFPoseDetector`（18 字段 cfg）：端口不在相机/仿真器 I/O 范围内，
+  记为 `OUT_OF_SCOPE_INTERNALS` 而非缺失。
+- retarget 重写为 IK+MPC：上游是全局/局部 IK 流水线，Rust 是逐关节轴映射，标
+  `DIVERGENT`（gap matrix 已有 3 行），不承诺对齐。
+- C ABI：刻意设计，只有 artifact 契约与 PyO3。
+
+---
+
+## 9. 与 v1 的映射
+
+| v1 | v2 |
+| --- | --- |
+| P0-1 | §3.1 的 T1–T8（原条目按"接梯度"描述，实际缺 knot 伴随） |
+| P0-2 | §3.2 P0-2（降级为文档契约） |
+| P0-3…P0-6 | §3.2 同名条目（补验收与量级） |
+| （无） | §3.2 P0-7…P0-10（复核新增：地平线上界、失败分类、容量截断、附着原子性） |
+| P1-7 | §4.1 分支桥接 + §4.2 绑定批次 |
+| P1-8 | §4.4（补 N/A 理由规则） |
+| （无） | §4.3 MPC 范围决策与 §17.1 纠偏 |
+| P2-9…P2-12 | §5 的 P2-1…P2-9（拆细，含 7 处证据问题） |
+| P3-13…P3-16 | §6 P3-1…P3-4，新增 P3-5…P3-8 |
