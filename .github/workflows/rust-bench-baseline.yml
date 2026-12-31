@@ -30,6 +30,11 @@ on:
         description: 'Fail when a workload median exceeds baseline x this ratio'
         required: false
         default: '2.0'
+      reference:
+        description: 'Record this run as the new baseline instead of comparing (use after an algorithm change)'
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [local_main, main]
     paths:
@@ -151,6 +156,10 @@ jobs:
           previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
             --status success --limit 20 --json databaseId \
             --jq "[.[] | select(.databaseId != ($CURRENT_RUN|tonumber))][0].databaseId // empty")
+          if [ "${{ inputs.reference || false }}" = "true" ]; then
+            echo 'Recording this run as the new CPU reference (comparison skipped by request).' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -z "$previous" ]; then
             echo 'No previous successful run: this run becomes the CPU reference.' | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -264,6 +273,10 @@ jobs:
           previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
             --status success --limit 20 --json databaseId \
             --jq "[.[] | select(.databaseId != ($CURRENT_RUN|tonumber))][0].databaseId // empty")
+          if [ "${{ inputs.reference || false }}" = "true" ]; then
+            echo 'Recording this run as the new GPU reference (comparison skipped by request).' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -z "$previous" ]; then
             echo 'No previous successful GPU run: this run becomes the GPU reference.' | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0

@@ -84,7 +84,13 @@ check on the fork (`Julianzz/curobo-rs`).
 * Missing fixtures (`baseline-rtx5090.json`, `metal-first.json`) are not
   created by this workflow, so `baseline_present`, `cuda_1_5x` and
   `metal_first_1_2x` stay `blocked` and are repeated in the comparison output.
-* `workflow_dispatch` takes `samples` and `regression_threshold`. Compare
+* `workflow_dispatch` takes `samples`, `regression_threshold` and `reference`.
+  Set `reference: true` for the first run after an **algorithm change** (for
+  example the bounded L-BFGS-B rewrite): the old baseline measured a different
+  algorithm, so a ratio against it is meaningless and the run would fail on a
+  deliberate change. The reference run only records the new baseline; later
+  runs compare against it normally.
+* Compare
   reports locally with:
 
 ```bash
