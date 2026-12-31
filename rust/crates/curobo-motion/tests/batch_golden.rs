@@ -11,7 +11,9 @@ use curobo_collision::{Cuboid, Scene};
 use curobo_core::{Mat3, Se3, Vec3};
 use curobo_kinematics::Kinematics;
 use curobo_model::{CollisionSphere, KinematicsCfg, KinematicsModel, SphereBuffer, UrdfModel};
-use curobo_motion::{BatchMotionPlanner, BatchProblem, MotionPlannerConfig, PlannerError};
+use curobo_motion::{
+    BATCH_CAPACITY_LIMIT, BatchMotionPlanner, BatchProblem, MotionPlannerConfig, PlannerError,
+};
 use curobo_types::{GoalToolPose, JointState, Pose, Tensor};
 
 const TWO_LINK_URDF: &str = r#"<?xml version="1.0"?>
@@ -236,6 +238,26 @@ fn batch_golden_thirty_two_mixed_problems() {
             "slot {env_idx} must reuse its one solver"
         );
     }
+}
+
+#[test]
+fn batch_golden_capacity_limit_is_typed() {
+    // One slot past the documented construction limit is rejected before any
+    // planner is built, so the request never allocates near the cap.
+    let over_limit = BATCH_CAPACITY_LIMIT + 1;
+    let error = BatchMotionPlanner::new(
+        two_link_kinematics(false),
+        MotionPlannerConfig::default(),
+        over_limit,
+    )
+    .err();
+    assert_eq!(
+        error,
+        Some(PlannerError::CapacityTooLarge {
+            value: over_limit,
+            maximum: BATCH_CAPACITY_LIMIT,
+        })
+    );
 }
 
 #[test]

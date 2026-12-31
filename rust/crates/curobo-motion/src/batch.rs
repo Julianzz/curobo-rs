@@ -14,6 +14,17 @@ use curobo_collision::Scene;
 use curobo_kinematics::Kinematics;
 use curobo_types::{GoalToolPose, JointState};
 
+/// Largest capacity [`BatchMotionPlanner::new`] accepts.
+///
+/// Every slot owns a fully isolated [`MotionPlanner`], which in turn owns a
+/// trajectory optimizer, an IK solver, and collision buffers, so the capacity
+/// is a construction cost, not a count of cheap entries. cuRobo deployments
+/// batch tens of environments (`max_batch_size` defaults to 32); this cap sits
+/// two orders of magnitude above that while keeping one process's planner
+/// construction bounded. A larger request is rejected with
+/// [`PlannerError::CapacityTooLarge`] before any planner is built.
+pub const BATCH_CAPACITY_LIMIT: usize = 1024;
+
 /// One independent planning problem in a batch.
 #[derive(Clone, Debug)]
 pub enum BatchProblem {
@@ -125,7 +136,9 @@ impl BatchMotionPlanner {
     /// # Errors
     ///
     /// Returns [`PlannerError::InvalidConfig`] for zero capacity or invalid
-    /// budgets, and the underlying solver error if a slot cannot be built.
+    /// budgets, [`PlannerError::CapacityTooLarge`] when `capacity` exceeds
+    /// [`BATCH_CAPACITY_LIMIT`], and the underlying solver error if a slot
+    /// cannot be built.
     pub fn new(
         kinematics: Kinematics,
         cfg: MotionPlannerConfig,
@@ -134,6 +147,12 @@ impl BatchMotionPlanner {
         cfg.validate()?;
         if capacity == 0 {
             return Err(PlannerError::InvalidConfig("batch capacity"));
+        }
+        if capacity > BATCH_CAPACITY_LIMIT {
+            return Err(PlannerError::CapacityTooLarge {
+                value: capacity,
+                maximum: BATCH_CAPACITY_LIMIT,
+            });
         }
         let mut planners = Vec::with_capacity(capacity);
         for _ in 0..capacity {

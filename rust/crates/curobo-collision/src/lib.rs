@@ -58,8 +58,9 @@ pub use attachment::{
     AttachmentError, AttachmentManager, DetachOutcome, INACTIVE_SPHERE_RADIUS, LinkInertial,
 };
 pub use collision::{
-    LinkPair, PairState, SceneCollision, SceneCollisionCfg, SelfCollision, SelfCollisionCfg,
-    SelfCollisionReduction, SelfCollisionTable, SpherePair,
+    LinkPair, MAX_QUERY_ELEMENTS, MAX_QUERY_STATES, PairState, SceneCollision, SceneCollisionCfg,
+    SelfCollision, SelfCollisionCfg, SelfCollisionReduction, SelfCollisionTable, SpherePair,
+    validate_query_buffers,
 };
 pub use error::{MeshError, SceneError};
 pub use mesh::{ClosestPoint, MeshObstacle, RayHit, TriangleMesh};

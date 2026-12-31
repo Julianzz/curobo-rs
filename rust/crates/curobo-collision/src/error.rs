@@ -165,6 +165,25 @@ pub enum SceneError {
     /// A collision buffer could not be built for the query shape.
     #[error("invalid query shape: {0}")]
     Shape(#[from] curobo_types::ShapeError),
+    /// A query's reusable buffers exceed the documented capacity.
+    ///
+    /// [`crate::SelfCollision`] and [`crate::SceneCollision`] size their
+    /// buffers from the `[batch, horizon, num_spheres, 4]` shape they are given,
+    /// so an untrusted shape could otherwise demand an unbounded allocation or
+    /// overflow the element product. The query reports this error before
+    /// touching its buffers instead.
+    #[error("collision query {field} of {value} exceeds the {maximum} limit")]
+    QueryCapacity {
+        /// Shape product that failed, `"batch * horizon"` or
+        /// `"batch * horizon * num_spheres"`.
+        field: &'static str,
+        /// Offending value. It is `usize::MAX` when the product overflowed the
+        /// addressable element count.
+        value: usize,
+        /// Largest accepted value, one of [`crate::MAX_QUERY_STATES`] or
+        /// [`crate::MAX_QUERY_ELEMENTS`].
+        maximum: usize,
+    },
     /// A tensor argument has the wrong rank or trailing dimension.
     #[error("{what} expects {expected}, found {found:?}")]
     TensorShape {

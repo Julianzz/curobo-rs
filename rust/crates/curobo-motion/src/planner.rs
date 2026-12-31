@@ -36,6 +36,18 @@ pub enum MotionPlannerError {
     /// A batch request exceeds the planner's fixed capacity.
     #[error("batch capacity exceeded")]
     Capacity,
+    /// A batch capacity request exceeds the documented construction limit.
+    ///
+    /// [`crate::BatchMotionPlanner::new`] builds one isolated planner per slot,
+    /// so a capacity beyond [`crate::BATCH_CAPACITY_LIMIT`] is rejected before
+    /// any planner is constructed.
+    #[error("batch capacity {value} exceeds the {maximum}-slot limit")]
+    CapacityTooLarge {
+        /// Requested capacity.
+        value: usize,
+        /// Largest accepted capacity.
+        maximum: usize,
+    },
     /// The planner was destroyed and cannot be reused.
     #[error("motion planner has been destroyed")]
     Destroyed,

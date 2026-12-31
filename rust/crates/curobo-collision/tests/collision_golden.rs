@@ -21,9 +21,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use curobo_collision::{
-    Capsule, Cuboid, Cylinder, MeshObstacle, ObstacleType, PairState, Scene, SceneCapacity,
-    SceneCollision, SceneCollisionCfg, SceneError, SelfCollision, SelfCollisionCfg,
-    SelfCollisionReduction, SelfCollisionTable, Sphere, TriangleMesh, VoxelGrid,
+    Capsule, Cuboid, Cylinder, MAX_QUERY_ELEMENTS, MAX_QUERY_STATES, MeshObstacle, ObstacleType,
+    PairState, Scene, SceneCapacity, SceneCollision, SceneCollisionCfg, SceneError, SelfCollision,
+    SelfCollisionCfg, SelfCollisionReduction, SelfCollisionTable, Sphere, TriangleMesh, VoxelGrid,
+    validate_query_buffers,
 };
 use curobo_kinematics::Kinematics;
 use curobo_model::KinematicsModel;
@@ -1164,4 +1165,55 @@ fn collision_golden_buffers_reuse_and_reject_wrong_shapes() {
             .expect_err("an out-of-range sphere is checked"),
         SceneError::UnknownSphere { .. }
     ));
+}
+
+#[test]
+fn query_buffers_over_capacity_are_typed() {
+    // A deployment-sized query validates and reports its element count.
+    assert_eq!(validate_query_buffers(2, 32, 100), Ok(6_400));
+
+    // One state past the state cap is rejected instead of allocated.
+    let over_states = MAX_QUERY_STATES + 1;
+    match validate_query_buffers(over_states, 1, 1).expect_err("the state cap rejects") {
+        SceneError::QueryCapacity {
+            field,
+            value,
+            maximum,
+        } => {
+            assert_eq!(field, "batch * horizon");
+            assert_eq!(value, over_states);
+            assert_eq!(maximum, MAX_QUERY_STATES);
+        }
+        other => panic!("expected a query-capacity error, found {other:?}"),
+    }
+
+    // A shape under the state cap can still exceed the element cap.
+    let count = MAX_QUERY_ELEMENTS / MAX_QUERY_STATES + 1;
+    let elements = MAX_QUERY_STATES * count;
+    match validate_query_buffers(MAX_QUERY_STATES, 1, count).expect_err("the element cap rejects") {
+        SceneError::QueryCapacity {
+            field,
+            value,
+            maximum,
+        } => {
+            assert_eq!(field, "batch * horizon * num_spheres");
+            assert_eq!(value, elements);
+            assert_eq!(maximum, MAX_QUERY_ELEMENTS);
+        }
+        other => panic!("expected a query-capacity error, found {other:?}"),
+    }
+
+    // A product that would wrap `usize` is rejected, not truncated.
+    match validate_query_buffers(usize::MAX, 2, 1).expect_err("the product overflows") {
+        SceneError::QueryCapacity {
+            field,
+            value,
+            maximum,
+        } => {
+            assert_eq!(field, "batch * horizon");
+            assert_eq!(value, usize::MAX);
+            assert_eq!(maximum, MAX_QUERY_STATES);
+        }
+        other => panic!("expected a query-capacity error, found {other:?}"),
+    }
 }

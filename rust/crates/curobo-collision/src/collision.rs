@@ -50,6 +50,74 @@ use crate::scene::{MultiEnvScene, Scene};
 /// rejection, in meters.
 const LINK_AABB_EPSILON: f32 = 1.0e-5;
 
+/// Largest `batch * horizon` state count one collision query accepts.
+///
+/// A query keeps `f32` buffers sized from the caller's shape, so the state
+/// count is a resource contract rather than an arithmetic detail. The cap is
+/// far above any deployment shape (cuRobo's planner uses batches of tens of
+/// environments and horizons of tens of steps) while bounding a single query's
+/// reusable storage. A larger request is rejected with
+/// [`SceneError::QueryCapacity`] instead of allocating.
+pub const MAX_QUERY_STATES: usize = 1 << 20;
+
+/// Largest `batch * horizon * num_spheres` element count one collision query
+/// accepts.
+///
+/// The gradient buffer holds four `f32` per element and the self-collision
+/// query a `u8` sparse marker per element, so this cap bounds the gradient at
+/// `4 * 2^24` values (64 MiB) plus at most 16 MiB of markers. A product that
+/// overflows `usize` is rejected the same way.
+pub const MAX_QUERY_ELEMENTS: usize = 1 << 24;
+
+/// Validate a `[batch, horizon, num_spheres, 4]` query shape against
+/// [`MAX_QUERY_STATES`] and [`MAX_QUERY_ELEMENTS`] without allocating.
+///
+/// [`SelfCollision::forward`] and [`SceneCollision::forward`] call this before
+/// sizing their buffers, so a caller can preflight an untrusted shape. On
+/// success it returns the checked `batch * horizon * num_spheres` element
+/// count, the exact length of the per-sphere gradient and sparse marker
+/// buffers.
+///
+/// # Errors
+///
+/// Returns [`SceneError::QueryCapacity`] when `batch * horizon` exceeds
+/// [`MAX_QUERY_STATES`], or when the product with `count` exceeds
+/// [`MAX_QUERY_ELEMENTS`] or overflows `usize`; the error names the failing
+/// product and its value.
+pub fn validate_query_buffers(
+    batch: usize,
+    horizon: usize,
+    count: usize,
+) -> Result<usize, SceneError> {
+    let states = batch
+        .checked_mul(horizon)
+        .ok_or(SceneError::QueryCapacity {
+            field: "batch * horizon",
+            value: usize::MAX,
+            maximum: MAX_QUERY_STATES,
+        })?;
+    if states > MAX_QUERY_STATES {
+        return Err(SceneError::QueryCapacity {
+            field: "batch * horizon",
+            value: states,
+            maximum: MAX_QUERY_STATES,
+        });
+    }
+    let elements = states.checked_mul(count).ok_or(SceneError::QueryCapacity {
+        field: "batch * horizon * num_spheres",
+        value: usize::MAX,
+        maximum: MAX_QUERY_ELEMENTS,
+    })?;
+    if elements > MAX_QUERY_ELEMENTS {
+        return Err(SceneError::QueryCapacity {
+            field: "batch * horizon * num_spheres",
+            value: elements,
+            maximum: MAX_QUERY_ELEMENTS,
+        });
+    }
+    Ok(elements)
+}
+
 /// State of one sphere pair inside a [`SelfCollisionTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairState {
@@ -535,8 +603,9 @@ impl SelfCollision {
     /// # Errors
     ///
     /// Returns [`SceneError::TensorShape`] when the shape is not
-    /// `[batch, horizon, num_spheres, 4]` and [`SceneError::NonFinite`] for a
-    /// non-finite sphere.
+    /// `[batch, horizon, num_spheres, 4]`, [`SceneError::NonFinite`] for a
+    /// non-finite sphere, and [`SceneError::QueryCapacity`] when the shape
+    /// exceeds [`MAX_QUERY_STATES`] or [`MAX_QUERY_ELEMENTS`].
     pub fn forward(&mut self, spheres: &Tensor) -> Result<(), SceneError> {
         let [batch, horizon, count] = sphere_shape(spheres, "robot spheres")?;
         if count != self.table.num_spheres() {
@@ -587,6 +656,7 @@ impl SelfCollision {
         horizon: usize,
         count: usize,
     ) -> Result<(), SceneError> {
+        let elements = validate_query_buffers(batch, horizon, count)?;
         let distance_shape = [batch, horizon];
         if self.distance.shape() != distance_shape {
             self.distance = Tensor::zeros(&distance_shape)?;
@@ -594,7 +664,7 @@ impl SelfCollision {
         let gradient_shape = [batch, horizon, count, 4];
         if self.gradient.shape() != gradient_shape {
             self.gradient = Tensor::zeros(&gradient_shape)?;
-            self.sparse = vec![0; batch * horizon * count];
+            self.sparse = vec![0; elements];
         }
         Ok(())
     }
@@ -959,8 +1029,9 @@ impl SceneCollision {
     /// # Errors
     ///
     /// Returns [`SceneError::TensorShape`] when the shape is not
-    /// `[batch, horizon, num_spheres, 4]` and [`SceneError::NonFinite`] for a
-    /// non-finite sphere.
+    /// `[batch, horizon, num_spheres, 4]`, [`SceneError::NonFinite`] for a
+    /// non-finite sphere, and [`SceneError::QueryCapacity`] when the shape
+    /// exceeds [`MAX_QUERY_STATES`] or [`MAX_QUERY_ELEMENTS`].
     pub fn forward(&mut self, scene: &Scene, spheres: &Tensor) -> Result<(), SceneError> {
         let [batch, horizon, count] = sphere_shape(spheres, "robot spheres")?;
         self.setup_buffers(batch, horizon, count)?;
@@ -1091,6 +1162,7 @@ impl SceneCollision {
         horizon: usize,
         count: usize,
     ) -> Result<(), SceneError> {
+        validate_query_buffers(batch, horizon, count)?;
         let current = self.distance.shape();
         let matches = if self.cfg.sum_distance {
             current == [batch, horizon]
