@@ -1,0 +1,268 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Baseline comparison for the Rust benchmark harness.
+#
+# CPU: runs `cargo bench -p curobo-bench` on a GitHub-hosted runner and compares
+# every workload median against the most recent successful run of this same
+# workflow, so the baseline is measured on the same runner class rather than on
+# an unrelated machine. The first run only records a reference.
+#
+# GPU: only runs when `CUROBO_GPU_BENCH_ENABLED=true` and
+# `CUROBO_GPU_RUNNER_LABELS` is a JSON label array (e.g. '["self-hosted","gpu"]').
+# Without those repository variables the job is skipped and the summary says so;
+# it never looks like a pass.
+#
+# Hardware gates that need a fixture we do not have (`baseline_present`,
+# `cuda_1_5x`, `metal_first_1_2x`) stay blocked and are repeated in the
+# comparison output. Nothing in this workflow writes those fixtures.
+
+name: Rust Bench Baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Criterion samples per problem'
+        required: false
+        default: '20'
+      regression_threshold:
+        description: 'Fail when a workload median exceeds baseline x this ratio'
+        required: false
+        default: '2.0'
+  push:
+    branches: [local_main, main]
+    paths:
+      - 'rust/crates/curobo-bench/**'
+      - 'rust/crates/curobo-solver/**'
+      - 'rust/crates/curobo-motion/**'
+      - 'rust/crates/curobo-cost/**'
+      - 'rust/crates/curobo-collision/**'
+      - 'rust/crates/curobo-trajectory/**'
+      - 'rust/tools/compare_bench_reports.py'
+      - '.github/workflows/rust-bench-baseline.yml'
+  schedule:
+    - cron: '15 4 * * 1'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cpu-baseline:
+    name: CPU baseline (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      SAMPLES: ${{ inputs.samples || '20' }}
+      THRESHOLD: ${{ inputs.regression_threshold || '2.0' }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Install lavapipe for the portable comparison
+        continue-on-error: true
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Run the benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          set +e
+          CUROBO_BENCH_BACKEND=cpu \
+          CUROBO_BENCH_MODE=warm \
+          CUROBO_BENCH_GRAPH=eager \
+          CUROBO_BENCH_SAMPLES="$SAMPLES" \
+          CUROBO_BENCH_HARDWARE_ID="github-ubuntu-latest" \
+          CUROBO_BENCH_REPORT="artifacts/report-cpu-warm.json" \
+            cargo bench -p curobo-bench -- --test > artifacts/bench.log 2>&1
+          code=$?
+          set -e
+          tail -n 60 artifacts/bench.log || true
+          if [ "$code" -eq 0 ]; then
+            echo 'bench_report_status: measured' >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$code" -eq 2 ] \
+            && grep -q 'baseline_present: Blocked' artifacts/bench.log \
+            && grep -q 'cuda_1_5x: Blocked' artifacts/bench.log; then
+            echo 'bench_report_status: measured with blocked hardware gates' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "benchmark failed with exit $code" >&2
+            exit "$code"
+          fi
+
+      - name: Record hardware
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '```'
+            uname -a
+            lscpu | grep -E 'Model name|^CPU\(s\)' || true
+            free -h || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: curobo-bench-report
+          path: |
+            rust/artifacts/report-cpu-warm.json
+            rust/artifacts/bench.log
+          if-no-files-found: error
+
+      - name: Compare against the previous successful run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: rust-bench-baseline.yml
+          ARTIFACT: curobo-bench-report
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
+            --status success --limit 20 --json databaseId \
+            --jq "[.[] | select(.databaseId != ($CURRENT_RUN|tonumber))][0].databaseId // empty")
+          if [ -z "$previous" ]; then
+            echo 'No previous successful run: this run becomes the CPU reference.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Previous run: $previous" >> "$GITHUB_STEP_SUMMARY"
+          rm -rf previous && mkdir -p previous
+          gh run download "$previous" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D previous || true
+          if [ ! -f previous/report-cpu-warm.json ]; then
+            echo 'Previous report artifact unavailable (expired?): comparison skipped, run recorded as reference.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 tools/compare_bench_reports.py \
+            previous/report-cpu-warm.json artifacts/report-cpu-warm.json \
+            --threshold "$THRESHOLD" --summary "$GITHUB_STEP_SUMMARY"
+
+  gpu-gate:
+    name: GPU runner gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Decide whether a GPU bench runner is configured
+        id: gate
+        shell: bash
+        env:
+          GPU_BENCH_ENABLED: ${{ vars.CUROBO_GPU_BENCH_ENABLED }}
+          GPU_RUNNER_LABELS: ${{ vars.CUROBO_GPU_RUNNER_LABELS }}
+        run: |
+          set -euo pipefail
+          if [ "$GPU_BENCH_ENABLED" = 'true' ] && [ -n "$GPU_RUNNER_LABELS" ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+            echo 'GPU baseline enabled; runner labels come from `CUROBO_GPU_RUNNER_LABELS`.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            {
+              echo 'GPU_BENCH_BLOCKED'
+              echo 'status: blocked'
+              echo 'reason: no CUROBO_GPU_BENCH_ENABLED/CUROBO_GPU_RUNNER_LABELS runner configured'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  gpu-baseline:
+    name: GPU baseline (self-hosted)
+    needs: gpu-gate
+    if: needs.gpu-gate.outputs.enabled == 'true'
+    runs-on: ${{ fromJSON(vars.CUROBO_GPU_RUNNER_LABELS) }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run the GPU benchmark
+        shell: bash
+        env:
+          SAMPLES: ${{ inputs.samples || '20' }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          nvidia-smi --query-gpu=name,driver_version --format=csv | tee artifacts/gpu.txt
+          set +e
+          CUROBO_BENCH_BACKEND=cuda \
+          CUROBO_BENCH_MODE=warm \
+          CUROBO_BENCH_SAMPLES="$SAMPLES" \
+          CUROBO_BENCH_CUDA_DEVICE=0 \
+          CUROBO_BENCH_REPORT="artifacts/report-cuda-warm.json" \
+            cargo bench -p curobo-bench -- --test > artifacts/bench.log 2>&1
+          code=$?
+          set -e
+          tail -n 60 artifacts/bench.log || true
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then
+            echo "GPU benchmark failed with exit $code" >&2
+            exit "$code"
+          fi
+
+      - name: Upload the GPU report
+        uses: actions/upload-artifact@v4
+        with:
+          name: curobo-bench-gpu-report
+          path: |
+            rust/artifacts/report-cuda-warm.json
+            rust/artifacts/bench.log
+            rust/artifacts/gpu.txt
+          if-no-files-found: warn
+
+      - name: Compare against the previous successful GPU run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: rust-bench-baseline.yml
+          ARTIFACT: curobo-bench-gpu-report
+          CURRENT_RUN: ${{ github.run_id }}
+          THRESHOLD: ${{ inputs.regression_threshold || '2.0' }}
+        run: |
+          set -euo pipefail
+          previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
+            --status success --limit 20 --json databaseId \
+            --jq "[.[] | select(.databaseId != ($CURRENT_RUN|tonumber))][0].databaseId // empty")
+          if [ -z "$previous" ]; then
+            echo 'No previous successful GPU run: this run becomes the GPU reference.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          rm -rf previous-gpu && mkdir -p previous-gpu
+          gh run download "$previous" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT" -D previous-gpu || true
+          if [ ! -f previous-gpu/report-cuda-warm.json ]; then
+            echo 'Previous GPU report artifact unavailable: comparison skipped.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 tools/compare_bench_reports.py \
+            previous-gpu/report-cuda-warm.json artifacts/report-cuda-warm.json \
+            --threshold "$THRESHOLD" --summary "$GITHUB_STEP_SUMMARY"

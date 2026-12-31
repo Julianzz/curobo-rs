@@ -10,7 +10,7 @@ name: Rust CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, local_main]
   workflow_dispatch:
 
 permissions:
