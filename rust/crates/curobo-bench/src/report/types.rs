@@ -108,6 +108,37 @@ pub struct PortableMeasurements {
     pub legacy: PortableComparison,
 }
 
+/// How the paired portable-kernel comparison resolved for one run.
+///
+/// The report needs to tell "the route was disabled by configuration" apart
+/// from "the route ran and produced nothing": both leave `portable` empty and
+/// block `portable_2x_cpu`, but only the second one is evidence about this host.
+#[derive(Clone, Debug)]
+pub enum PortableRoute {
+    /// Paired CPU/portable measurements were produced for both fixtures.
+    Measured(Box<PortableMeasurements>),
+    /// The comparison was attempted but produced no measurement.
+    Unavailable,
+    /// The comparison was skipped because configuration disabled it.
+    Disabled,
+}
+
+impl PortableRoute {
+    /// Gate comparison, when the route produced one.
+    pub fn comparison(&self) -> Option<&PortableComparison> {
+        match self {
+            Self::Measured(measurements) => Some(&measurements.gate),
+            Self::Unavailable | Self::Disabled => None,
+        }
+    }
+}
+
+impl From<PortableMeasurements> for PortableRoute {
+    fn from(measurements: PortableMeasurements) -> Self {
+        Self::Measured(Box::new(measurements))
+    }
+}
+
 /// Contract of the absent RTX 5090 baseline.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BaselineContract {

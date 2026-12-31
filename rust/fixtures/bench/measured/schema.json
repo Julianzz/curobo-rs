@@ -1,0 +1,406 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "curobo/rust/fixtures/bench/measured/schema.json",
+  "title": "curobo-bench measured result (PerformanceReport superset)",
+  "description": "One real benchmark run, Rust or Python, with the cross-implementation keys implementation, probe_repeat_policy and host_fingerprint. Required fields mirror PerformanceReport in crates/curobo-bench/src/report/types.rs; extra keys are ignored by readers.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "status",
+    "hardware_id",
+    "hardware_evidence",
+    "backend",
+    "mode",
+    "cold",
+    "graph_policy",
+    "adapters",
+    "limits",
+    "corpus_source",
+    "input_checksums",
+    "measurements",
+    "portable",
+    "portable_legacy",
+    "exclusions",
+    "gates",
+    "failure"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "status": {
+      "$ref": "#/definitions/gate_status"
+    },
+    "hardware_id": {
+      "type": "string"
+    },
+    "hardware_evidence": {
+      "type": "string"
+    },
+    "backend": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "string"
+    },
+    "cold": {
+      "type": "boolean"
+    },
+    "graph_policy": {
+      "type": "string"
+    },
+    "adapters": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "limits": {
+      "$ref": "#/definitions/limits"
+    },
+    "corpus_source": {
+      "type": "string"
+    },
+    "input_checksums": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "measurements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/measurement"
+      }
+    },
+    "portable": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/portable_comparison"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "portable_legacy": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/portable_comparison"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "exclusions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/gate"
+      }
+    },
+    "failure": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "implementation": {
+      "enum": [
+        "rust",
+        "python"
+      ]
+    },
+    "probe_repeat_policy": {
+      "description": "Repetitions per workload key (warm, fk, ik, plan, ...), never per adapter: adapters map to workloads (fk->fk, ik->ik, planning/plan_pose/trajopt->plan, mapper/mpc/mapping/collision->warm) and an unmapped adapter falls back to its own name. Example: {warm: 3, fk: 30, ik: 10, plan: 8}.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "host_fingerprint": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "gpu",
+        "driver",
+        "cpus",
+        "os"
+      ],
+      "properties": {
+        "gpu": {
+          "type": "string"
+        },
+        "driver": {
+          "type": "string"
+        },
+        "cpus": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
+        },
+        "os": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "definitions": {
+    "gate_status": {
+      "enum": [
+        "pass",
+        "fail",
+        "blocked"
+      ]
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "name",
+        "status",
+        "reason",
+        "evidence"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/gate_status"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "adapter",
+        "problem_id",
+        "backend",
+        "mode",
+        "cold",
+        "samples",
+        "failures",
+        "failure_reasons",
+        "min_ns",
+        "median_ns",
+        "max_ns",
+        "input_checksum"
+      ],
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "minLength": 1
+        },
+        "problem_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "backend": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cold": {
+          "type": "boolean"
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failure_reasons": {
+          "description": "Required because Measurement derives Deserialize without a default in types.rs.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "min_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "median_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_checksum": {
+          "type": "string"
+        }
+      }
+    },
+    "portable_sample": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "index",
+        "cpu_output_checksum",
+        "portable_output_checksum",
+        "max_abs_diff"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cpu_output_checksum": {
+          "type": "string"
+        },
+        "portable_output_checksum": {
+          "type": "string"
+        },
+        "max_abs_diff": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "portable_comparison": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kernel",
+        "fixture",
+        "batch_rows",
+        "backend",
+        "input_checksum",
+        "cpu_ns",
+        "portable_ns",
+        "speedup_milli",
+        "samples",
+        "output_match"
+      ],
+      "properties": {
+        "kernel": {
+          "type": "string"
+        },
+        "fixture": {
+          "type": "string"
+        },
+        "batch_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "backend": {
+          "type": "string"
+        },
+        "input_checksum": {
+          "type": "string"
+        },
+        "cpu_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "portable_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "speedup_milli": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/portable_sample"
+          }
+        },
+        "output_match": {
+          "type": "boolean"
+        }
+      }
+    },
+    "limits": {
+      "description": "Solver budgets; field names mirror crate::config::Limits. A Python producer that does not run a phase records 0 for that phase's budget rather than omitting the key.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "samples",
+        "ik_seeds",
+        "lbfgs_iterations",
+        "trajopt_initial_iterations",
+        "trajopt_finetune_iterations",
+        "mpc_horizon",
+        "mpc_iterations",
+        "mapper_image",
+        "collision_cache",
+        "graph_policy"
+      ],
+      "properties": {
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ik_seeds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lbfgs_iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trajopt_initial_iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trajopt_finetune_iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mpc_horizon": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mpc_iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mapper_image": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "collision_cache": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "graph_policy": {
+          "enum": [
+            "eager",
+            "capture_replay"
+          ]
+        }
+      }
+    }
+  }
+}

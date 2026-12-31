@@ -8,7 +8,8 @@ use curobo_bench::{
     corpus::{self, SUBSET_SIZE},
     error::BenchmarkError,
     report::{
-        self, GateStatus, Measurement, PortableComparison, PortableMeasurements, PortableSample,
+        self, GateStatus, Measurement, PortableComparison, PortableMeasurements, PortableRoute,
+        PortableSample, WGPU_BATCH_ADAPTER,
     },
 };
 
@@ -53,7 +54,7 @@ fn unsupported_backend_returns_a_typed_error() {
 
 #[test]
 fn missing_baseline_gate_is_blocked_not_passed() {
-    let report = report::build(&config(), &problems(), Vec::new(), None);
+    let report = report::build(&config(), &problems(), Vec::new(), PortableRoute::Disabled);
     let gate = report
         .gates
         .iter()
@@ -68,7 +69,7 @@ fn cold_mode_and_limits_survive_report_serialization() {
     let mut config = config();
     config.mode = RunMode::Cold;
     config.limits.ik_seeds = 7;
-    let report = report::build(&config, &problems(), Vec::new(), None);
+    let report = report::build(&config, &problems(), Vec::new(), PortableRoute::Disabled);
     let text = serde_json::to_string(&report).expect("serialize report");
     let decoded: report::PerformanceReport = serde_json::from_str(&text).expect("decode report");
     assert!(decoded.cold);
@@ -93,7 +94,12 @@ fn failed_samples_are_reported_instead_of_being_averaged_away() {
         max_ns: 30,
         input_checksum: problems().problems[0].input_checksum.clone(),
     };
-    let report = report::build(&config(), &problems(), vec![measurement], None);
+    let report = report::build(
+        &config(),
+        &problems(),
+        vec![measurement],
+        PortableRoute::Disabled,
+    );
     let gate = report
         .gates
         .iter()
@@ -127,14 +133,13 @@ fn portable_pair(speedup_milli: u128, output_match: bool) -> PortableMeasurement
     }
 }
 
+fn measured(speedup_milli: u128, output_match: bool) -> PortableRoute {
+    portable_pair(speedup_milli, output_match).into()
+}
+
 #[test]
 fn portable_gate_keeps_the_two_times_threshold_and_output_check() {
-    let passing = report::build(
-        &config(),
-        &problems(),
-        Vec::new(),
-        Some(portable_pair(2_000, true)),
-    );
+    let passing = report::build(&config(), &problems(), Vec::new(), measured(2_000, true));
     let gate = passing
         .gates
         .iter()
@@ -149,12 +154,7 @@ fn portable_gate_keeps_the_two_times_threshold_and_output_check() {
         Some(2)
     );
 
-    let below = report::build(
-        &config(),
-        &problems(),
-        Vec::new(),
-        Some(portable_pair(1_999, true)),
-    );
+    let below = report::build(&config(), &problems(), Vec::new(), measured(1_999, true));
     assert_eq!(
         below
             .gates
@@ -165,12 +165,7 @@ fn portable_gate_keeps_the_two_times_threshold_and_output_check() {
         GateStatus::Fail
     );
 
-    let mismatched = report::build(
-        &config(),
-        &problems(),
-        Vec::new(),
-        Some(portable_pair(2_000, false)),
-    );
+    let mismatched = report::build(&config(), &problems(), Vec::new(), measured(2_000, false));
     assert_eq!(
         mismatched
             .gates
@@ -180,6 +175,93 @@ fn portable_gate_keeps_the_two_times_threshold_and_output_check() {
             .status,
         GateStatus::Fail
     );
+}
+
+#[test]
+fn measured_portable_route_becomes_one_standard_measurement_row() {
+    let report = report::build(&config(), &problems(), Vec::new(), measured(2_000, true));
+    let rows: Vec<&Measurement> = report
+        .measurements
+        .iter()
+        .filter(|measurement| measurement.adapter == WGPU_BATCH_ADAPTER)
+        .collect();
+    assert_eq!(rows.len(), 1, "exactly one wgpu batch row");
+    let row = rows[0];
+    assert_eq!(row.problem_id, "self_collision_20_problem_batch");
+    assert_eq!(row.backend, "cubecl_wgpu");
+    assert_eq!(row.mode, config().mode.name());
+    assert_eq!(row.cold, config().mode.is_cold());
+    assert_eq!(row.samples, 1);
+    assert_eq!(row.failures, 0);
+    assert_eq!(row.median_ns, 1_000_000);
+    assert_eq!(row.min_ns, row.median_ns);
+    assert_eq!(row.max_ns, row.median_ns);
+    assert_eq!(row.input_checksum, "checksum");
+    assert!(report.portable.is_some());
+    assert!(
+        !report.adapters.contains(&WGPU_BATCH_ADAPTER.to_owned()),
+        "the batch row is not one of the CPU adapters"
+    );
+}
+
+#[test]
+fn disabled_portable_route_is_reported_as_configuration_and_not_as_absence() {
+    let disabled = report::build(&config(), &problems(), Vec::new(), PortableRoute::Disabled);
+    assert!(
+        !disabled
+            .measurements
+            .iter()
+            .any(|measurement| measurement.adapter == WGPU_BATCH_ADAPTER),
+        "a disabled route produces no batch row"
+    );
+    assert!(disabled.portable.is_none());
+    let gate = disabled
+        .gates
+        .iter()
+        .find(|gate| gate.name == "portable_2x_cpu")
+        .expect("portable gate");
+    assert_eq!(gate.status, GateStatus::Blocked);
+    assert!(
+        gate.reason.contains("disabled by configuration"),
+        "disabled route must not read as an unavailable host: {}",
+        gate.reason
+    );
+
+    let unavailable = report::build(
+        &config(),
+        &problems(),
+        Vec::new(),
+        PortableRoute::Unavailable,
+    );
+    let gate = unavailable
+        .gates
+        .iter()
+        .find(|gate| gate.name == "portable_2x_cpu")
+        .expect("portable gate");
+    assert_eq!(
+        gate.reason, "no paired portable measurement was produced",
+        "an attempted-but-empty route keeps its own reason"
+    );
+}
+
+#[test]
+fn adapter_list_and_stable_names_are_fixed() {
+    let expected = [
+        "fk",
+        "ik",
+        "collision",
+        "trajopt",
+        "planning",
+        "plan_pose",
+        "mpc",
+        "mapping",
+    ];
+    let adapters = curobo_bench::adapters::Adapter::ALL;
+    assert_eq!(adapters.len(), 8);
+    assert_eq!(adapters.len(), expected.len());
+    let names: Vec<&str> = adapters.iter().map(|adapter| adapter.name()).collect();
+    assert_eq!(names, expected);
+    assert!(names.contains(&"plan_pose"));
 }
 
 #[test]

@@ -22,6 +22,17 @@ absolute output differences are recorded for every sample. The tiny 2-row FK
 fixture remains in `portable_legacy` with its true slow result and is never
 used to pass the gate. The threshold stays at 2.0x.
 
+A produced pair also adds one ordinary `Measurement` row, `adapter =
+wgpu_self_collision_batch`, `problem_id = self_collision_20_problem_batch`,
+`backend = cubecl_wgpu`, so the accelerated batch number sits next to the CPU
+workloads instead of only inside `portable`. It is not one of the eight CPU
+adapters and is deliberately absent from the report's `adapters` list and from
+the CUDA ratio gate; only its paired median is known, so its `min_ns`/`max_ns`
+equal `median_ns` rather than claiming a spread. When the route is skipped,
+`CUROBO_BENCH_PORTABLE=0` is named in the blocked `portable_2x_cpu` reason; an
+attempted-but-empty route keeps the separate "no paired portable measurement
+was produced" reason.
+
 ## RTX 5090 baseline schema
 
 ```json
@@ -84,14 +95,33 @@ Failure conditions are a workload median above `baseline × threshold` or new
 failing samples; a workload missing from either report is reported as
 incomparable rather than counted as a pass.
 
+## Where measured results live
+
+Cross-implementation runs are filed one per run under `measured/`, named
+`<impl>-<sha7>-<hw>-<backend>-<mode>.json`; the convention, the superset
+document (a normal `PerformanceReport` plus `implementation`,
+`probe_repeat_policy`, `host_fingerprint`), and the draft-07 schema are
+documented in `measured/README.md` and `measured/schema.json`. That directory
+holds no measurement yet: the A100 probe needs the authorized CUDA host, and a
+file without a real run must never be added.
+
 ## Measured cross-implementation comparison (2026-12)
 
-Same robot (`franka.yml`), same 20-problem corpus, warm medians over 30 samples
-per problem, `native_cpu` on both Rust hosts. The Python column is the
-SHA-matched reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on
-`cuda:0` of an A100-SXM4-80GB with its default `use_cuda_graph=True`. Times are
-`median of per-problem medians` in milliseconds; Rust workloads are the
-`curobo-bench` adapters, the Python workloads the equivalent public calls.
+Same robot (`franka.yml`), same 20-problem corpus, warm medians; `native_cpu` on
+both Rust hosts, CUDA on the A100 host. The Python column is the SHA-matched
+reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on `cuda:0` of an
+A100-SXM4-80GB with its default `use_cuda_graph=True`. Times are `median of
+per-problem medians` in milliseconds; Rust workloads are the `curobo-bench`
+adapters, the Python workloads the equivalent public calls.
+
+Repetition counts and solver budgets are **not** stated here by hand: the
+report written next to the numbers carries a `limits` block, and that block is
+authoritative for the run that produced the table (defaults today:
+`CUROBO_BENCH_SAMPLES=10` repetitions per problem, `ik_seeds = 16`,
+`lbfgs_iterations = 32`, `initial_max_iters = 12`, `trajopt_finetune_iterations
+= 6`). The Python probe did not repeat all workloads equally either: it used
+`{warm: 3, fk: 30, ik: 10, plan: 8}` repetitions. Read a row's budget from the
+`limits` block of the report it came from, not from this prose.
 
 | workload | Rust CPU, x86 host | Rust CPU, M1 Max | Python CUDA, A100 |
 | --- | --- | --- | --- |
@@ -100,9 +130,26 @@ SHA-matched reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on
 | `collision` (1 cuboid scene) | 0.012 | 0.005 | not probed |
 | `trajopt` | 0.143 | 0.081 | 8.880 |
 | `plan_cspace` (= `planning`) | 0.245 | 0.136 | 10.746 |
-| `plan_pose` | not ported as a separate adapter | | 12.494 |
+| `plan_pose` | not probed | 1.50 * | 12.494 |
 | `mpc` | 0.006 | 0.003 | not probed |
 | `mapping` | 0.077 | 0.023 | not probed |
+
+`*` marks a local-only run: the `plan_pose` M1 Max figure is this repo's own
+adapter executed on that host (added 2026-12, `CUROBO_BENCH_SAMPLES=10`). **The
+producing report is not committed** — there is no `measured/` file for it, and
+no other column was re-measured for that adapter — so it is not reproducible
+evidence.
+
+The Rust rows above are pasted by hand from `render_bench_table.py`, which
+reads one report per host (the `measured/` convention, e.g.
+`measured/report-native_cpu-warm-x86.json` plus
+`measured/report-native_cpu-warm-m1max.json`) and prints each workload as the
+median of its per-problem medians with the hardware id and gate statuses:
+
+```bash
+python3 rust/tools/render_bench_table.py \
+  measured/report-native_cpu-warm-x86.json measured/report-native_cpu-warm-m1max.json
+```
 
 Interpretation, in the order it matters:
 
@@ -137,11 +184,13 @@ Interpretation, in the order it matters:
   confirms the route really ran on the GPU:
   `NVIDIA A100-SXM4-80GB (cubecl-wgpu, vulkan)`, `max_units_per_cube = 1024`,
   `max_shared_memory_bytes = 49152`, `subgroup = [32, 32]`.
-* The comparison is not iteration-equal. The Rust bench uses `ik_seeds = 16`,
-  `lbfgs_iterations = 32`, `initial_max_iters = 12`, finetune 25; the Python
-  reference uses its shipped optimizer YAML, whose L-BFGS only accepts
-  `num_iters` that are multiples of `inner_iters` (80 for IK, 25 for trajopt),
-  so an equal-budget run is not expressible through the public arguments.
+* The comparison is not iteration-equal. The Rust bench defaults are listed
+  above (`trajopt_finetune_iterations = 6`, not 25) and are recorded in each
+  report's `limits` block, which is the authoritative statement of the budgets;
+  the Python reference uses its shipped optimizer YAML, whose L-BFGS only
+  accepts `num_iters` that are multiples of `inner_iters` (80 for IK, 25 for
+  trajopt), so an equal-budget run is not expressible through the public
+  arguments.
 * A single request is host- and launch-bound, not arithmetic-bound. Measured on
   the same A100: an empty `add_` plus `synchronize` costs 60 us and one async
   launch 27 us; one `plan_cspace` issues **8,671** kernel events (profiled:

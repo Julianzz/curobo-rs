@@ -16,7 +16,7 @@ use crate::{
     corpus::{self, BenchProblem},
     error::BenchmarkError,
     portable,
-    report::{self, Measurement, PerformanceReport},
+    report::{self, Measurement, PerformanceReport, PortableRoute},
 };
 
 /// Runs every adapter over the deterministic subset and builds the report.
@@ -36,12 +36,12 @@ pub fn run(config: &BenchmarkConfig) -> Result<PerformanceReport, BenchmarkError
     }
     criterion.final_summary();
     let portable = if config.portable {
-        portable::compare(config)
+        portable::compare(config).map_or(PortableRoute::Unavailable, PortableRoute::from)
     } else {
         // Skipping the portable route on a host without a GPU must be visible in
         // the report, not inferred: the gate stays blocked with its own reason.
         eprintln!("portable comparison skipped: CUROBO_BENCH_PORTABLE disabled it");
-        None
+        PortableRoute::Disabled
     };
     Ok(report::build(config, &problems, measurements, portable))
 }

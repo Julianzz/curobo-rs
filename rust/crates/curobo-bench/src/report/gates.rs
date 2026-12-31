@@ -10,14 +10,15 @@ use serde::de::DeserializeOwned;
 use crate::{
     config::{Backend, BenchmarkConfig},
     report::{
-        BaselineContract, GateResult, GateStatus, Measurement, MetalBaseline, PortableComparison,
+        BaselineContract, GateResult, GateStatus, Measurement, MetalBaseline, PortableRoute,
+        WGPU_BATCH_ADAPTER,
     },
 };
 
 pub(crate) fn evaluate(
     config: &BenchmarkConfig,
     measurements: &[Measurement],
-    portable: &Option<PortableComparison>,
+    portable: &PortableRoute,
 ) -> Vec<GateResult> {
     vec![
         baseline_gate(config),
@@ -130,7 +131,12 @@ fn cuda_gate(config: &BenchmarkConfig, measurements: &[Measurement]) -> GateResu
         }
     };
     let mut worst = 0_u128;
-    for measurement in measurements {
+    // The paired wgpu batch row is a portable measurement on another device, so
+    // the RTX 5090 CPU baseline has no reference for it and never will.
+    let cpu_measurements = measurements
+        .iter()
+        .filter(|measurement| measurement.adapter != WGPU_BATCH_ADAPTER);
+    for measurement in cpu_measurements {
         let reference = baseline.measurements.iter().find(|entry| {
             entry.adapter == measurement.adapter && entry.problem_id == measurement.problem_id
         });
@@ -159,35 +165,45 @@ fn cuda_gate(config: &BenchmarkConfig, measurements: &[Measurement]) -> GateResu
     }
 }
 
-fn portable_gate(portable: &Option<PortableComparison>) -> GateResult {
+fn portable_gate(portable: &PortableRoute) -> GateResult {
     match portable {
-        Some(value) => GateResult {
-            name: "portable_2x_cpu".to_owned(),
-            status: if value.output_match && value.speedup_milli >= 2000 {
-                GateStatus::Pass
-            } else {
-                GateStatus::Fail
-            },
-            reason: format!(
-                "{} {} rows speedup was {} milli; outputs_match={}",
-                value.fixture, value.batch_rows, value.speedup_milli, value.output_match
-            ),
-            evidence: format!(
-                "cpu_ns={} portable_ns={} input_checksum={}",
-                value.cpu_ns, value.portable_ns, value.input_checksum
-            ),
-        },
-        None => GateResult {
+        PortableRoute::Measured(measurements) => {
+            let value = &measurements.gate;
+            GateResult {
+                name: "portable_2x_cpu".to_owned(),
+                status: if value.output_match && value.speedup_milli >= 2000 {
+                    GateStatus::Pass
+                } else {
+                    GateStatus::Fail
+                },
+                reason: format!(
+                    "{} {} rows speedup was {} milli; outputs_match={}",
+                    value.fixture, value.batch_rows, value.speedup_milli, value.output_match
+                ),
+                evidence: format!(
+                    "cpu_ns={} portable_ns={} input_checksum={}",
+                    value.cpu_ns, value.portable_ns, value.input_checksum
+                ),
+            }
+        }
+        PortableRoute::Unavailable => GateResult {
             name: "portable_2x_cpu".to_owned(),
             status: GateStatus::Blocked,
             reason: "no paired portable measurement was produced".to_owned(),
             evidence: "portable backend did not run".to_owned(),
         },
+        PortableRoute::Disabled => GateResult {
+            name: "portable_2x_cpu".to_owned(),
+            status: GateStatus::Blocked,
+            reason: "portable comparison disabled by configuration (`CUROBO_BENCH_PORTABLE=0`)"
+                .to_owned(),
+            evidence: "portable route disabled; this host was not probed".to_owned(),
+        },
     }
 }
 
-fn metal_gate(config: &BenchmarkConfig, portable: &Option<PortableComparison>) -> GateResult {
-    let current = match portable {
+fn metal_gate(config: &BenchmarkConfig, portable: &PortableRoute) -> GateResult {
+    let current = match portable.comparison() {
         Some(value) => value,
         None => {
             return GateResult {

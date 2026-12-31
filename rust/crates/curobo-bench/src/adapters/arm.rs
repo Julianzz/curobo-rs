@@ -12,7 +12,11 @@ use curobo_solver::{
 use curobo_types::{Mat3, Se3, Vec3};
 
 use super::{Adapter, RobotEnv};
-use crate::{config::BenchmarkConfig, corpus::BenchProblem, error::BenchmarkError};
+use crate::{
+    config::{BenchmarkConfig, Limits},
+    corpus::BenchProblem,
+    error::BenchmarkError,
+};
 
 enum Runtime {
     Fk(Kinematics),
@@ -27,6 +31,10 @@ enum Runtime {
     },
     TrajOpt(Box<TrajOptSolver>),
     Planning(Box<MotionPlanner>),
+    PlanPose {
+        goal_kinematics: Kinematics,
+        planner: Box<MotionPlanner>,
+    },
     Mpc(Box<MpcController>),
 }
 
@@ -100,21 +108,20 @@ impl ArmRuntime {
                         .map_err(|error| BenchmarkError::adapter("trajopt", "setup", error))?,
                 ))
             }
-            Adapter::Planning => {
-                let cfg = MotionPlannerConfig {
-                    max_attempts: 1,
-                    trajopt: TrajOptConfig {
-                        initial_max_iters: limits.trajopt_initial_iterations,
-                        finetune_max_iters: limits.trajopt_finetune_iterations,
-                        ..TrajOptConfig::default()
-                    },
-                    ..MotionPlannerConfig::default()
-                };
-                Runtime::Planning(Box::new(
-                    MotionPlanner::new(Kinematics::new(env.model().clone()), cfg)
-                        .map_err(|error| BenchmarkError::adapter("planning", "setup", error))?,
-                ))
-            }
+            Adapter::Planning => Runtime::Planning(Box::new(
+                MotionPlanner::new(Kinematics::new(env.model().clone()), planner_config(limits))
+                    .map_err(|error| BenchmarkError::adapter("planning", "setup", error))?,
+            )),
+            Adapter::PlanPose => Runtime::PlanPose {
+                goal_kinematics: Kinematics::new(env.model().clone()),
+                planner: Box::new(
+                    MotionPlanner::new(
+                        Kinematics::new(env.model().clone()),
+                        planner_config(limits),
+                    )
+                    .map_err(|error| BenchmarkError::adapter("plan_pose", "setup", error))?,
+                ),
+            },
             Adapter::Mpc => {
                 let cfg = MpcConfig {
                     horizon: limits.mpc_horizon,
@@ -218,6 +225,25 @@ impl ArmRuntime {
                     "planner found no path",
                 )
             }
+            Runtime::PlanPose {
+                goal_kinematics,
+                planner,
+            } => {
+                let start = self.env.start_state(problem)?;
+                let goal_state = self.env.goal_state(problem)?;
+                let goal =
+                    self.env
+                        .tool_goal(goal_kinematics, goal_state.position().data(), problem)?;
+                let result = planner
+                    .plan_pose(&goal, &start, 1)
+                    .map_err(|error| BenchmarkError::adapter("plan_pose", &problem.id, error))?;
+                require(
+                    result.any_success(),
+                    Adapter::PlanPose,
+                    problem,
+                    "pose planner found no path",
+                )
+            }
             Runtime::Mpc(controller) => {
                 let start = self.env.start_state(problem)?;
                 let goal = self.env.goal_state(problem)?;
@@ -238,6 +264,19 @@ impl ArmRuntime {
                 )
             }
         }
+    }
+}
+
+/// Planner configuration shared by the joint-space and tool-pose adapters.
+fn planner_config(limits: &Limits) -> MotionPlannerConfig {
+    MotionPlannerConfig {
+        max_attempts: 1,
+        trajopt: TrajOptConfig {
+            initial_max_iters: limits.trajopt_initial_iterations,
+            finetune_max_iters: limits.trajopt_finetune_iterations,
+            ..TrajOptConfig::default()
+        },
+        ..MotionPlannerConfig::default()
     }
 }
 

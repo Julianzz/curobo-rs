@@ -13,7 +13,7 @@ use arm::ArmRuntime;
 use mapping::MappingRuntime;
 pub use robot::RobotEnv;
 
-/// Seven benchmarked subsystems.
+/// Eight benchmarked subsystems.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Adapter {
     /// Forward kinematics and tool poses.
@@ -24,8 +24,10 @@ pub enum Adapter {
     Collision,
     /// Trajectory optimization.
     TrajOpt,
-    /// Motion planning.
+    /// Motion planning from a joint goal.
     Planning,
+    /// Motion planning from a tool-pose goal.
+    PlanPose,
     /// Model-predictive control step.
     Mpc,
     /// Volumetric mapping update.
@@ -34,12 +36,13 @@ pub enum Adapter {
 
 impl Adapter {
     /// Every adapter in report order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fk,
         Self::Ik,
         Self::Collision,
         Self::TrajOpt,
         Self::Planning,
+        Self::PlanPose,
         Self::Mpc,
         Self::Mapping,
     ];
@@ -52,6 +55,7 @@ impl Adapter {
             Self::Collision => "collision",
             Self::TrajOpt => "trajopt",
             Self::Planning => "planning",
+            Self::PlanPose => "plan_pose",
             Self::Mpc => "mpc",
             Self::Mapping => "mapping",
         }
