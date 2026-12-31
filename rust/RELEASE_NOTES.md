@@ -65,8 +65,16 @@ wgpu path uses software capture.
   c-space cost is implemented and FD-checked but ships opt-in (`cspace_state`)
   because the upstream l2 weights assume action-space derivatives and dominate
   the pose/collision terms at port scale (measured in section 7.2). Multi-env
-  MPC and a `return_seeds`-style trajectory ranking surface remain unimplemented,
-  so trajectory quality parity with the upstream batched pipeline is still
-  unmeasured.
+  MPC and a `return_seeds`-style surface that returns the best N trajectories
+  rather than only the winner remain unimplemented, so trajectory quality parity
+  with the upstream batched pipeline is still unmeasured.
+- Timing is not uniform across request shapes: a `plan_pose` request that fits
+  the allocation-free values path reports uniform timing, while attempts >= 2 or
+  a goal rewrite go through the retimed path; `MotionPlannerResult` exposes
+  duration/dt without a timing-kind field. Consumers comparing durations across
+  shapes must not assume one schedule.
+- Multi-seed ranking is allocation-free at `num_seeds == 1`; with more seeds the
+  per-seed summary allocates and the planner's warmed zero-allocation contract
+  does not apply.
 - A Metal or CUDA job without a configured matching runner records an explicit
   blocked artifact. It does not silently pass and does not block CPU-only PRs.

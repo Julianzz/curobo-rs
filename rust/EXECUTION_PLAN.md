@@ -27,9 +27,10 @@
   4 文件 13 hunk），workspace 802 测试、api_contract PASS（23/23 模块、121/125 符号）、
   565 个 Python unittest OK。
 
-**未开工**
-- T3/T4/T5/T6/T7/T8（自碰撞、STATE 正则、多 seed、retiming、结果契约、配置面）；
-  B7/B8（parity/facade，等 D1）；B9 剩余（E3-7/8/10）；B10 剩余（E4-1/7/8）。
+**剩余（不是未开工）**
+- E3-10：oracle 套件需授权的 CUDA 主机（blocked，不伪造）。
+- 已知局限（有实测证据）：T4 `cspace_state` 保持 opt-in；multi-env MPC 仍是债务行；
+  `num_seeds > 1` 时热路径分配计数为 N；retimed 与 uniform 时长随请求形状不同。
 
 **blocked（不伪造）**
 - Tier 2 Python-CUDA oracle parity（G3）。
@@ -284,7 +285,7 @@ E0-8 先落地。B7 与阶段 1 可并行；B8 必须等 B7；B8 的绑定批次
 
 **E2-6（MPC 范围）** — M（**部分完成**：tool-frame 目标面已核实，multi-env 仍为债务）
 - 已核实：`MpcController::update_goal_tool_poses` 接受 `GoalToolPose`，多帧目标经 IK 端点
-  逐帧求值（两帧模型回归测试：两帧位置/四元数误差 ~1e-7）；模型为多帧但 goal 只覆盖部分帧时
+  逐帧求值（两帧模型回归测试：断言容差 5e-2 m / 0.1 四元数分量，实测两帧 ~1e-7）；模型为多帧但 goal 只覆盖部分帧时
   返回 `MpcError::CartesianGoal`，不静默退化为第一帧。`MpcRelativeTransformTarget` 已带
   `tool_frames`，planner 侧 `update_tool_relative_transform_criteria` 可用。
 - 未完成：`MpcConfig` 仍无上游 `tool_frames` 字段（不能把模型帧裁成绝对 goal 子集，也无
