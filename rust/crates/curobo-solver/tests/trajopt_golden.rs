@@ -926,3 +926,314 @@ fn trajopt_golden_failed_evaluation_does_not_wedge_the_optimizer() {
             .expect("the recovered values solve runs")
     );
 }
+
+fn assert_close(actual: f32, expected: f32, what: &str) {
+    let tolerance = 1e-4 * expected.abs().max(1.0e-6);
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: {actual} vs {expected} exceeds {tolerance}"
+    );
+}
+
+#[test]
+fn trajopt_golden_result_terms_match_the_seed_breakdown() {
+    // The result contract has to expose the same per-term split the seed
+    // evaluator reports for the same controls, so a caller can reason about a
+    // solve with the numbers `evaluate_cspace_seed` documents.
+    let kinematics = two_link_kinematics(true);
+    let mut solver = TrajOptSolver::new(kinematics.clone(), TrajOptConfig::default())
+        .expect("the solver builds");
+    let start = [0.1f32, 0.2];
+    let goal = [0.6f32, -0.4];
+    let start_state = joint_state(&start);
+    let goal_state = joint_state(&goal);
+    let seeded = solver
+        .evaluate_cspace_seed(&start_state, &goal_state, &goal_state)
+        .expect("the seeded breakdown evaluates");
+    let knot_count = TrajOptConfig::default().trajectory_steps + 1;
+    let seed = linear_interior(&start, &goal, knot_count);
+    let objective_value = {
+        let mut objective =
+            TrajectoryObjective::new(&mut solver, tool_goal(&kinematics, &goal), &start, &goal)
+                .expect("the objective builds");
+        let mut gradient = vec![0.0f32; objective.dimension()];
+        objective
+            .evaluate(&seed, &mut gradient)
+            .expect("the seeded objective evaluates")
+    };
+    assert_close(objective_value.cost, seeded.cost, "seed total");
+    assert_close(
+        objective_value.cspace_cost,
+        seeded.cspace_cost,
+        "seed cspace",
+    );
+    assert_close(
+        objective_value.collision_cost,
+        seeded.collision_cost,
+        "seed scene collision",
+    );
+    assert_close(
+        objective_value.self_collision_cost,
+        seeded.self_collision_cost,
+        "seed self collision",
+    );
+    assert_close(
+        objective_value.pose_cost,
+        seeded.pose_cost,
+        "seed tool pose",
+    );
+    assert_close(
+        objective_value.position_error,
+        seeded.position_error,
+        "seed position error",
+    );
+    assert_close(
+        objective_value.rotation_error,
+        seeded.rotation_error,
+        "seed rotation error",
+    );
+
+    // A solve exposes the same split for the controls it actually returned.
+    let result = solver
+        .solve_cspace(&start_state, &goal_state)
+        .expect("the c-space solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+    let controls = result
+        .control_points()
+        .expect("a successful solve owns its controls");
+    let after = {
+        let mut objective =
+            TrajectoryObjective::new(&mut solver, tool_goal(&kinematics, &goal), &start, &goal)
+                .expect("the objective rebuilds");
+        let mut gradient = vec![0.0f32; objective.dimension()];
+        objective
+            .evaluate(&interior_rows(controls, start.len()), &mut gradient)
+            .expect("the solved objective evaluates")
+    };
+    assert_close(result.cost(), after.cost, "result total");
+    assert_close(result.cspace_cost(), after.cspace_cost, "result cspace");
+    assert_close(
+        result.collision_cost(),
+        after.collision_cost,
+        "result scene collision",
+    );
+    assert_close(
+        result.self_collision_cost(),
+        after.self_collision_cost,
+        "result self collision",
+    );
+    assert_close(result.pose_cost(), after.pose_cost, "result tool pose");
+    assert_close(
+        result.position_error(),
+        after.position_error,
+        "result position error",
+    );
+    assert_close(
+        result.rotation_error(),
+        after.rotation_error,
+        "result rotation error",
+    );
+}
+
+#[test]
+fn trajopt_golden_goal_reached_uses_terminal_pose_tolerances() {
+    // A converged pose solve reaches the terminal tolerances. The same fixture
+    // with the terminal terms disabled keeps solver success but leaves the
+    // terminal tool position out of tolerance, so `goal_reached` is the surface
+    // that distinguishes the two. A joint goal is never judged by that pose
+    // tolerance: it reports the joint distance instead.
+    use curobo_solver::TrajectoryGoal;
+
+    let kinematics = two_link_kinematics(false);
+    let start = joint_state(&[0.1, 0.2]);
+    let goal_pose = tool_goal(&kinematics, &[0.5, -0.4]);
+    let mut strict = TrajOptSolver::new(kinematics.clone(), TrajOptConfig::default())
+        .expect("the solver builds");
+    let converged = strict
+        .solve_pose(&start, &goal_pose)
+        .expect("the strict pose solve runs");
+    assert!(converged.is_success());
+    assert!(converged.goal_reached());
+    assert_eq!(converged.goal(), TrajectoryGoal::Pose);
+    assert!(converged.position_error() <= TrajOptConfig::default().position_tolerance);
+
+    let mut loose = TrajOptSolver::new(
+        kinematics.clone(),
+        TrajOptConfig {
+            pose_weight: 0.0,
+            cspace_target_weight: 0.0,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the solver builds");
+    let out_of_tolerance = loose
+        .solve_pose(&start, &goal_pose)
+        .expect("the loose pose solve runs");
+    assert!(out_of_tolerance.is_success());
+    assert!(!out_of_tolerance.goal_reached());
+    assert!(
+        out_of_tolerance.position_error() > TrajOptConfig::default().position_tolerance,
+        "the fixture must leave the pose out of tolerance, found {}",
+        out_of_tolerance.position_error()
+    );
+
+    let joint_result = loose
+        .solve_cspace(&start, &joint_state(&[0.5, -0.4]))
+        .expect("the joint solve runs");
+    assert!(joint_result.is_success());
+    assert_eq!(joint_result.goal(), TrajectoryGoal::Joint);
+    assert!(joint_result.goal_reached());
+    assert!(
+        joint_result.position_error() > TrajOptConfig::default().position_tolerance,
+        "the joint solve is not judged by the tool-pose tolerance"
+    );
+}
+
+#[test]
+fn trajopt_golden_franka_start_pose_has_zero_self_collision() {
+    let root = repo_root();
+    let model = KinematicsModel::from_robot_file(
+        root.join("curobo/content/configs/robot/franka.yml"),
+        root.join("curobo/content/assets"),
+    )
+    .expect("the Franka model loads");
+    let mut solver = TrajOptSolver::new(Kinematics::new(model), TrajOptConfig::default())
+        .expect("the Franka solver builds");
+    assert_eq!(solver.kinematics().num_spheres(), 65);
+    let start = joint_state(&[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]);
+    let evaluation = solver
+        .evaluate_cspace_seed(&start, &start, &start)
+        .expect("the nominal seed evaluates");
+    assert_eq!(
+        evaluation.self_collision_cost, 0.0,
+        "the nominal Franka pose must not self-collide: {evaluation:?}"
+    );
+}
+
+#[test]
+fn trajopt_golden_self_colliding_seed_is_repaired() {
+    // Two collision-free Franka configurations whose straight interpolation
+    // folds the arm onto itself. The seed is forced into self-collision at
+    // `1e4` weight; the bounded solve has to bend the interior rows until the
+    // dense self-collision cost is exactly zero.
+    let root = repo_root();
+    let model = KinematicsModel::from_robot_file(
+        root.join("curobo/content/configs/robot/franka.yml"),
+        root.join("curobo/content/assets"),
+    )
+    .expect("the Franka model loads");
+    let mut solver = TrajOptSolver::new(Kinematics::new(model), TrajOptConfig::default())
+        .expect("the Franka solver builds");
+    let start = joint_state(&[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]);
+    let goal = joint_state(&[
+        -1.2693924, 1.7474833, -1.7556727, -2.5453086, -1.1457784, 0.46257612, 0.5884857,
+    ]);
+    let seeded_self = solver
+        .evaluate_cspace_seed(&start, &goal, &goal)
+        .expect("the seeded breakdown evaluates")
+        .self_collision_cost;
+    assert!(
+        seeded_self > 0.0,
+        "the fixture must force the linear seed into self-collision, found {seeded_self}"
+    );
+    let result = solver
+        .solve_cspace(&start, &goal)
+        .expect("the c-space solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+    assert_eq!(
+        result.self_collision_cost(),
+        0.0,
+        "the solved path must be self-collision free, seeded {seeded_self}"
+    );
+    assert!(
+        result.cost() < seeded_self,
+        "the solve must strictly reduce the cost: {} vs seeded self {}",
+        result.cost(),
+        seeded_self
+    );
+}
+
+#[test]
+fn trajopt_golden_sphereless_model_skips_self_collision() {
+    // The manager registers self-collision disabled for a model without
+    // spheres, so the sphere-less fixtures keep their previous behaviour and a
+    // solve reports an exact zero self-collision term.
+    let kinematics = two_link_kinematics(false);
+    assert_eq!(kinematics.num_spheres(), 0);
+    let mut solver =
+        TrajOptSolver::new(kinematics, TrajOptConfig::default()).expect("the solver builds");
+    let result = solver
+        .solve_cspace(&joint_state(&[0.0, 0.0]), &joint_state(&[0.6, -0.4]))
+        .expect("the c-space solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+    assert_eq!(result.self_collision_cost(), 0.0);
+}
+
+#[test]
+fn trajopt_golden_config_surface_is_validated_and_inactive() {
+    let default = TrajOptConfig::default();
+    assert_eq!(default.num_seeds, 1);
+    assert_eq!(default.self_collision_weight, 1.0e4);
+    assert_eq!(default.position_tolerance, 0.005);
+    assert_eq!(default.rotation_tolerance, 0.05);
+    assert!(default.retime);
+
+    for (cfg, expected) in [
+        (
+            TrajOptConfig {
+                self_collision_weight: -1.0,
+                ..default.clone()
+            },
+            "self_collision_weight must be finite and nonnegative",
+        ),
+        (
+            TrajOptConfig {
+                position_tolerance: 0.0,
+                ..default.clone()
+            },
+            "position_tolerance must be finite and positive",
+        ),
+        (
+            TrajOptConfig {
+                rotation_tolerance: f32::NAN,
+                ..default.clone()
+            },
+            "rotation_tolerance must be finite and positive",
+        ),
+        (
+            TrajOptConfig {
+                num_seeds: 0,
+                ..default.clone()
+            },
+            "num_seeds must be positive",
+        ),
+    ] {
+        assert_eq!(cfg.validate(), Err(expected));
+    }
+
+    // `retime` is accepted but inactive: it must not change the solved
+    // trajectory until the retiming card wires `TimeOptSolver`.
+    let kinematics = two_link_kinematics(false);
+    let mut with_retime =
+        TrajOptSolver::new(kinematics.clone(), default.clone()).expect("the solver builds");
+    let mut without_retime = TrajOptSolver::new(
+        kinematics,
+        TrajOptConfig {
+            retime: false,
+            ..default
+        },
+    )
+    .expect("the solver builds");
+    let start = joint_state(&[0.0, 0.0]);
+    let goal = joint_state(&[0.6, -0.4]);
+    let a = with_retime
+        .solve_cspace(&start, &goal)
+        .expect("the solve runs");
+    let b = without_retime
+        .solve_cspace(&start, &goal)
+        .expect("the solve runs");
+    assert!(a.is_success() && b.is_success());
+    assert_eq!(a.cost().to_bits(), b.cost().to_bits());
+    assert_eq!(a.dt().to_bits(), b.dt().to_bits());
+    assert_eq!(a.control_points(), b.control_points());
+}

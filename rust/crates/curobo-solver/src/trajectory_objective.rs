@@ -121,13 +121,19 @@ impl Objective for SolverObjective<'_, '_> {
 pub struct TrajectoryObjectiveValue {
     /// Weighted total the optimizer descends.
     pub cost: f32,
-    /// Joint-limit term of the c-space cost.
+    /// Joint-bound and terminal joint-target terms of the c-space cost.
     pub cspace_cost: f32,
     /// Scene-collision activation term.
     pub collision_cost: f32,
+    /// Robot self-collision term.
+    pub self_collision_cost: f32,
     /// Terminal tool-pose term.
     pub pose_cost: f32,
-    /// Whether the dense path stays outside the collision margin.
+    /// Terminal tool position residual on the dense sample, in meters.
+    pub position_error: f32,
+    /// Terminal tool rotation residual on the dense sample, in radians.
+    pub rotation_error: f32,
+    /// Whether the dense path stays outside both collision margins.
     pub feasible: bool,
 }
 

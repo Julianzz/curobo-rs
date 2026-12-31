@@ -54,7 +54,7 @@ pub use solver::IkSolver;
 pub use trajectory_objective::{TrajectoryObjective, TrajectoryObjectiveValue};
 pub use trajopt::{
     MAX_TRAJECTORY_STEPS, MIN_MAX_DT, NoSolutionFailure, SeedEvaluation, TrajOptConfig,
-    TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
+    TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver, TrajectoryGoal,
 };
 
 pub use curobo_optim::{SeedInput, SeedWindow};

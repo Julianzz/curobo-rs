@@ -16,8 +16,9 @@ use curobo_collision::Scene;
 use curobo_core::{Mat3, Vec3};
 use curobo_cost::{
     Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostOutput, JointLimits, PositionCSpaceCost,
-    PositionCSpaceInputs, PositionCSpaceWorkspace, SceneCollisionCost, SceneCollisionCostCfg,
-    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput,
+    PositionCSpaceInputs, PositionCSpaceWorkspace, RobotCostManagerCfg, SceneCollisionCost,
+    SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg,
+    ToolPoseCriteria, ToolPoseOutput,
 };
 use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_optim::{LbfgsB, LbfgsBWorkspace, LbfgsConfig};
@@ -162,9 +163,11 @@ pub struct SeedEvaluation {
     pub cspace_cost: f32,
     /// Scene-collision term of the seed.
     pub collision_cost: f32,
-    /// Maximum position residual over links and states.
+    /// Robot self-collision term of the seed.
+    pub self_collision_cost: f32,
+    /// Maximum terminal tool position residual over links.
     pub position_error: f32,
-    /// Maximum rotation residual over links and states.
+    /// Maximum terminal tool rotation residual over links.
     pub rotation_error: f32,
     /// Physical duration of the seed path.
     pub duration: f32,
@@ -211,8 +214,40 @@ pub struct TrajOptConfig {
     pub pose_weight: f32,
     /// Weight of the scene-collision activation penalty.
     pub collision_weight: f32,
+    /// Weight of the robot self-collision penalty.
+    ///
+    /// This is the trajectory optimizer's own weight (upstream
+    /// `lbfgs_bspline_trajopt.yml` uses `1e4`) and is deliberately distinct
+    /// from the IK solver's `self_collision_weight` in
+    /// [`crate::IkSolverCfg`], which is `5000`. Self-collision is registered
+    /// through [`curobo_cost::RobotCostManagerCfg`], so a model without
+    /// collision spheres simply has no self-collision term.
+    pub self_collision_weight: f32,
     /// Activation distance used to decide that a margin is infeasible.
     pub collision_margin: f32,
+    /// Terminal position tolerance of a tool-pose goal, in meters.
+    ///
+    /// The default is upstream `solver_trajopt_cfg.py`'s `position_tolerance`;
+    /// [`TrajOptResult::goal_reached`] applies it to the terminal dense sample.
+    pub position_tolerance: f32,
+    /// Terminal rotation tolerance of a tool-pose goal, in radians.
+    ///
+    /// The default is upstream `solver_trajopt_cfg.py`'s
+    /// `rotation_tolerance`; [`TrajOptResult::goal_reached`] applies it to the
+    /// terminal dense sample.
+    pub rotation_tolerance: f32,
+    /// Number of seeds a later card will optimize per request.
+    ///
+    /// Accepted and validated now, but the bounded solve still runs the single
+    /// linear seed: multi-seed selection lands with T5 and does not change any
+    /// result until then.
+    pub num_seeds: usize,
+    /// Whether to retime the optimized path with TimeOpt.
+    ///
+    /// Accepted and validated now, but inactive: the port still emits
+    /// `UniformTiming` from `knot_dt`/`max_dt`, so this flag must not change
+    /// behaviour until the retiming card (T6) wires `TimeOptSolver` in.
+    pub retime: bool,
     /// Relative improvement below which the bounded solve is considered
     /// converged.
     ///
@@ -268,6 +303,18 @@ impl TrajOptConfig {
         if !self.cost_tolerance.is_finite() || self.cost_tolerance < 0.0 {
             return Err("cost_tolerance must be finite and nonnegative");
         }
+        if !self.self_collision_weight.is_finite() || self.self_collision_weight < 0.0 {
+            return Err("self_collision_weight must be finite and nonnegative");
+        }
+        if !self.position_tolerance.is_finite() || self.position_tolerance <= 0.0 {
+            return Err("position_tolerance must be finite and positive");
+        }
+        if !self.rotation_tolerance.is_finite() || self.rotation_tolerance <= 0.0 {
+            return Err("rotation_tolerance must be finite and positive");
+        }
+        if self.num_seeds == 0 {
+            return Err("num_seeds must be positive");
+        }
         if self.max_samples()? > MAX_TRAJECTORY_STEPS {
             return Err("the configured horizon exceeds MAX_TRAJECTORY_STEPS");
         }
@@ -313,11 +360,32 @@ impl Default for TrajOptConfig {
             cspace_target_weight: 1.0,
             pose_weight: 10.0,
             collision_weight: 5.0,
+            self_collision_weight: 1.0e4,
             collision_margin: 0.01,
+            position_tolerance: 0.005,
+            rotation_tolerance: 0.05,
+            num_seeds: 1,
+            retime: true,
             cost_tolerance: 1.0e-6,
         }
     }
 }
+
+/// Goal a result is judged against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrajectoryGoal {
+    /// Tool-pose goal: the terminal dense tool pose is compared with the
+    /// configured tolerances.
+    Pose,
+    /// Joint goal: the terminal dense configuration is compared with the goal
+    /// joints, and [`TrajOptResult::joint_goal_error`] reports the distance.
+    Joint,
+}
+
+/// Default terminal position tolerance, upstream `position_tolerance`.
+const DEFAULT_POSITION_TOLERANCE: f32 = 0.005;
+/// Default terminal rotation tolerance, upstream `rotation_tolerance`.
+const DEFAULT_ROTATION_TOLERANCE: f32 = 0.05;
 
 /// One completed trajectory-optimization result.
 ///
@@ -328,6 +396,16 @@ impl Default for TrajOptConfig {
 pub struct TrajOptResult {
     success: bool,
     cost: f32,
+    cspace_cost: f32,
+    collision_cost: f32,
+    self_collision_cost: f32,
+    pose_cost: f32,
+    position_error: f32,
+    rotation_error: f32,
+    joint_goal_error: f32,
+    goal: TrajectoryGoal,
+    position_tolerance: f32,
+    rotation_tolerance: f32,
     duration: f32,
     valid_steps: usize,
     total_steps: usize,
@@ -357,6 +435,16 @@ impl TrajOptResult {
         Self {
             success: false,
             cost: f32::INFINITY,
+            cspace_cost: f32::INFINITY,
+            collision_cost: f32::INFINITY,
+            self_collision_cost: f32::INFINITY,
+            pose_cost: f32::INFINITY,
+            position_error: f32::INFINITY,
+            rotation_error: f32::INFINITY,
+            joint_goal_error: f32::INFINITY,
+            goal: TrajectoryGoal::Joint,
+            position_tolerance: DEFAULT_POSITION_TOLERANCE,
+            rotation_tolerance: DEFAULT_ROTATION_TOLERANCE,
             duration: 0.0,
             valid_steps: 0,
             total_steps: 0,
@@ -376,6 +464,16 @@ impl TrajOptResult {
         Self {
             success: true,
             cost: 0.0,
+            cspace_cost: 0.0,
+            collision_cost: 0.0,
+            self_collision_cost: 0.0,
+            pose_cost: 0.0,
+            position_error: 0.0,
+            rotation_error: 0.0,
+            joint_goal_error: 0.0,
+            goal: TrajectoryGoal::Joint,
+            position_tolerance: DEFAULT_POSITION_TOLERANCE,
+            rotation_tolerance: DEFAULT_ROTATION_TOLERANCE,
             duration: 0.0,
             valid_steps,
             total_steps,
@@ -398,6 +496,84 @@ impl TrajOptResult {
     /// Final weighted objective value.
     pub const fn cost(&self) -> f32 {
         self.cost
+    }
+
+    /// Joint-bound and terminal joint-target terms of the final cost.
+    pub const fn cspace_cost(&self) -> f32 {
+        self.cspace_cost
+    }
+
+    /// Scene-collision term of the final cost.
+    pub const fn collision_cost(&self) -> f32 {
+        self.collision_cost
+    }
+
+    /// Robot self-collision term of the final cost.
+    pub const fn self_collision_cost(&self) -> f32 {
+        self.self_collision_cost
+    }
+
+    /// Terminal tool-pose term of the final cost.
+    pub const fn pose_cost(&self) -> f32 {
+        self.pose_cost
+    }
+
+    /// Terminal tool position residual on the dense sample, in meters.
+    pub const fn position_error(&self) -> f32 {
+        self.position_error
+    }
+
+    /// Terminal tool rotation residual on the dense sample, in radians.
+    pub const fn rotation_error(&self) -> f32 {
+        self.rotation_error
+    }
+
+    /// Worst joint distance between the terminal dense configuration and the
+    /// joint goal, in radians.
+    ///
+    /// Exposed for joint goals, where [`TrajectoryGoal::Pose`] tolerances do not
+    /// apply. Safe to read for pose goals too: it is measured against the
+    /// endpoint configuration the IK seeder produced.
+    pub const fn joint_goal_error(&self) -> f32 {
+        self.joint_goal_error
+    }
+
+    /// Goal this result was judged against.
+    pub const fn goal(&self) -> TrajectoryGoal {
+        self.goal
+    }
+
+    /// Terminal position tolerance this result carries, in meters.
+    pub const fn position_tolerance(&self) -> f32 {
+        self.position_tolerance
+    }
+
+    /// Terminal rotation tolerance this result carries, in radians.
+    pub const fn rotation_tolerance(&self) -> f32 {
+        self.rotation_tolerance
+    }
+
+    /// Whether the solved trajectory reached the goal within its tolerances.
+    ///
+    /// This is deliberately separate from [`TrajOptResult::is_success`].
+    /// `is_success` is the optimizer/constraint outcome: a feasible path exists
+    /// and the bounded solve produced one. `goal_reached` adds the goal
+    /// criterion, which only a tool-pose goal has: the terminal dense position
+    /// and rotation residuals must be inside the configured tolerances. A joint
+    /// goal has no pose tolerance to meet, so it reports the solver outcome and
+    /// exposes [`TrajOptResult::joint_goal_error`] instead of judging a joint
+    /// distance in meters.
+    pub fn goal_reached(&self) -> bool {
+        if !self.success {
+            return false;
+        }
+        match self.goal {
+            TrajectoryGoal::Pose => {
+                self.position_error <= self.position_tolerance
+                    && self.rotation_error <= self.rotation_tolerance
+            }
+            TrajectoryGoal::Joint => true,
+        }
     }
 
     /// Physical trajectory duration in seconds.
@@ -546,6 +722,7 @@ struct TrajOptWorkspace {
     terminal_state: Tensor,
     target_output: CostOutput,
     target_defaults: PositionCSpaceWorkspace,
+    self_collision: CostOutput,
     link_frames: Vec<Frame>,
 }
 
@@ -557,6 +734,7 @@ pub struct TrajOptSolver {
     cspace_target: PositionCSpaceCost,
     pose_cost: ToolPoseCost,
     scene_collision: SceneCollisionCost,
+    self_collision: Option<SelfCollisionCost>,
     scene: Option<Arc<Scene>>,
     lower: Vec<f32>,
     upper: Vec<f32>,
@@ -635,6 +813,31 @@ impl TrajOptSolver {
             &[cfg.collision_weight],
             cfg.collision_margin,
         )?)?;
+        // Register the self-collision term through the cost-manager
+        // configuration so its weight, activation defaults, and the
+        // sphere-less-model skip rule are the ones the manager owns. The
+        // manager itself is only a registration/validation surface here: the
+        // hot path needs an allocation-free `forward_into`, so the evaluation
+        // cost is rebuilt from the same `SelfCollisionCostCfg` the manager
+        // registered. A model without spheres registers the term disabled and
+        // this solver stores no self-collision cost at all.
+        let self_collision_cfg = SelfCollisionCostCfg::new(&[cfg.self_collision_weight], 1)?;
+        let manager_cfg = RobotCostManagerCfg {
+            self_collision_cfg: Some(self_collision_cfg.clone()),
+            ..RobotCostManagerCfg::default()
+        };
+        let manager = manager_cfg.build(Some(kinematics.model()), false)?;
+        let self_collision_enabled = manager
+            .get("self_collision")
+            .is_some_and(|component| component.is_enabled());
+        let self_collision = if self_collision_enabled {
+            Some(SelfCollisionCost::new(
+                kinematics.model(),
+                self_collision_cfg,
+            )?)
+        } else {
+            None
+        };
         let ik = IkSolver::new(kinematics.clone(), IkSolverCfg::default())?;
         let dof = lower.len();
         let controls = cfg.trajectory_steps + 1;
@@ -702,6 +905,7 @@ impl TrajOptSolver {
             terminal_state: Tensor::zeros(&[1, 1, dof])?,
             target_output: CostOutput::zeros_position(&[1, 1, dof])?,
             target_defaults: PositionCSpaceWorkspace::new(1, 1, dof)?,
+            self_collision: CostOutput::zeros(&[1, samples], &[1, samples, sphere_count, 4])?,
             link_frames: link_frame_scratch(&kinematics),
         };
         Ok(Self {
@@ -711,6 +915,7 @@ impl TrajOptSolver {
             cspace_target,
             pose_cost,
             scene_collision,
+            self_collision,
             scene: None,
             lower,
             upper,
@@ -839,9 +1044,29 @@ impl TrajOptSolver {
         let dt = plan.dt().ok_or(TrajOptError::Trajectory(
             "the dense plan has no uniform time step".to_owned(),
         ))?;
+        let terminal = samples.saturating_sub(1);
+        let joint_goal_error = positions
+            .data()
+            .get(terminal * dof..(terminal + 1) * dof)
+            .map_or(f32::INFINITY, |row| {
+                row.iter()
+                    .zip(goal_values.iter())
+                    .map(|(value, target)| (value - target).abs())
+                    .fold(0.0f32, f32::max)
+            });
         Ok(TrajOptResult {
             success: true,
             cost: path.value.cost,
+            cspace_cost: path.value.cspace_cost,
+            collision_cost: path.value.collision_cost,
+            self_collision_cost: path.value.self_collision_cost,
+            pose_cost: path.value.pose_cost,
+            position_error: path.value.position_error,
+            rotation_error: path.value.rotation_error,
+            joint_goal_error,
+            goal: TrajectoryGoal::Joint,
+            position_tolerance: self.cfg.position_tolerance,
+            rotation_tolerance: self.cfg.rotation_tolerance,
             duration: (samples.saturating_sub(1)) as f32 * dt,
             valid_steps: samples,
             total_steps: samples,
@@ -1134,7 +1359,9 @@ impl TrajOptSolver {
             Some(self.kinematics.joint_names().to_vec()),
         )
         .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-        self.solve_cspace(start, &goal_state)
+        let mut result = self.solve_cspace(start, &goal_state)?;
+        result.goal = TrajectoryGoal::Pose;
+        Ok(result)
     }
 
     /// Evaluate a candidate joint seed against a Cartesian goal pose.
@@ -1158,7 +1385,8 @@ impl TrajOptSolver {
         seed: &JointState,
     ) -> Result<SeedEvaluation, TrajOptError> {
         let goal_pose = self.goal_tool_pose(goal)?;
-        self.evaluate_seed_goal(start, seed, &goal_pose)
+        let target = self.joint_vector(seed, "goal")?;
+        self.evaluate_seed_goal(start, seed, &goal_pose, &target)
     }
 
     /// Refine the dense time step of a successful result.
@@ -1311,56 +1539,81 @@ impl TrajOptSolver {
         &mut self,
         positions: &Tensor,
         goal: Option<&GoalToolPose>,
+        target: Option<&[f32]>,
     ) -> Result<PathMetrics, TrajOptError> {
+        let shape = positions.shape();
+        let (_batch, samples, dof) = (shape[0], shape[1], shape[2]);
         let cspace = self.cspace.forward(&PositionCSpaceInputs::new(positions))?;
-        let mut total = cspace.value.data().iter().copied().sum::<f32>();
-        let mut collision_cost = 0.0f32;
-        let mut position_error = 0.0f32;
-        let mut rotation_error = 0.0f32;
-        if let Some(scene) = self.scene.as_ref() {
+        let mut cspace_cost = cspace.value.data().iter().copied().sum::<f32>();
+        if let Some(target) = target {
+            let terminal_start = (samples - 1) * dof;
+            let terminal = Tensor::new(&[1, 1, dof], positions.data()[terminal_start..].to_vec())?;
+            let target_row = Tensor::new(&[1, dof], target.to_vec())?;
+            let output = self
+                .cspace_target
+                .forward(&PositionCSpaceInputs::new(&terminal).with_target(&target_row, &[0]))?;
+            cspace_cost += output.value.data()[0];
+        }
+        let needs_state = goal.is_some() || self.scene.is_some() || self.self_collision.is_some();
+        let state = if needs_state {
             let joint_state = JointState::from_position(positions.clone(), None)
                 .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
             let state = self
                 .kinematics
                 .forward(&joint_state)
                 .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+            Some(state)
+        } else {
+            None
+        };
+        let mut collision_cost = 0.0f32;
+        if let (Some(scene), Some(state)) = (self.scene.as_deref(), state.as_ref()) {
             let collision = self
                 .scene_collision
                 .forward(scene, state.robot_spheres(), None)?;
             collision_cost = collision.value.data().iter().copied().sum::<f32>();
-            total += collision_cost;
         }
-        if let Some(goal) = goal {
-            let joint_state = JointState::from_position(positions.clone(), None)
-                .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
-            let state = self
-                .kinematics
-                .forward(&joint_state)
-                .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+        let mut self_collision_cost = 0.0f32;
+        if let (Some(cost), Some(state)) = (self.self_collision.as_mut(), state.as_ref()) {
+            let collision = cost.forward(state.robot_spheres())?;
+            self_collision_cost = collision.value.data().iter().copied().sum::<f32>();
+        }
+        let mut pose_cost = 0.0f32;
+        let mut position_error = 0.0f32;
+        let mut rotation_error = 0.0f32;
+        if let (Some(goal), Some(state)) = (goal, state.as_ref()) {
             let output = self
                 .pose_cost
                 .forward(state.tool_poses(), goal, &[0], None)?;
-            total += output.output.value.data().iter().copied().sum::<f32>();
+            pose_cost = output.output.value.data().iter().copied().sum::<f32>();
+            let links = self.kinematics.tool_frames().len();
             position_error = output
                 .position_distance
                 .data()
                 .iter()
+                .skip((samples - 1) * links)
+                .take(links)
                 .copied()
                 .fold(0.0f32, f32::max);
             rotation_error = output
                 .rotation_distance
                 .data()
                 .iter()
+                .skip((samples - 1) * links)
+                .take(links)
                 .copied()
                 .fold(0.0f32, f32::max);
         }
+        let total = cspace_cost + collision_cost + self_collision_cost + pose_cost;
         Ok(PathMetrics {
             total,
-            cspace_cost: cspace.value.data().iter().copied().sum::<f32>(),
+            cspace_cost,
             collision_cost,
+            self_collision_cost,
+            pose_cost,
             position_error,
             rotation_error,
-            feasible: collision_cost <= 0.0 && total.is_finite(),
+            feasible: collision_cost <= 0.0 && self_collision_cost <= 0.0 && total.is_finite(),
         })
     }
 
@@ -1440,6 +1693,7 @@ impl TrajOptSolver {
             cspace_target: cspace_target_cost,
             pose_cost,
             scene_collision,
+            self_collision: self_collision_term,
             scene: world,
             sphere_columns,
             workspace,
@@ -1459,6 +1713,7 @@ impl TrajOptSolver {
             terminal_state,
             target_output,
             target_defaults,
+            self_collision: self_output,
             link_frames,
             ..
         } = workspace;
@@ -1589,6 +1844,48 @@ impl TrajOptSolver {
             }
         }
 
+        let mut self_collision_cost = 0.0f32;
+        if let Some(self_cost) = self_collision_term.as_mut() {
+            let spheres = kinematics.num_spheres();
+            self_output.value.resize(&[1, samples], 0.0)?;
+            self_output
+                .gradient
+                .spheres
+                .as_mut()
+                .ok_or(TrajOptError::InvalidInput(
+                    "the self-collision output has no sphere gradient",
+                ))?
+                .resize(&[1, samples, spheres, 4], 0.0)?;
+            self_cost.forward_into(self_output, fk_state.robot_spheres())?;
+            self_collision_cost = self_output.value.data().iter().copied().sum::<f32>();
+            if self_collision_cost > 0.0 {
+                let points = fk_state.robot_spheres().data();
+                let cotangent = self_output
+                    .gradient
+                    .spheres
+                    .as_ref()
+                    .ok_or(TrajOptError::InvalidInput(
+                        "the self-collision output has no sphere gradient",
+                    ))?
+                    .data();
+                let links = kinematics.model().links().len();
+                for sample in 0..samples {
+                    link_frames_into(fk_state.link_poses(), links, link_frames, sample)
+                        .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+                    let span = sample * spheres * 4..(sample + 1) * spheres * 4;
+                    chain_spheres(
+                        &mut joint[sample * dof..(sample + 1) * dof],
+                        &points[span.clone()],
+                        &cotangent[span],
+                        link_frames,
+                        kinematics.model(),
+                        sphere_columns,
+                    )
+                    .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+                }
+            }
+        }
+
         let links = kinematics.tool_frames().len();
         pose.output.value.resize(&[1, samples], 0.0)?;
         pose.output
@@ -1658,7 +1955,24 @@ impl TrajOptSolver {
             }
         }
 
-        let total = cspace_cost + collision_cost + pose_cost_total;
+        let terminal = samples - 1;
+        let position_error = pose
+            .position_distance
+            .data()
+            .iter()
+            .skip(terminal * links)
+            .take(links)
+            .copied()
+            .fold(0.0f32, f32::max);
+        let rotation_error = pose
+            .rotation_distance
+            .data()
+            .iter()
+            .skip(terminal * links)
+            .take(links)
+            .copied()
+            .fold(0.0f32, f32::max);
+        let total = cspace_cost + collision_cost + self_collision_cost + pose_cost_total;
         if !total.is_finite() || joint.iter().any(|value| !value.is_finite()) {
             return Err(TrajOptError::InvalidInput(
                 "the trajectory objective produced a non-finite value",
@@ -1682,8 +1996,11 @@ impl TrajOptSolver {
             cost: total,
             cspace_cost,
             collision_cost,
+            self_collision_cost,
             pose_cost: pose_cost_total,
-            feasible: collision_cost <= 0.0 && total.is_finite(),
+            position_error,
+            rotation_error,
+            feasible: collision_cost <= 0.0 && self_collision_cost <= 0.0 && total.is_finite(),
         })
     }
 
@@ -1693,13 +2010,14 @@ impl TrajOptSolver {
         seed: &JointState,
         goal_pose: &Pose,
     ) -> Result<SeedEvaluation, TrajOptError> {
+        let seed_values = self.joint_vector(seed, "goal")?;
         let frames = self.kinematics.tool_frames().to_vec();
         let goal_entries = frames
             .into_iter()
             .map(|frame| (frame, goal_pose.clone()))
             .collect::<Vec<_>>();
         let goal = GoalToolPose::from_poses(&goal_entries, 1)?;
-        self.evaluate_seed_goal(start, seed, &goal)
+        self.evaluate_seed_goal(start, seed, &goal, &seed_values)
     }
 
     fn evaluate_seed_goal(
@@ -1707,20 +2025,22 @@ impl TrajOptSolver {
         start: &JointState,
         seed: &JointState,
         goal: &GoalToolPose,
+        target: &[f32],
     ) -> Result<SeedEvaluation, TrajOptError> {
         let start_values = self.joint_vector(start, "start")?;
         let seed_values = self.joint_vector(seed, "goal")?;
         let controls = self.linear_controls(&start_values, &seed_values);
         let positions = self.dense_positions(&controls)?;
-        let metrics = self.path_cost(&positions, Some(goal))?;
+        let metrics = self.path_cost(&positions, Some(goal), Some(target))?;
         let plan = self.plan_for(&controls, self.cfg.max_dt)?;
         let duration =
             (plan.samples().saturating_sub(1)) as f32 * plan.dt().unwrap_or(self.cfg.knot_dt);
         Ok(SeedEvaluation {
             cost: metrics.total,
-            pose_cost: metrics.total - metrics.cspace_cost - metrics.collision_cost,
+            pose_cost: metrics.pose_cost,
             cspace_cost: metrics.cspace_cost,
             collision_cost: metrics.collision_cost,
+            self_collision_cost: metrics.self_collision_cost,
             position_error: metrics.position_error,
             rotation_error: metrics.rotation_error,
             duration,
@@ -1750,6 +2070,8 @@ struct PathMetrics {
     total: f32,
     cspace_cost: f32,
     collision_cost: f32,
+    self_collision_cost: f32,
+    pose_cost: f32,
     position_error: f32,
     rotation_error: f32,
     /// Whether the path is collision free and the cost finite.
