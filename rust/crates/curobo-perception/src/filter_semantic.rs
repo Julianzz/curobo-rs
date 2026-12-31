@@ -307,7 +307,7 @@ impl BlockFeatureField {
     /// Samples the nearest node's normalized feature vector at `world`.
     ///
     /// Writes [`Self::feature_dim`] values to `out` and returns that count; the
-    /// divisor is the node weight clamped to [`NORMALIZE_EPSILON`], so an
+    /// divisor is the node weight clamped to `NORMALIZE_EPSILON`, so an
     /// unsampled node reads back as zeros like the Python
     /// `sample_features_at_centers`.
     ///

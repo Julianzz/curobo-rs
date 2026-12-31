@@ -5,7 +5,7 @@
 //! optimization, IK result processing, and trajectory evaluation.
 //!
 //! Each [`CoreKernel`] has one CubeCL source and one host reference in
-//! [`reference`]. The reference is the native CPU oracle: the
+//! [`mod@reference`]. The reference is the native CPU oracle: the
 //! [`curobo_gpu::CpuBackend`] executes it through [`run_reference`], and the
 //! conformance suite compares the portable device result against it. The
 //! reference mirrors the Python kernel named in each kernel's documentation, and

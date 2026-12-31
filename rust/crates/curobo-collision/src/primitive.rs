@@ -679,7 +679,7 @@ impl VoxelGrid {
     /// are voxel counts, and copying them into a [`Cuboid`] reported a box
     /// `1 / voxel_size` times too large.
     ///
-    /// A grid that passed [`VoxelGrid::validate`] has positive voxel counts and
+    /// A grid that passed `VoxelGrid::validate` has positive voxel counts and
     /// a finite, positive voxel size, so every extent here is finite and
     /// positive; no axis can report a zero extent.
     pub fn bounds(&self) -> Cuboid {

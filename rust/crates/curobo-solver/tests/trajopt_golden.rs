@@ -355,7 +355,9 @@ fn trajopt_golden_infeasible_margin_has_no_solution() {
     scene
         .add_cuboid(Cuboid::new("box", box_pose, [0.2, 0.2, 0.2]).expect("the cuboid is valid"))
         .expect("the cuboid fits the scene");
-    solver.update_world(scene);
+    solver
+        .update_world(scene)
+        .expect("the scene fits the configured capacity");
     let colliding = joint_state(&[0.6, -1.2]);
     let result = solver
         .solve_cspace(&colliding, &colliding)
@@ -506,7 +508,9 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
     scene
         .add_cuboid(Cuboid::new("box", box_pose, [8.0, 20.0, 20.0]).expect("the cuboid is valid"))
         .expect("the cuboid fits the scene");
-    solver.update_world(scene);
+    solver
+        .update_world(scene)
+        .expect("the scene fits the configured capacity");
     let kinematics = solver.kinematics().clone();
     let goal = tool_goal(&kinematics, &[1.1, 0.4]);
 
@@ -811,7 +815,9 @@ fn trajopt_golden_bounded_descent_escapes_a_blocked_straight_line() {
             .expect("the cuboid is valid"),
         )
         .expect("the cuboid fits the scene");
-    solver.update_world(scene);
+    solver
+        .update_world(scene)
+        .expect("the scene fits the configured capacity");
     let goal_pose = tool_goal(&kinematics, &goal);
     let knot_count = TrajOptConfig::default().trajectory_steps + 1;
 
@@ -1499,7 +1505,9 @@ fn trajopt_golden_multi_seed_picks_the_better_bulged_seed() {
             },
         )
         .expect("the solver builds");
-        solver.update_world(make_scene());
+        solver
+            .update_world(make_scene())
+            .expect("the scene fits the configured capacity");
         solver
     };
 
@@ -1707,4 +1715,51 @@ fn trajopt_golden_state_cspace_velocity_bound_pressure() {
         result.cspace_cost() > 0.0,
         "the STATE velocity/acceleration terms must contribute"
     );
+}
+
+#[test]
+fn trajopt_golden_update_world_capacity_is_typed_and_atomic() {
+    use curobo_collision::SceneCapacity;
+
+    let mut solver = TrajOptSolver::new(two_link_kinematics(true), TrajOptConfig::default())
+        .expect("the solver builds");
+    let box_pose =
+        Se3::new(Mat3::IDENTITY, Vec3::new(0.42, 0.28, 0.0).expect("finite")).expect("valid");
+    let mut blocker = Scene::default();
+    blocker
+        .add_cuboid(Cuboid::new("box", box_pose, [0.2, 0.2, 0.2]).expect("valid"))
+        .expect("fits");
+    solver
+        .update_world(blocker)
+        .expect("a default-capacity world is accepted");
+    let colliding = joint_state(&[0.6, -1.2]);
+    let before = solver
+        .solve_cspace(&colliding, &colliding)
+        .expect("the colliding request returns a result");
+    assert!(!before.is_success());
+
+    let over = Scene::new(SceneCapacity {
+        cuboid: 9,
+        ..SceneCapacity::default()
+    });
+    assert!(matches!(
+        solver.update_world(over),
+        Err(TrajOptError::InvalidInput(
+            "scene capacity exceeds the configured scene capacity"
+        ))
+    ));
+    // The previous world is still active.
+    let after = solver
+        .solve_cspace(&colliding, &colliding)
+        .expect("the colliding request still returns a result");
+    assert!(!after.is_success());
+
+    solver
+        .update_world(Scene::default())
+        .expect("a same-capacity world is accepted");
+    let goal = joint_state(&[0.1, 0.2]);
+    let clear = solver
+        .solve_cspace(&joint_state(&[0.0, 0.0]), &goal)
+        .expect("the cleared solve runs");
+    assert!(clear.is_success());
 }

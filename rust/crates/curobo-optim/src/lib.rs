@@ -45,8 +45,8 @@
 //! `Adam`, `AdamW`, `SGD`, `RMSprop`, `Adagrad`, `Adamax`, `Adadelta`, `Rprop`,
 //! and `LBFGS` for `torch.optim`, and every `scipy.optimize.minimize` method the
 //! port implements, with blocked names listed in
-//! [`curobo_optim::BLOCKED_SCIPY_METHODS`] and
-//! [`curobo_optim::BLOCKED_TORCH_OPTIMIZERS`].
+//! [`crate::BLOCKED_SCIPY_METHODS`] and
+//! [`crate::BLOCKED_TORCH_OPTIMIZERS`].
 //!
 //! [`curobo_optim::TorchOpt`]: crate::TorchOpt
 //! [`curobo_optim::ScipyOpt`]: crate::ScipyOpt

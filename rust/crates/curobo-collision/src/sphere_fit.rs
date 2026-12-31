@@ -276,7 +276,7 @@ fn axis_count(extent: f32, pitch: f32) -> usize {
 ///
 /// * **Interior samples**: [`SphereFitMetricCfg::interior_samples`] points
 ///   inside the mesh, drawn from a 3D Halton sequence (bases 2, 3, 5) over the
-///   bounding box, with at most [`INTERIOR_CANDIDATE_BUDGET`] candidates tried
+///   bounding box, with at most `INTERIOR_CANDIDATE_BUDGET` candidates tried
 ///   per accepted point.
 /// * **Sphere-surface samples**: a Fibonacci sphere of
 ///   [`SphereFitMetricCfg::sphere_surface_samples`] directions per fitted
@@ -527,7 +527,7 @@ fn fractional(value: f32) -> f32 {
 ///
 /// Sample `i` maps the radical inverses of `i` in bases 2, 3, and 5 into the
 /// mesh bounding box, and the first `count` points below the surface are kept.
-/// At most [`INTERIOR_CANDIDATE_BUDGET`] candidates are tried per accepted
+/// At most `INTERIOR_CANDIDATE_BUDGET` candidates are tried per accepted
 /// point. Every consumer of interior samples, the fit metrics and the MorphIt
 /// coverage loss, shares this set so they agree on what "inside" means.
 pub(crate) fn interior_samples(mesh: &TriangleMesh, count: usize) -> Vec<Vec3> {

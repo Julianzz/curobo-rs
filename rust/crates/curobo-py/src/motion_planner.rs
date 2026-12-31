@@ -1191,10 +1191,12 @@ impl NativeMotionPlanner {
 
     fn update_world(&self, py: Python<'_>, scene: &Bound<'_, PyAny>) -> PyResult<()> {
         let scene = scene_from_python(scene)?;
-        self.handle
+        let outcome = self
+            .handle
             .with(py, "motion_planner update_world", move |planner| {
-                planner.update_world(scene);
-            })
+                planner.update_world(scene)
+            })?;
+        outcome.map_err(|error| planner_error("motion_planner update_world", error))
     }
 
     fn clear_scene_cache(&self, py: Python<'_>) -> PyResult<()> {

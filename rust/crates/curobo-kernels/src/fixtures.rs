@@ -287,10 +287,9 @@ impl Fixture {
     /// # Errors
     ///
     /// Returns [`GpuError::Capability`] when the adapter does not advertise a
-    /// capability the kernel declares, [`GpuError::Limit`] when the launch
-    /// exceeds a declared device limit, and [`GpuError::BackendUnavailable`] when
-    /// the adapter has no declared properties on this host. It never falls back
-    /// to another backend.
+    /// capability the kernel declares or a declared device limit refuses the
+    /// launch, and [`GpuError::BackendUnavailable`] when the adapter has no
+    /// declared properties on this host. It never falls back to another backend.
     pub fn check_capabilities(&self, backend: BackendKind) -> Result<(), GpuError> {
         let Some(properties) = DeviceProperties::declared(backend) else {
             return Err(GpuError::BackendUnavailable { kind: backend });

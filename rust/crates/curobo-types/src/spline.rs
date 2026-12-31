@@ -303,7 +303,7 @@ impl SplineTrajectory {
         &mut self.timing
     }
 
-    /// Spatial degree; always [`CUBIC_DEGREE`].
+    /// Spatial degree; always `CUBIC_DEGREE`.
     pub fn degree(&self) -> usize {
         self.degree
     }

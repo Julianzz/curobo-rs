@@ -306,7 +306,9 @@ fn planner_golden_exhausted_attempts_return_result() {
     };
     let mut planner =
         MotionPlanner::new(two_link_kinematics(true), cfg).expect("the planner builds");
-    planner.update_world(scene);
+    planner
+        .update_world(scene)
+        .expect("the scene fits the configured capacity");
     let result = planner
         .plan_cspace(
             &joint_state(&[0.0, 0.0], true),
@@ -374,7 +376,9 @@ fn planner_golden_reuse_and_state_updates() {
     planner.reset_seed();
     planner.reset_shape();
     planner.reset_cuda_graph();
-    planner.update_world(Scene::default());
+    planner
+        .update_world(Scene::default())
+        .expect("the default scene fits");
     planner
         .enable_link_collision("tool", false)
         .expect("the known link is accepted");
@@ -502,4 +506,57 @@ fn planner_golden_tiny_max_dt_is_a_typed_config_error() {
             "the configured horizon exceeds MAX_TRAJECTORY_STEPS"
         ))
     );
+}
+
+#[test]
+fn planner_golden_update_world_capacity_is_typed_and_atomic() {
+    use curobo_collision::SceneCapacity;
+
+    let [x, y] = analytic_two_link([0.5, 0.0]);
+    let pose = Se3::new(Mat3::IDENTITY, Vec3::new(x, y, 0.0).expect("finite")).expect("valid");
+    let mut blocker = Scene::default();
+    blocker
+        .add_cuboid(Cuboid::new("blocker", pose, [0.5, 0.5, 0.5]).expect("valid"))
+        .expect("fits");
+    let cfg = MotionPlannerConfig {
+        max_attempts: 1,
+        stop_on_success: false,
+        ..MotionPlannerConfig::default()
+    };
+    let mut planner =
+        MotionPlanner::new(two_link_kinematics(true), cfg).expect("the planner builds");
+    planner
+        .update_world(blocker)
+        .expect("a default-capacity world is accepted");
+    let start = joint_state(&[0.0, 0.0], true);
+    let goal = joint_state(&[0.5, 0.0], true);
+    let before = planner
+        .plan_cspace(&start, &goal, 1)
+        .expect("the blocked request returns a result");
+    assert!(!before.any_success());
+
+    // A world above the configured capacity is a typed rejection.
+    let over = Scene::new(SceneCapacity {
+        cuboid: 9,
+        ..SceneCapacity::default()
+    });
+    assert_eq!(
+        planner.update_world(over).err(),
+        Some(MotionPlannerError::Capacity)
+    );
+    // The rejected update left the previous world active.
+    let after = planner
+        .plan_cspace(&start, &goal, 1)
+        .expect("the blocked request still returns a result");
+    assert!(!after.any_success());
+    assert_eq!(after.status(), MotionPlannerStatus::AttemptsExhausted);
+
+    // A same-capacity replacement succeeds and clears the blocker.
+    planner
+        .update_world(Scene::default())
+        .expect("a same-capacity world is accepted");
+    let clear = planner
+        .plan_cspace(&start, &goal, 1)
+        .expect("the cleared request returns a result");
+    assert!(clear.any_success());
 }

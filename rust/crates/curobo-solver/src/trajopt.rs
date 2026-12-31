@@ -12,7 +12,7 @@
 //! Python oracle comparison is a G3-blocked gate; the golden tests here are
 //! deterministic analytical fixtures only.
 
-use curobo_collision::Scene;
+use curobo_collision::{Scene, SceneCapacity};
 use curobo_core::{Mat3, Vec3};
 use curobo_cost::{
     Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostGradient, CostOutput, JointLimits,
@@ -220,8 +220,8 @@ pub struct TrajOptConfig {
     /// Whether the c-space term uses the five-component STATE cost.
     ///
     /// `true` selects the upstream STATE weights/activation/l2 block
-    /// ([`STATE_CSPACE_WEIGHTS`], [`STATE_CSPACE_ACTIVATION`],
-    /// [`STATE_CSPACE_L2_WEIGHTS`]). The default is `false` because the raw
+    /// (`STATE_CSPACE_WEIGHTS`, `STATE_CSPACE_ACTIVATION`,
+    /// `STATE_CSPACE_L2_WEIGHTS`). The default is `false` because the raw
     /// upstream l2 magnitudes are tuned against action-space derivatives: at a
     /// 0.1 s knot the physical second difference is `1/knot_dt^2` larger, so the
     /// acceleration regularizer outweighs the port's tool-pose and terminal
@@ -257,6 +257,14 @@ pub struct TrajOptConfig {
     /// `rotation_tolerance`; [`TrajOptResult::goal_reached`] applies it to the
     /// terminal dense sample.
     pub rotation_tolerance: f32,
+    /// Collision-world capacity the solver accepts.
+    ///
+    /// [`TrajOptSolver::update_world`] rejects a replacement scene whose
+    /// capacity exceeds this budget, so a caller cannot swap in a world larger
+    /// than the one they constructed the solver for. The default is
+    /// [`SceneCapacity::default`]; raise it here (or through
+    /// `MotionPlannerConfig`) for bigger worlds.
+    pub scene_capacity: SceneCapacity,
     /// Number of trajectory seeds optimized per request.
     ///
     /// The first seed is the linear start-to-goal polygon the port has always
@@ -425,6 +433,7 @@ impl Default for TrajOptConfig {
             position_tolerance: 0.005,
             rotation_tolerance: 0.05,
             num_seeds: 1,
+            scene_capacity: SceneCapacity::default(),
             retime: true,
             cost_tolerance: 1.0e-6,
         }
@@ -1339,8 +1348,27 @@ impl TrajOptSolver {
     }
 
     /// Replace the world scene while keeping collision buffers and seeds.
-    pub fn update_world(&mut self, scene: Scene) {
+    ///
+    /// The replacement must fit the capacity declared by
+    /// [`TrajOptConfig::scene_capacity`]; a larger world is rejected before the
+    /// current world is touched, so a failed update leaves the previous scene
+    /// active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrajOptError::InvalidInput`] when any obstacle category of the
+    /// replacement exceeds the configured capacity.
+    pub fn update_world(&mut self, scene: Scene) -> Result<(), TrajOptError> {
+        let requested = scene.capacity();
+        let allowed = self.cfg.scene_capacity;
+        if !capacity_fits(requested, allowed) {
+            return Err(TrajOptError::InvalidInput(
+                "scene capacity exceeds the configured scene capacity",
+            ));
+        }
         self.scene = Some(Arc::new(scene));
+        self.reset_seed();
+        Ok(())
     }
 
     /// Optimize a joint-space path between two measured configurations.
@@ -2702,6 +2730,17 @@ fn fill_seed_controls(
             controls[row * dof + joint] += sign * amplitude * bump * (goal[joint] - start[joint]);
         }
     }
+}
+
+/// Whether every category of `requested` fits inside `allowed`.
+fn capacity_fits(requested: SceneCapacity, allowed: SceneCapacity) -> bool {
+    requested.cuboid <= allowed.cuboid
+        && requested.mesh <= allowed.mesh
+        && requested.capsule <= allowed.capsule
+        && requested.cylinder <= allowed.cylinder
+        && requested.sphere <= allowed.sphere
+        && requested.voxel_grid <= allowed.voxel_grid
+        && requested.voxels_per_grid <= allowed.voxels_per_grid
 }
 
 fn link_frame_scratch(kinematics: &Kinematics) -> Vec<Frame> {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Host reference implementations, one per [`CoreKernel`](crate::CoreKernel).
+//! Host reference implementations, one per [`CoreKernel`].
 //!
 //! These are the native CPU oracle: [`curobo_gpu::CpuBackend`] executes them for
 //! a launch and the conformance suite compares the portable device result

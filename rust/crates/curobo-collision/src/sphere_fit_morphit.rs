@@ -247,8 +247,8 @@ pub struct MorphItResult {
 
 /// Evaluate the MorphIt objective and its gradient for a fixed sphere set.
 ///
-/// The losses are unweighted and the gradient is that of
-/// [`MorphItLosses::weighted_total`], so a caller can inspect each term and the
+/// The losses are unweighted and the gradient is that of their weighted sum
+/// under [`MorphItLossWeights`], so a caller can inspect each term and the
 /// direction the optimizer would step. Sampling follows the crate determinism
 /// contract: interior points come from the fit-metric Halton set and sphere
 /// directions from a Fibonacci sphere.

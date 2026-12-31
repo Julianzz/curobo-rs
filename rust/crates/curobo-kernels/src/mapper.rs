@@ -5,8 +5,9 @@
 //!
 //! The mapper family of [`CoreKernel::MAPPER`](crate::CoreKernel::MAPPER) has one
 //! deterministic fixture per kernel, built here rather than in
-//! [`crate::fixtures`] because a mapper launch indexes a voxel grid, a depth or
-//! range image, a block-key list, or a cube lattice instead of a planning batch.
+//! [`mod@crate::fixtures`] because a mapper launch indexes a voxel grid, a depth
+//! or range image, a block-key list, or a cube lattice instead of a planning
+//! batch.
 //! Every value is a literal, so a failing comparison names the same index on
 //! every run.
 //!
@@ -27,7 +28,7 @@
 //!
 //! [`hash_allocation`] decodes a `mapper.hash_allocate` result on either route
 //! and turns an exhausted pool or probe chain into
-//! [`KernelError::HashCapacity`](crate::KernelError::HashCapacity). The device
+//! [`KernelError::HashCapacity`]. The device
 //! hash mixes in 32-bit wrapping arithmetic because WGSL has no 64-bit integer,
 //! so a block's slot index is not comparable with the CPU table's 64-bit mix;
 //! the allocation contract — pool indices, reuse of an existing key, and the

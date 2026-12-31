@@ -163,8 +163,8 @@ impl Subsystem {
 /// One device kernel of the core planning path.
 ///
 /// Each variant has a host reference in [`crate::reference`] and one CubeCL
-/// source in [`crate::gpu`]. The variant documentation names the Python kernel
-/// or Warp function the semantics mirror.
+/// source in the private `crate::gpu` module. The variant documentation names
+/// the Python kernel or Warp function the semantics mirror.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CoreKernel {
     /// Forward kinematics of a joint tree: `kinematics_forward_kernel.cuh`.
@@ -511,7 +511,7 @@ impl CapabilityMatrix {
 
 /// Capabilities each backend family is documented to advertise.
 ///
-/// The native row is exactly the set [`crate::cpu::oracle_backend`] advertises,
+/// The native row is exactly the set `crate::cpu::oracle_backend` advertises,
 /// so a capability the scalar oracle does not provide is refused rather than
 /// assumed. The portable rows mirror the measured adapter table in
 /// `rust/spikes/cubecl-feasibility/REPORT.md` (T2). The CUDA row is unused on an

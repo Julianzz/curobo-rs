@@ -1099,8 +1099,8 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | #775 CUDA 设备属性统一 | N/A：无 CUDA 后端；`curobo-gpu::DeviceProperties` 是 CubeCL adapter 限制 |
 | #780/#781 Pose 单位置构造 / squeeze 后同步 batch | N/A：`Pose` 恒持 position + quaternion，`from_position` 已支持任意 batch |
 | #779 camera resolution clone | N/A：`CameraObservation` 无 resolution 元数据，`Clone` 即深拷贝 |
-| #784 MPC `multi_env` / `max_batch_size` | N/A：Rust MPC 单环境；多环境 MPC 落地时须沿用该规则 |
-| #790 MPC `tool_frames` 子集校验 | N/A：Rust 无该用户输入面；IK 的 `reordered_goals` 与 Python `reorder_links` 同规则（goal 必须覆盖模型全部帧） |
+| #784 MPC `multi_env` / `max_batch_size` | **债务**：Rust `MpcController` 是单 batch、单环境（`horizon` 固定形状）；`BatchMotionPlanner` 只做规划，不提供多环境 MPC。上游的 `multi_env` 选择、`max_batch_size` 校验与每环境 goal/joint 目标在 Rust 无对等面。后果：多环境 MPC 请求无法表达，也不能把 `BatchMotionPlanner` 当成 MPC 的替代（它不产生控制序列） |
+| #790 MPC `tool_frames` 子集校验 | **部分等价 + 债务**：tool-frame **目标**面存在——`MpcController::update_goal_tool_poses` 接收 `GoalToolPose`，多帧 goal 经 IK 端点校验并逐帧求值（两帧模型实测两帧位置/四元数误差 ~1e-7）；模型有两帧而 goal 只给一帧时以 `MpcError::CartesianGoal` 拒绝，不会静默只用第一帧。`MpcRelativeTransformTarget` 已带 `tool_frames`，`MotionPlanner::update_tool_relative_transform_criteria` 也可用。**债务**：`MpcConfig` 没有上游的 `tool_frames` 字段（不能把模型帧裁成一个子集作为绝对 goal；只能靠相对变换目标），也没有每帧权重/启用开关 |
 | #778 无 Triton 关闭 `torch.compile`、#805 文档构建 | N/A：纯 Python/CI |
 
 **Tier 2 说明**：Cluster 拟合、附着坐标系、样本可行性均只有 Tier 1（解析/自洽）

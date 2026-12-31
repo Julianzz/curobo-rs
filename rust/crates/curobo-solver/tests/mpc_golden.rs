@@ -94,6 +94,71 @@ const TWO_LINK_URDF: &str = r#"<?xml version="1.0"?>
 </robot>
 "#;
 
+const TWO_TOOL_URDF: &str = r#"<?xml version="1.0"?>
+<robot name="two_link">
+  <link name="base"/>
+  <link name="link1"/>
+  <link name="link2"/>
+  <link name="tool"/>
+  <link name="tool2"/>
+  <joint name="j1" type="revolute">
+    <parent link="base"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.1415927" upper="3.1415927" effort="10" velocity="1"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="link1"/>
+    <child link="link2"/>
+    <origin xyz="1 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.1415927" upper="3.1415927" effort="10" velocity="1"/>
+  </joint>
+  <joint name="tool_fixed" type="fixed">
+    <parent link="link2"/>
+    <child link="tool"/>
+    <origin xyz="0.5 0 0" rpy="0 0 0"/>
+  </joint>
+  <joint name="tool2_fixed" type="fixed">
+    <parent link="link2"/>
+    <child link="tool2"/>
+    <origin xyz="0.3 0.2 0" rpy="0 0 0.5"/>
+  </joint>
+</robot>
+"#;
+
+fn two_tool_kinematics() -> Kinematics {
+    let cfg = KinematicsCfg {
+        format_version: None,
+        grasp_contact_link_names: None,
+        asset_root_path: None,
+        base_link: "base".to_owned(),
+        collision_link_names: Vec::new(),
+        collision_sphere_buffer: Some(SphereBuffer::Scalar(0.0)),
+        collision_spheres: None,
+        cspace: None,
+        tool_frames: vec!["tool".to_owned(), "tool2".to_owned()],
+        extra_collision_spheres: None,
+        extra_links: Vec::new(),
+        lock_joints: None,
+        mesh_link_names: Vec::new(),
+        self_collision_buffer: None,
+        self_collision_ignore: None,
+        urdf_path: None,
+        use_global_cumul: None,
+        add_object_link: None,
+        debug: None,
+        external_asset_path: None,
+        external_robot_configs_path: None,
+        load_meshes: None,
+        use_external_assets: None,
+        load_tool_frames_with_mesh: None,
+    };
+    let urdf = UrdfModel::parse(TWO_TOOL_URDF, "two_tool.urdf").expect("the URDF parses");
+    Kinematics::new(KinematicsModel::from_config(&cfg, &urdf).expect("the model builds"))
+}
+
 fn two_link_kinematics() -> Kinematics {
     let cfg = KinematicsCfg {
         format_version: None,
@@ -145,6 +210,24 @@ fn tool_pose(kinematics: &Kinematics, values: &[f32]) -> Pose {
             .expect("the quaternion layout is valid"),
     )
     .expect("the tool pose is valid")
+}
+
+fn tool_poses(kinematics: &Kinematics, values: &[f32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let state = kinematics
+        .forward(&joint_state(values))
+        .expect("forward kinematics evaluates the model");
+    let tool = state.tool_poses();
+    let links = kinematics.tool_frames().len();
+    let positions = tool.position().data();
+    let quaternions = tool.quaternion().data();
+    (
+        (0..links)
+            .map(|link| positions[link * 3..link * 3 + 3].to_vec())
+            .collect(),
+        (0..links)
+            .map(|link| quaternions[link * 4..link * 4 + 4].to_vec())
+            .collect(),
+    )
 }
 
 fn controller(cfg: MpcConfig) -> MpcController {
@@ -540,4 +623,61 @@ fn mpc_graph_seed_methods_report_unsupported_without_success() {
     ));
     assert_eq!(mpc.graph_seed_update_requests(), 1);
     assert!(mpc.next_action().is_none());
+}
+
+#[test]
+fn mpc_golden_multi_tool_frame_goal_is_honoured() {
+    // The MPC Cartesian goal goes through the trajectory optimizer's IK
+    // endpoint, which validates the goal's tool frames against the model and
+    // runs the pose cost over every link. A two-frame goal on a two-frame
+    // model must therefore reach both frames; a goal that omits one frame is
+    // rejected instead of silently using the first one.
+    let kinematics = two_tool_kinematics();
+    let mut mpc =
+        MpcController::setup(kinematics.clone(), golden_config()).expect("the controller builds");
+    mpc.update_current_state(&joint_state(&[0.0, 0.0]))
+        .expect("the current state is accepted");
+    let source = [0.5f32, -0.3];
+    let (source_positions, source_quaternions) = tool_poses(&kinematics, &source);
+    let mut entries = Vec::new();
+    for frame in 0..2 {
+        let pose = Pose::new(
+            Tensor::new(&[1, 3], source_positions[frame].clone()).expect("valid"),
+            Tensor::new(&[1, 4], source_quaternions[frame].clone()).expect("valid"),
+        )
+        .expect("valid");
+        entries.push((kinematics.tool_frames()[frame].clone(), pose));
+    }
+    let goal = GoalToolPose::from_poses(&entries, 1).expect("the two-frame goal builds");
+    mpc.update_goal_tool_poses(&goal)
+        .expect("a two-frame goal is accepted");
+    assert_eq!(mpc.goal_source(), MpcGoalSource::Cartesian);
+    let converted = mpc.goal().expect("a joint goal was derived").to_vec();
+    let (solved_positions, solved_quaternions) = tool_poses(&kinematics, &converted);
+    for frame in 0..2 {
+        for axis in 0..3 {
+            assert!(
+                (solved_positions[frame][axis] - source_positions[frame][axis]).abs() <= 5.0e-2,
+                "frame {frame} axis {axis}: solved {:?} vs goal {:?}",
+                solved_positions[frame],
+                source_positions[frame]
+            );
+        }
+        for component in 0..4 {
+            assert!(
+                (solved_quaternions[frame][component] - source_quaternions[frame][component]).abs()
+                    <= 0.1,
+                "frame {frame} quaternion component {component}: solved {:?} vs goal {:?}",
+                solved_quaternions[frame],
+                source_quaternions[frame]
+            );
+        }
+    }
+
+    // A subset goal (one frame of a two-frame model) is a typed rejection.
+    let subset = GoalToolPose::from_poses(&entries[..1], 1).expect("the subset goal builds");
+    assert!(matches!(
+        mpc.update_goal_tool_poses(&subset),
+        Err(MpcError::CartesianGoal(_))
+    ));
 }

@@ -36,8 +36,8 @@ pub enum MotionPlannerError {
     /// The graph planner rejected a request.
     #[error("graph failure: {0}")]
     Graph(#[from] GraphError),
-    /// A batch request exceeds the planner's fixed capacity.
-    #[error("batch capacity exceeded")]
+    /// A request exceeds the planner's fixed capacity.
+    #[error("configured capacity exceeded")]
     Capacity,
     /// A batch capacity request exceeds the documented construction limit.
     ///
@@ -656,6 +656,7 @@ impl MotionPlanner {
         cfg: MotionPlannerConfig,
     ) -> Result<Self, MotionPlannerError> {
         cfg.validate()?;
+        let scene_capacity = cfg.trajopt.scene_capacity;
         let limits = kinematics.model().joint_limits();
         let lower = limits.iter().map(|limit| limit.lower).collect::<Vec<_>>();
         let upper = limits.iter().map(|limit| limit.upper).collect::<Vec<_>>();
@@ -742,7 +743,7 @@ impl MotionPlanner {
             scratch,
             max_steps,
             attachment_manager,
-            scene_capacity: SceneCapacity::default(),
+            scene_capacity,
         })
     }
 
@@ -1854,11 +1855,25 @@ impl MotionPlanner {
     }
 
     /// Replace the collision world on both the solver and graph validator.
-    pub fn update_world(&mut self, scene: Scene) {
-        self.scene_capacity = scene.capacity();
-        self.trajopt.update_world(scene);
+    ///
+    /// The replacement must fit the solver's `scene_capacity` budget
+    /// ([`MotionPlannerConfig::trajopt`]'s `scene_capacity`). A larger world is
+    /// rejected before anything is mutated, so the previous world stays active
+    /// and a later plan still sees it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MotionPlannerError::Capacity`] when any obstacle category of
+    /// the replacement exceeds the configured capacity.
+    pub fn update_world(&mut self, scene: Scene) -> Result<(), MotionPlannerError> {
+        self.ensure_active()?;
+        self.trajopt
+            .update_world(scene)
+            .map_err(|_| MotionPlannerError::Capacity)?;
+        self.scene_capacity = self.trajopt.cfg().scene_capacity;
         self.reset_seed();
         self.reset_cuda_graph();
+        Ok(())
     }
 
     /// Clear the collision world and graph nodes while retaining buffer capacities.
@@ -1867,7 +1882,7 @@ impl MotionPlanner {
             return;
         }
         let empty = Scene::new(self.scene_capacity);
-        self.trajopt.update_world(empty);
+        let _ = self.trajopt.update_world(empty);
         self.reset_seed();
         self.reset_cuda_graph();
     }

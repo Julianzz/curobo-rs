@@ -240,7 +240,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the cuboid slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's cuboids already hold
-    /// `cuboid.name`, and the [`Cuboid::validate`] errors for invalid geometry.
+    /// `cuboid.name`, and the `Cuboid::validate` errors for invalid geometry.
     pub fn add_cuboid(&mut self, cuboid: Cuboid) -> Result<ObstacleHandle, SceneError> {
         cuboid.validate()?;
         validate_pose(&cuboid.name, cuboid.pose)?;
@@ -253,7 +253,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the capsule slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's capsules already hold
-    /// `capsule.name`, and the [`Capsule::validate`] errors for invalid
+    /// `capsule.name`, and the `Capsule::validate` errors for invalid
     /// geometry.
     pub fn add_capsule(&mut self, capsule: Capsule) -> Result<ObstacleHandle, SceneError> {
         capsule.validate()?;
@@ -267,7 +267,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the cylinder slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's cylinders already hold
-    /// `cylinder.name`, and the [`Cylinder::validate`] errors for invalid
+    /// `cylinder.name`, and the `Cylinder::validate` errors for invalid
     /// geometry.
     pub fn add_cylinder(&mut self, cylinder: Cylinder) -> Result<ObstacleHandle, SceneError> {
         cylinder.validate()?;
@@ -281,7 +281,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the sphere slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's spheres already hold
-    /// `sphere.name`, and the [`Sphere::validate`] errors for invalid geometry.
+    /// `sphere.name`, and the `Sphere::validate` errors for invalid geometry.
     pub fn add_sphere(&mut self, sphere: Sphere) -> Result<ObstacleHandle, SceneError> {
         sphere.validate()?;
         validate_pose(&sphere.name, sphere.pose)?;
@@ -311,7 +311,7 @@ impl Scene {
     /// Returns [`SceneError::Capacity`] when the grid slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's grids already hold
     /// `grid.name`, [`SceneError::Capacity`] when the grid has more voxels than
-    /// [`SceneCapacity::voxels_per_grid`], and the [`VoxelGrid::validate`]
+    /// [`SceneCapacity::voxels_per_grid`], and the `VoxelGrid::validate`
     /// errors.
     pub fn add_voxel_grid(&mut self, grid: VoxelGrid) -> Result<ObstacleHandle, SceneError> {
         grid.validate()?;
@@ -326,7 +326,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live cuboid already holds
-    /// `cuboid.name`, and the [`Cuboid::validate`] errors for invalid geometry.
+    /// `cuboid.name`, and the `Cuboid::validate` errors for invalid geometry.
     pub fn update_cuboid(
         &mut self,
         handle: ObstacleHandle,
@@ -343,7 +343,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live capsule already holds
-    /// `capsule.name`, and the [`Capsule::validate`] errors for invalid
+    /// `capsule.name`, and the `Capsule::validate` errors for invalid
     /// geometry.
     pub fn update_capsule(
         &mut self,
@@ -361,7 +361,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live cylinder already holds
-    /// `cylinder.name`, and the [`Cylinder::validate`] errors for invalid
+    /// `cylinder.name`, and the `Cylinder::validate` errors for invalid
     /// geometry.
     pub fn update_cylinder(
         &mut self,
@@ -379,7 +379,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live sphere already holds
-    /// `sphere.name`, and the [`Sphere::validate`] errors for invalid geometry.
+    /// `sphere.name`, and the `Sphere::validate` errors for invalid geometry.
     pub fn update_sphere(
         &mut self,
         handle: ObstacleHandle,
@@ -413,7 +413,7 @@ impl Scene {
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live grid already holds
     /// `grid.name`, [`SceneError::Capacity`] when the new grid exceeds
-    /// [`SceneCapacity::voxels_per_grid`], and the [`VoxelGrid::validate`]
+    /// [`SceneCapacity::voxels_per_grid`], and the `VoxelGrid::validate`
     /// errors.
     pub fn update_voxel_grid(
         &mut self,

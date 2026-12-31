@@ -1027,10 +1027,12 @@ impl NativeTrajOptSolver {
 
     fn update_world(&self, py: Python<'_>, scene: &Bound<'_, PyAny>) -> PyResult<()> {
         let scene = scene_from_python(scene)?;
-        self.handle
+        let outcome = self
+            .handle
             .with(py, "trajectory_optimizer update_world", move |solver| {
-                solver.update_world(scene);
-            })
+                solver.update_world(scene)
+            })?;
+        outcome.map_err(|error| trajopt_error("trajectory_optimizer update_world", error))
     }
 
     #[pyo3(signature = (link_name, mass=None, com=None, inertia=None))]

@@ -215,7 +215,7 @@ impl BatchMotionPlanner {
         if self.destroyed {
             return Err(PlannerError::Destroyed);
         }
-        self.planner_mut(env_idx)?.update_world(scene_cfg);
+        self.planner_mut(env_idx)?.update_world(scene_cfg)?;
         Ok(())
     }
 

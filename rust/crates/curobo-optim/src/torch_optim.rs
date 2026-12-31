@@ -371,8 +371,8 @@ impl TorchOpt {
     /// # Errors
     ///
     /// Returns [`OptimError::Config`] for a non-positive budget, problem count,
-    /// particle count, rollout count, or learning rate, and whatever
-    /// [`BoxBounds`] reports for invalid limits.
+    /// particle count, rollout count, or learning rate, and whatever the
+    /// internal `BoxBounds` reports for invalid limits.
     pub fn new(
         config: TorchOptConfig,
         layout: AdapterLayout,

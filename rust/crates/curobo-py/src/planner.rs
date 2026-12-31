@@ -3,9 +3,10 @@
 
 use curobo_kinematics::Kinematics;
 use curobo_motion::{MotionPlanner, MotionPlannerConfig};
+use curobo_solver::TrajOptConfig;
 use pyo3::prelude::*;
 
-use crate::error::{require_finite, value_error};
+use crate::error::{planner_error, require_finite, value_error};
 use crate::robot::{Robot, joint_state};
 use crate::scene::Scene;
 
@@ -33,12 +34,24 @@ impl Planner {
     #[new]
     #[pyo3(signature = (robot, scene=None))]
     fn new(robot: PyRef<'_, Robot>, scene: Option<PyRef<'_, Scene>>) -> PyResult<Self> {
-        let config = MotionPlannerConfig::default();
+        let built_scene = scene.map(|scene| scene.build()).transpose()?;
+        let config = MotionPlannerConfig {
+            trajopt: TrajOptConfig {
+                scene_capacity: built_scene
+                    .as_ref()
+                    .map(|scene| scene.capacity())
+                    .unwrap_or_default(),
+                ..TrajOptConfig::default()
+            },
+            ..MotionPlannerConfig::default()
+        };
         let max_attempts = config.max_attempts;
         let mut planner = MotionPlanner::new(Kinematics::new(robot.model().clone()), config)
             .map_err(|error| value_error("construct motion planner", error))?;
-        if let Some(scene) = scene {
-            planner.update_world(scene.build()?);
+        if let Some(scene) = built_scene {
+            planner
+                .update_world(scene)
+                .map_err(|error| planner_error("construct motion planner", error))?;
         }
         let joint_names = planner.joint_names().to_vec();
         Ok(Self {
@@ -49,7 +62,9 @@ impl Planner {
     }
 
     fn update_scene(&mut self, scene: PyRef<'_, Scene>) -> PyResult<()> {
-        self.planner.update_world(scene.build()?);
+        self.planner
+            .update_world(scene.build()?)
+            .map_err(|error| planner_error("update scene", error))?;
         self.planner.reset_seed();
         Ok(())
     }
