@@ -147,6 +147,15 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 | **P2-6** | 跨实现结果只存在 `.omo/evidence/`（未跟踪），无 schema | 新增 `rust/fixtures/bench/measured/<impl>-<sha7>-<hw>-<backend>-<mode>.json`：`PerformanceReport` + `implementation`/`probe_repeat_policy`/`host_fingerprint`；配 JSON Schema | 旧 `BaselineContract` 读取忽略新字段；表可由这些文件生成 |
 | **P2-7** | 对比流程全靠手工 SSH；`rust/probes/t43-external-probe/` 只有一次外探针，`rust/tools/` 的 3 个脚本都与对比无关 | `rust/tools/probe_python.py` + `rust/tools/bench_reproduce.py`：pin `f492df22…`、torch 2.7.1+cu126、warp 1.20.1、python 3.11.18、`Cargo.lock` 哈希、`nvidia-smi name/driver`；主机/凭据只从 env 读 | 一条命令产出与 README 同形的表；仓库内无 SSH 明文 |
 
+**首次在托管 runner 上运行 `rust-ci.yml` 暴露的两类问题（2026-12）**：
+`linux-wgpu` 任务把 ICD 写死成 `/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`，在
+`ubuntu-latest` 上驱动不存在；已改为 glob 安装后的 `lvp_icd*.json` 并导出到
+`GITHUB_ENV`。同一宿主上 4 个 `cuda_graph` 测试与 2 个 `wgpu_capabilities` 测试仍会在
+没有适配器时 panic（`cubecl-wgpu` 内部直接 `unwrap`），与 P2-1 同源：测试应先调用
+`probe_portable_adapters()`，无适配器时打印 blocked 并跳过，而不是 panic。在这两类
+测试修好之前，`rust-ci.yml` 的 push 触发保持上游的 `[main]`，不在 `local_main` 分支
+上每次推送都产生红色运行。
+
 P2-8（原 P2-9）oracle 套件：仍在**主机授权**之后，把 5 套从 `blocked` 变 `measured`；
 不声称性能 SLA。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
 T2 完成后补 trajopt 的迭代/分配预算。
