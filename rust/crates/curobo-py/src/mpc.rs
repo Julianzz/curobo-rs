@@ -59,7 +59,7 @@ fn mpc_error(context: &str, error: MpcError) -> PyErr {
         MpcError::GraphSeedUnsupported(_) => PyNotImplementedError::new_err(format!(
             "curobo_py: {context}: [RUST_BLOCKED_ALGORITHM] {error}"
         )),
-        other => value_error(context, other),
+        other => crate::error::mpc_error(context, other),
     }
 }
 

@@ -24,18 +24,18 @@ use curobo_model::{
     CollisionSphere, ConfigError, KinematicsModel, ModelError, RobotCfg, UrdfModel,
 };
 use curobo_motion::{
-    GraphCallTelemetry, MotionPlanner, MotionPlannerConfig, MotionPlannerError,
-    MotionPlannerResult, WaypointPlanOptions,
+    GraphCallTelemetry, MotionPlanner, MotionPlannerConfig, MotionPlannerResult,
+    WaypointPlanOptions,
 };
 use curobo_solver::{LinkInertialUpdate, TrajOptConfig};
 use curobo_types::{GoalToolPose, JointState, Tensor};
 use numpy::ndarray::{ArrayD, IxDyn};
 use numpy::{PyArray, PyReadonlyArrayDyn};
-use pyo3::exceptions::{PyFileNotFoundError, PyNotImplementedError, PyRuntimeError};
+use pyo3::exceptions::{PyFileNotFoundError, PyNotImplementedError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error::{pose_to_se3, require_finite, value_error};
+use crate::error::{planner_error, pose_to_se3, require_finite, value_error};
 use crate::handle::{NativeHandle, destroy_on_del};
 
 type PyArrayObject = Py<PyAny>;
@@ -60,15 +60,6 @@ fn build_model(config_json: &str) -> Result<KinematicsModel, ModelError> {
         .ok_or(ModelError::MissingUrdfPath)?;
     let urdf = UrdfModel::from_file(Path::new(urdf_path))?;
     KinematicsModel::from_config(&cfg.kinematics, &urdf)
-}
-
-fn planner_error(context: &str, error: MotionPlannerError) -> PyErr {
-    match error {
-        MotionPlannerError::Destroyed => PyRuntimeError::new_err(format!(
-            "curobo_py: {context}: motion planner has been destroyed"
-        )),
-        other => value_error(context, other),
-    }
 }
 
 fn attachment_error(context: &str, error: AttachmentError) -> PyErr {
@@ -794,6 +785,42 @@ impl NativeMotionPlanner {
     }
 }
 
+/// Shared `(N, dof)` marshalling for the per-sample feasibility mask.
+///
+/// The tensor is built inside the GIL-free handle call so the shape is checked
+/// against the planner's own joint count, including an empty batch (which keeps
+/// the `dof` column count and returns an empty mask).
+fn samples_feasibility(
+    native: &NativeMotionPlanner,
+    py: Python<'_>,
+    samples: &Bound<'_, PyAny>,
+    env_query_idx: Option<Vec<usize>>,
+    context: &str,
+) -> PyResult<Vec<bool>> {
+    let rows = crate::marshal::extract_f32_rows(samples, context)?;
+    let columns = rows.first().map_or(0, Vec::len);
+    for (index, row) in rows.iter().enumerate() {
+        if row.len() != columns {
+            return Err(value_error(
+                context,
+                format!(
+                    "sample {index} has {} values, expected {columns}",
+                    row.len()
+                ),
+            ));
+        }
+    }
+    let outcome = native.handle.with(py, context, move |planner| {
+        let dof = planner.joint_names().len();
+        let width = if rows.is_empty() { dof } else { columns };
+        let count = rows.len();
+        let values: Vec<f32> = rows.into_iter().flatten().collect();
+        let tensor = Tensor::new(&[count, width], values)?;
+        planner.check_samples_feasibility_with_env(&tensor, env_query_idx.as_deref())
+    })?;
+    outcome.map_err(|error| planner_error(context, error))
+}
+
 impl Drop for NativeMotionPlanner {
     fn drop(&mut self) {
         destroy_on_del(&self.handle);
@@ -1083,6 +1110,48 @@ impl NativeMotionPlanner {
             })?;
         let result = outcome.map_err(|error| planner_error("motion_planner plan_cspace", error))?;
         output_to_dict(py, PlannerOutput::from_result(&result))
+    }
+
+    /// Per-sample start feasibility against the planner's owned world.
+    ///
+    /// `samples` is a `(N, dof)` sequence of joint configurations — a list of
+    /// lists, or anything with `tolist()` — and the result is one `bool` per
+    /// sample. The mask is goal-independent: every row is tested with the same
+    /// acceptance a planned start receives, so it depends only on the measured
+    /// state, the world, and the joint limits. An empty batch returns an empty
+    /// list.
+    fn check_samples_feasibility(
+        &self,
+        py: Python<'_>,
+        samples: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<bool>> {
+        samples_feasibility(
+            self,
+            py,
+            samples,
+            None,
+            "motion_planner check_samples_feasibility",
+        )
+    }
+
+    /// [`NativeMotionPlanner::check_samples_feasibility`] with per-sample
+    /// environment indices.
+    ///
+    /// The composed planner owns one world, so only index `0` is accepted; any
+    /// other index or a length that does not match `samples` is rejected.
+    fn check_samples_feasibility_with_env(
+        &self,
+        py: Python<'_>,
+        samples: &Bound<'_, PyAny>,
+        env_query_idx: Vec<usize>,
+    ) -> PyResult<Vec<bool>> {
+        samples_feasibility(
+            self,
+            py,
+            samples,
+            Some(env_query_idx),
+            "motion_planner check_samples_feasibility_with_env",
+        )
     }
 
     fn select_grasp_goalset<'py>(

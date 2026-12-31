@@ -9,10 +9,11 @@ use curobo_core::{Se3, Vec3};
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyFileNotFoundError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use std::collections::HashMap;
 
-use crate::error::{pose_to_se3, require_finite, value_error};
+use crate::error::{pose_to_se3, require_finite, runtime_error, scene_error, value_error};
 use crate::handle::{NativeHandle, destroy_on_del, f32_array};
 
 #[derive(Clone)]
@@ -366,14 +367,14 @@ impl SceneState {
         self.tokens
             .get(&token)
             .cloned()
-            .ok_or_else(|| value_error(context, format!("stale obstacle handle {token}")))
+            .ok_or_else(|| runtime_error(context, format!("stale obstacle handle {token}")))
     }
 
     fn remove_name(&mut self, name: &str) -> PyResult<()> {
         let handle = self.lookup_handle("remove obstacle", name)?;
         self.scene
             .remove(handle)
-            .map_err(|error| value_error("remove obstacle", error))?;
+            .map_err(|error| scene_error("remove obstacle", error))?;
         self.handles.remove(name);
         self.kinds.remove(name);
         self.layers.remove(name);
@@ -770,7 +771,7 @@ impl NativeScene {
             state
                 .scene
                 .set_obstacle_enabled(handle, enabled)
-                .map_err(|error| value_error("enable obstacle", error))
+                .map_err(|error| scene_error("enable obstacle", error))
         })
     }
 
@@ -780,7 +781,7 @@ impl NativeScene {
             state
                 .scene
                 .is_obstacle_enabled(handle)
-                .map_err(|error| value_error("query obstacle enabled", error))
+                .map_err(|error| scene_error("query obstacle enabled", error))
         })
     }
 
@@ -906,6 +907,133 @@ impl NativeScene {
         self.with_state(py, "scene len", |state| Ok(state.order.len()))
     }
 
+    /// Oriented world bounds of one live voxel grid, extents in meters.
+    ///
+    /// Returns a dict with `name`, `pose` (`[x, y, z, qw, qx, qy, qz]` float32)
+    /// and `dimensions` (`[sx, sy, sz]` float32 meters), the field layout of the
+    /// Rust `Cuboid` that `Scene::voxel_bounds` returns: the grid center pose and
+    /// `count * voxel_size` per axis.
+    fn voxel_bounds<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyDict>> {
+        let bounds = self.with_state(py, "scene voxel_bounds", move |state| {
+            let handle = state.lookup_handle("query voxel bounds", &name)?;
+            state
+                .scene
+                .voxel_bounds(handle)
+                .map_err(|error| scene_error("query voxel bounds", error))
+        })?;
+        let translation = bounds.pose.translation().to_array();
+        let quaternion = bounds
+            .pose
+            .quaternion()
+            .map_err(|error| value_error("query voxel bounds", error))?
+            .to_array();
+        let dictionary = PyDict::new(py);
+        dictionary.set_item("name", bounds.name)?;
+        dictionary.set_item(
+            "pose",
+            f32_array(
+                py,
+                vec![
+                    translation[0],
+                    translation[1],
+                    translation[2],
+                    quaternion[0],
+                    quaternion[1],
+                    quaternion[2],
+                    quaternion[3],
+                ],
+            ),
+        )?;
+        dictionary.set_item("dimensions", f32_array(py, bounds.dimensions.to_vec()))?;
+        Ok(dictionary)
+    }
+
+    /// Write one ESDF value per unique grid-local cell coordinate, in place.
+    ///
+    /// `coordinates` are zero-based `(x, y, z)` voxel indices inside the grid and
+    /// `values` holds exactly one ESDF value per coordinate. Each value is
+    /// written at the flat C-order index `x * ny * nz + y * nz + z` the distance
+    /// sampler reads, so the write is observable through `signed_distance` at the
+    /// cell center. Returns the number of cells written.
+    fn update_voxel_cells(
+        &self,
+        py: Python<'_>,
+        name: String,
+        coordinates: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let rows = extract_u32_rows(coordinates, "voxel cell coordinates")?;
+        let mut cells = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if row.len() != 3 {
+                return Err(value_error(
+                    "voxel cell coordinates",
+                    format!(
+                        "coordinate {index} must have 3 index values, got {}",
+                        row.len()
+                    ),
+                ));
+            }
+            cells.push([row[0], row[1], row[2]]);
+        }
+        let values = extract_f32_values(values, "voxel cell values")?;
+        self.with_state(py, "scene update_voxel_cells", move |state| {
+            let handle = state.lookup_handle("update voxel cells", &name)?;
+            state
+                .scene
+                .update_voxel_cells(handle, &cells, &values)
+                .map_err(|error| scene_error("update voxel cells", error))
+        })
+    }
+
+    /// Resolve an obstacle name in one category to its scene token.
+    ///
+    /// Returns the token that `obstacle_name`, `signed_distance_token` and
+    /// `remove_handle` accept, or `None` when no live obstacle of `kind` carries
+    /// `name`. Names stay free across categories, which is why the category is
+    /// an argument; a disabled obstacle still resolves, matching the upstream
+    /// `names` lists, which are independent of the enable mask.
+    fn find_by_name(&self, py: Python<'_>, kind: String, name: String) -> PyResult<Option<u64>> {
+        let kind = parse_kind(&kind)?;
+        self.with_state(py, "scene find_by_name", move |state| {
+            let Some(handle) = state.scene.find_by_name(kind, &name) else {
+                return Ok(None);
+            };
+            Ok(state
+                .handles
+                .get(&name)
+                .filter(|known| **known == handle)
+                .and_then(|_| state.token_by_name.get(&name).copied()))
+        })
+    }
+
+    /// Validate a raw `xyz` and `wxyz` obstacle pose before building one.
+    ///
+    /// All seven values must be finite and the quaternion norm must exceed
+    /// `1e-6`. This is the checked front door `Se3::from_position_quaternion`
+    /// cannot provide, because that constructor renormalizes the `1e-7 ..= 1e-6`
+    /// band upstream rejects. A malformed value raises `ValueError` naming the
+    /// failing field; a quaternion at or below the floor raises `ValueError`
+    /// naming `name`.
+    #[staticmethod]
+    fn validate_obstacle_pose(name: &str, pose: &Bound<'_, PyAny>) -> PyResult<()> {
+        let values = crate::marshal::extract_f32_vec(pose, "obstacle pose")?;
+        if values.len() != 7 {
+            return Err(value_error(
+                "obstacle pose",
+                format!(
+                    "expected 7 pose values [x, y, z, qw, qx, qy, qz], got {}",
+                    values.len()
+                ),
+            ));
+        }
+        let pose: [f32; 7] = values
+            .try_into()
+            .map_err(|_| value_error("obstacle pose", "expected 7 pose values"))?;
+        CollisionScene::validate_obstacle_pose(name, pose)
+            .map_err(|error| scene_error("validate_obstacle_pose", error))
+    }
+
     fn signed_distance(
         &self,
         py: Python<'_>,
@@ -918,7 +1046,7 @@ impl NativeScene {
             state
                 .scene
                 .signed_distance(handle, point)
-                .map_err(|error| value_error("query obstacle distance", error))
+                .map_err(|error| scene_error("query obstacle distance", error))
         })
     }
 
@@ -935,7 +1063,7 @@ impl NativeScene {
             state
                 .scene
                 .signed_distance(handle, point)
-                .map_err(|error| value_error("query obstacle distance", error))
+                .map_err(|error| scene_error("query obstacle distance", error))
         })
     }
 

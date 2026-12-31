@@ -14,7 +14,7 @@ use curobo_kinematics::Dynamics;
 use curobo_model::{CSpaceCfg, KinematicsCfg as ModelKinematicsCfg, KinematicsModel, UrdfModel};
 use curobo_trajectory::{
     BoundaryState as CoreBoundaryState, TimeOptConfig, TimeOptLimits, TimeOptResult,
-    TimeOptSamples, TrajectoryError, TrajectoryTimeOpt as CoreTrajectoryTimeOpt,
+    TimeOptSamples, TrajectoryTimeOpt as CoreTrajectoryTimeOpt,
 };
 use curobo_types::Tensor;
 use numpy::{
@@ -24,12 +24,8 @@ use numpy::{
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error::value_error;
+use crate::error::{trajectory_error, value_error};
 use crate::handle::NativeHandle;
-
-fn trajectory_error(context: &str, error: TrajectoryError) -> PyErr {
-    value_error(context, error)
-}
 
 fn copy_1d(array: &PyReadonlyArray1<'_, f32>) -> Vec<f32> {
     array.as_array().iter().copied().collect()

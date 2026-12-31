@@ -725,14 +725,16 @@ class NativeSceneTest(unittest.TestCase):
         distance = native.signed_distance_token(token, [1, 0, 0])
         self.assertLess(distance, 0.0)
         native.remove("sphere")
-        with self.assertRaisesRegex(ValueError, "stale"):
+        # A stale handle is live scene state, not a caller-supplied value, so the
+        # category split raises RuntimeError; the context text is unchanged.
+        with self.assertRaisesRegex(RuntimeError, "stale"):
             native.obstacle_name(token)
-        with self.assertRaisesRegex(ValueError, "stale"):
+        with self.assertRaisesRegex(RuntimeError, "stale"):
             native.signed_distance_token(token, [1, 0, 0])
-        with self.assertRaisesRegex(ValueError, "stale"):
+        with self.assertRaisesRegex(RuntimeError, "stale"):
             native.remove_handle(token)
         native.clear()
-        with self.assertRaisesRegex(ValueError, "stale"):
+        with self.assertRaisesRegex(RuntimeError, "stale"):
             native.obstacle_name(token)
 
     def test_mesh_file_and_voxel_validation(self) -> None:

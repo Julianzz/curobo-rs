@@ -28,7 +28,7 @@ use pyo3::exceptions::{PyFileNotFoundError, PyNotImplementedError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error::{pose_to_se3, require_finite, value_error};
+use crate::error::{ik_error, pose_to_se3, require_finite, value_error};
 use crate::handle::{NativeHandle, destroy_on_del};
 
 type PyArrayObject = Py<PyAny>;
@@ -53,10 +53,6 @@ fn build_model(config_json: &str) -> Result<KinematicsModel, ModelError> {
         .ok_or(ModelError::MissingUrdfPath)?;
     let urdf = UrdfModel::from_file(Path::new(urdf_path))?;
     KinematicsModel::from_config(&cfg.kinematics, &urdf)
-}
-
-fn ik_error(context: &str, error: IkError) -> PyErr {
-    value_error(context, error)
 }
 
 fn f32_array_dyn(py: Python<'_>, shape: &[usize], values: Vec<f32>) -> PyResult<PyArrayObject> {

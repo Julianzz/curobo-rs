@@ -19,6 +19,8 @@ mod kinematics;
 #[cfg(feature = "python")]
 mod mapper;
 #[cfg(feature = "python")]
+mod marshal;
+#[cfg(feature = "python")]
 mod motion_planner;
 #[cfg(feature = "python")]
 mod mpc;
@@ -52,6 +54,16 @@ mod scene;
 mod servo;
 #[cfg(feature = "python")]
 mod sphere_fit;
+#[cfg(feature = "python")]
+mod sphere_fit_cluster_config;
+#[cfg(feature = "python")]
+mod sphere_fit_cluster_fitter;
+#[cfg(feature = "python")]
+mod sphere_fit_cluster_mesh_config;
+#[cfg(feature = "python")]
+mod sphere_fit_cluster_mesh_result;
+#[cfg(feature = "python")]
+mod sphere_fit_cluster_result;
 #[cfg(feature = "python")]
 mod thin_modules;
 #[cfg(feature = "python")]
@@ -119,6 +131,16 @@ mod _native {
     use super::servo::{JointTargetServo, ServoCommand, ServoEvent, ServoStep};
     #[pymodule_export]
     use super::sphere_fit::{estimate_sphere_count, fit_spheres_to_mesh};
+    #[pymodule_export]
+    use super::sphere_fit_cluster_config::ClusterSphereFitConfig;
+    #[pymodule_export]
+    use super::sphere_fit_cluster_fitter::{ClusterSphereFitter, cluster_fit_mesh};
+    #[pymodule_export]
+    use super::sphere_fit_cluster_mesh_config::ClusterMeshFitConfig;
+    #[pymodule_export]
+    use super::sphere_fit_cluster_mesh_result::ClusterMeshFitResult;
+    #[pymodule_export]
+    use super::sphere_fit_cluster_result::ClusterFitResult;
     #[pymodule_export]
     use super::thin_modules::{
         HostClockTimer, config_load_file, config_write_file, log_message, runtime_snapshot,
