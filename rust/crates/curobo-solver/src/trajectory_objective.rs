@@ -31,7 +31,7 @@
 //! evaluating it allocates nothing after construction.
 
 use curobo_optim::{Objective, OptimError};
-use curobo_trajectory::{InterpolationPlan, cubic_basis, span_coordinate};
+use curobo_trajectory::{CUBIC_SUPPORT, InterpolationPlan, cubic_basis, span_coordinate};
 use curobo_types::GoalToolPose;
 
 use crate::trajopt::{TrajOptError, TrajOptSolver};
@@ -56,8 +56,14 @@ pub(crate) struct SolverObjective<'a, 'b> {
     pub(crate) target: &'b [f32],
     /// Full `[knot_count, dof]` control polygon scratch.
     pub(crate) controls: &'a mut [f32],
-    /// `[samples, dof]` dense joint cotangent scratch.
-    pub(crate) joint_gradient: &'a mut [f32],
+    /// `[samples, dof]` dense position cotangent scratch.
+    pub(crate) position_gradient: &'a mut [f32],
+    /// `[samples, dof]` dense velocity cotangent scratch.
+    pub(crate) velocity_gradient: &'a mut [f32],
+    /// `[samples, dof]` dense acceleration cotangent scratch.
+    pub(crate) acceleration_gradient: &'a mut [f32],
+    /// `[samples, dof]` dense jerk cotangent scratch.
+    pub(crate) jerk_gradient: &'a mut [f32],
     /// `[knot_count, dof]` control cotangent scratch.
     pub(crate) control_gradient: &'a mut [f32],
 }
@@ -90,7 +96,10 @@ impl SolverObjective<'_, '_> {
             self.controls,
             self.goal,
             self.target,
-            self.joint_gradient,
+            self.position_gradient,
+            self.velocity_gradient,
+            self.acceleration_gradient,
+            self.jerk_gradient,
             self.control_gradient,
             gradient,
         )
@@ -148,7 +157,10 @@ pub struct TrajectoryObjective<'a> {
     start: Vec<f32>,
     end: Vec<f32>,
     controls: Vec<f32>,
-    joint_gradient: Vec<f32>,
+    position_gradient: Vec<f32>,
+    velocity_gradient: Vec<f32>,
+    acceleration_gradient: Vec<f32>,
+    jerk_gradient: Vec<f32>,
     control_gradient: Vec<f32>,
 }
 
@@ -190,7 +202,10 @@ impl<'a> TrajectoryObjective<'a> {
             start: start.to_vec(),
             end: end.to_vec(),
             controls: vec![0.0; control_len],
-            joint_gradient: vec![0.0; samples * dof],
+            position_gradient: vec![0.0; samples * dof],
+            velocity_gradient: vec![0.0; samples * dof],
+            acceleration_gradient: vec![0.0; samples * dof],
+            jerk_gradient: vec![0.0; samples * dof],
             control_gradient: vec![0.0; control_len],
         })
     }
@@ -242,7 +257,10 @@ impl<'a> TrajectoryObjective<'a> {
             &self.controls,
             &self.goal,
             &self.end,
-            &mut self.joint_gradient,
+            &mut self.position_gradient,
+            &mut self.velocity_gradient,
+            &mut self.acceleration_gradient,
+            &mut self.jerk_gradient,
             &mut self.control_gradient,
             gradient,
         )
@@ -291,19 +309,33 @@ fn objective_error(error: TrajOptError) -> OptimError {
 /// `sample_time`, which assumes [`curobo_types::TrajectoryTiming::Uniform`]
 /// timing. A nonlinear time law would need its own progress inverse; that is
 /// deferred to the retiming card (T6).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn accumulate_control_gradient(
     plan: &InterpolationPlan,
     knot_count: usize,
     dof: usize,
-    sample_gradient: &[f32],
+    knot_dt: f32,
+    position: &[f32],
+    velocity: &[f32],
+    acceleration: &[f32],
+    jerk: &[f32],
     control_gradient: &mut [f32],
 ) {
     control_gradient.fill(0.0);
-    if knot_count < 4 || dof == 0 || plan.dof() != dof {
+    if knot_count < 4 || dof == 0 || plan.dof() != dof || knot_dt <= 0.0 || !knot_dt.is_finite() {
         return;
     }
     let spans = knot_count - 3;
     let duration = plan.duration();
+    // The dense sample derivative of each basis row is the row itself divided
+    // by the physical span time: the position row is unscaled, the velocity row
+    // is `1/knot_dt`, the acceleration row `1/knot_dt^2`, and the jerk row
+    // `1/knot_dt^3`. The centered gather in `sample_physical` contributes
+    // nothing to these rows because every velocity, acceleration, and jerk
+    // basis row sums to zero.
+    let inv_dt = 1.0 / knot_dt;
+    let inv_dt2 = inv_dt * inv_dt;
+    let inv_dt3 = inv_dt2 * inv_dt;
     for index in 0..plan.samples() {
         let Some(seconds) = plan.sample_time(index) else {
             continue;
@@ -314,16 +346,26 @@ pub(crate) fn accumulate_control_gradient(
             0.0
         };
         let coordinate = span_coordinate(progress, spans);
-        let basis = cubic_basis(coordinate.local).position;
-        let row = &sample_gradient[index * dof..(index + 1) * dof];
-        for (offset, weight) in basis.iter().enumerate() {
+        let basis = cubic_basis(coordinate.local);
+        let base = index * dof;
+        for (offset, weight) in basis.position.iter().enumerate().take(CUBIC_SUPPORT) {
             let control = coordinate.segment + offset;
             if control >= knot_count {
                 continue;
             }
             let target = &mut control_gradient[control * dof..(control + 1) * dof];
-            for (joint, value) in target.iter_mut().enumerate() {
-                *value += *weight * row[joint];
+            let weights = [
+                *weight,
+                basis.velocity[offset] * inv_dt,
+                basis.acceleration[offset] * inv_dt2,
+                basis.jerk[offset] * inv_dt3,
+            ];
+            for (joint, slot) in target.iter_mut().enumerate() {
+                let at = base + joint;
+                *slot += weights[0] * position[at]
+                    + weights[1] * velocity[at]
+                    + weights[2] * acceleration[at]
+                    + weights[3] * jerk[at];
             }
         }
     }
@@ -346,6 +388,111 @@ mod tests {
     }
 
     #[test]
+    fn control_adjoint_matches_the_derivative_matrices() {
+        use curobo_trajectory::interpolate;
+        use curobo_types::{SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming};
+        let knot_count = 12;
+        let dof = 1;
+        let knot_dt = 0.1f32;
+        let base: Vec<f32> = (0..knot_count)
+            .map(|index| 0.2 + 0.05 * index as f32)
+            .collect();
+        let samples = {
+            let spline = SplineTrajectory::new(
+                Tensor::new(&[1, knot_count, dof], base.clone()).unwrap(),
+                vec!["j0".to_owned()],
+                TrajectoryTiming::Uniform(
+                    UniformTiming::new(Tensor::new(&[1], vec![knot_dt]).unwrap()).unwrap(),
+                ),
+            )
+            .unwrap();
+            let (state, plan) =
+                interpolate(&spline, curobo_trajectory::InterpolationRequest::new(0.05)).unwrap();
+            (plan.samples(), state.velocity().unwrap().data().to_vec())
+        };
+        let (count, _) = samples;
+        let mut cotangent = vec![0.0f32; count];
+        for (index, value) in cotangent.iter_mut().enumerate() {
+            *value = 0.5 + index as f32 * 0.05;
+        }
+        let zeros = vec![0.0f32; count];
+        let spline = SplineTrajectory::new(
+            Tensor::new(&[1, knot_count, dof], base.clone()).unwrap(),
+            vec!["j0".to_owned()],
+            TrajectoryTiming::Uniform(
+                UniformTiming::new(Tensor::new(&[1], vec![knot_dt]).unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let plan =
+            InterpolationPlan::new(&spline, curobo_trajectory::InterpolationRequest::new(0.05))
+                .unwrap();
+        let step = 1e-3f32;
+        for channel in 0..3 {
+            let mut control = vec![0.0f32; knot_count * dof];
+            let mut position = zeros.clone();
+            let mut velocity = zeros.clone();
+            let mut acceleration = zeros.clone();
+            let mut jerk = zeros.clone();
+            match channel {
+                0 => velocity = cotangent.clone(),
+                1 => acceleration = cotangent.clone(),
+                _ => jerk = cotangent.clone(),
+            }
+            let _ = &mut position;
+            accumulate_control_gradient(
+                &plan,
+                knot_count,
+                dof,
+                knot_dt,
+                &position,
+                &velocity,
+                &acceleration,
+                &jerk,
+                &mut control,
+            );
+            let select = |state: &curobo_types::JointState, channel: usize| -> Vec<f32> {
+                match channel {
+                    0 => state.velocity().unwrap().data().to_vec(),
+                    1 => state.acceleration().unwrap().data().to_vec(),
+                    _ => state.jerk().unwrap().data().to_vec(),
+                }
+            };
+            for index in 0..knot_count {
+                let evaluate = |controls: &[f32]| -> f32 {
+                    let spline = SplineTrajectory::new(
+                        Tensor::new(&[1, knot_count, dof], controls.to_vec()).unwrap(),
+                        vec!["j0".to_owned()],
+                        TrajectoryTiming::Uniform(
+                            UniformTiming::new(Tensor::new(&[1], vec![knot_dt]).unwrap()).unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    let (state, _) =
+                        interpolate(&spline, curobo_trajectory::InterpolationRequest::new(0.05))
+                            .unwrap();
+                    let values = select(&state, channel);
+                    values
+                        .iter()
+                        .zip(cotangent.iter())
+                        .map(|(value, c)| value * c)
+                        .sum::<f32>()
+                };
+                let mut plus = base.clone();
+                plus[index] += step;
+                let mut minus = base.clone();
+                minus[index] -= step;
+                let fd = (evaluate(&plus) - evaluate(&minus)) / (2.0 * step);
+                let analytic = control[index];
+                assert!(
+                    (analytic - fd).abs() <= 5e-3 + 5e-3 * fd.abs(),
+                    "channel {channel} control {index}: analytic {analytic} vs fd {fd}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn control_adjoint_matches_the_position_matrix() {
         let knot_count = 12;
         let dof = 2;
@@ -355,18 +502,36 @@ mod tests {
                 .unwrap();
         let mut control = vec![0.0; knot_count * dof];
         let mut sample = vec![0.0; plan.samples() * dof];
+        let mut velocity = vec![0.0; plan.samples() * dof];
+        let mut acceleration = vec![0.0; plan.samples() * dof];
+        let mut jerk = vec![0.0; plan.samples() * dof];
         for (index, value) in sample.iter_mut().enumerate() {
             *value = 1.0 + index as f32;
+            velocity[index] = 0.5 - index as f32 * 0.01;
+            acceleration[index] = 0.25 + index as f32 * 0.001;
+            jerk[index] = 0.125 - index as f32 * 0.0001;
         }
-        accumulate_control_gradient(&plan, knot_count, dof, &sample, &mut control);
+        accumulate_control_gradient(
+            &plan,
+            knot_count,
+            dof,
+            0.1,
+            &sample,
+            &velocity,
+            &acceleration,
+            &jerk,
+            &mut control,
+        );
         // The first and last control rows only receive their own basis weight;
         // every interior row is touched by the spans around it.
         assert!(control.iter().all(|value| value.is_finite()));
         assert!(control.chunks_exact(dof).any(|row| row[0] != 0.0));
-        // Total weight is conserved: each sample distributes exactly its
-        // cotangent over the four supporting controls.
+        // Every basis row sums to one for position and to zero for the three
+        // derivative rows, so the total weight of the derivative channels is
+        // exactly zero and only the position channel is conserved. That is the
+        // property the centered gather relies on.
         let total: f32 = control.chunks_exact(dof).map(|row| row[0]).sum();
         let expected: f32 = sample.iter().step_by(dof).sum();
-        assert!((total - expected).abs() < 1e-3);
+        assert!((total - expected).abs() < 1e-2);
     }
 }

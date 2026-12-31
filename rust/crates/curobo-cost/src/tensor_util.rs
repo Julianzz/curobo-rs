@@ -31,11 +31,6 @@ pub(crate) fn require_finite(what: &'static str, tensor: &Tensor) -> Result<(), 
     Ok(())
 }
 
-/// Allocate a zero tensor, mapping the shape failure to [`CostError`].
-pub(crate) fn zeros(shape: &[usize]) -> Result<Tensor, CostError> {
-    Ok(Tensor::zeros(shape)?)
-}
-
 /// Allocate a tensor from flat data, mapping the shape failure to [`CostError`].
 pub(crate) fn from_vec(shape: &[usize], data: Vec<f32>) -> Result<Tensor, CostError> {
     Ok(Tensor::new(shape, data)?)

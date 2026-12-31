@@ -15,10 +15,11 @@
 use curobo_collision::Scene;
 use curobo_core::{Mat3, Vec3};
 use curobo_cost::{
-    Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostOutput, JointLimits, PositionCSpaceCost,
-    PositionCSpaceInputs, PositionCSpaceWorkspace, RobotCostManagerCfg, SceneCollisionCost,
-    SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg,
-    ToolPoseCriteria, ToolPoseOutput, ToolRelativeTransformCriteria, ToolVelocityLimitCriteria,
+    Bounds, CSpaceCostCfg, CSpaceCostType, CostError, CostGradient, CostOutput, JointLimits,
+    RobotCostManagerCfg, SceneCollisionCost, SceneCollisionCostCfg, SelfCollisionCost,
+    SelfCollisionCostCfg, StateCSpaceCost, StateCSpaceInputs, StateCSpaceWorkspace, ToolPoseCost,
+    ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput, ToolRelativeTransformCriteria,
+    ToolVelocityLimitCriteria,
 };
 use curobo_kinematics::{Dynamics, Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_optim::{LbfgsB, LbfgsBWorkspace, LbfgsConfig};
@@ -213,8 +214,23 @@ pub struct TrajOptConfig {
     /// The target row is the goal configuration, evaluated on the terminal
     /// dense sample only. Without it a redundant arm has no reason to end at
     /// the goal configuration, because the only remaining terminal term is the
-    /// tool pose. Zero disables the attraction.
+    /// tool pose. Zero disables the attraction. In STATE mode the weight
+    /// multiplies the upstream position-bound scale (`1e4`).
     pub cspace_target_weight: f32,
+    /// Whether the c-space term uses the five-component STATE cost.
+    ///
+    /// `true` selects the upstream STATE weights/activation/l2 block
+    /// ([`STATE_CSPACE_WEIGHTS`], [`STATE_CSPACE_ACTIVATION`],
+    /// [`STATE_CSPACE_L2_WEIGHTS`]). The default is `false` because the raw
+    /// upstream l2 magnitudes are tuned against action-space derivatives: at a
+    /// 0.1 s knot the physical second difference is `1/knot_dt^2` larger, so the
+    /// acceleration regularizer outweighs the port's tool-pose and terminal
+    /// target by orders of magnitude and moves the optimum off the goal
+    /// (measured: Franka terminal joint error 0.125 rad with STATE on versus
+    /// 5.9e-5 rad position-only). State mode is therefore opt-in until the
+    /// derivative scale question is resolved; the position-only mode is
+    /// mathematically unchanged from the previous release.
+    pub cspace_state: bool,
     /// Weight of position and rotation pose residuals.
     pub pose_weight: f32,
     /// Weight of the scene-collision activation penalty.
@@ -241,11 +257,18 @@ pub struct TrajOptConfig {
     /// `rotation_tolerance`; [`TrajOptResult::goal_reached`] applies it to the
     /// terminal dense sample.
     pub rotation_tolerance: f32,
-    /// Number of seeds a later card will optimize per request.
+    /// Number of trajectory seeds optimized per request.
     ///
-    /// Accepted and validated now, but the bounded solve still runs the single
-    /// linear seed: multi-seed selection lands with T5 and does not change any
-    /// result until then.
+    /// The first seed is the linear start-to-goal polygon the port has always
+    /// used; further seeds are deterministic closed-form bulges of that path
+    /// (alternating sign, no RNG). Each seed is optimized with the same bounded
+    /// optimizer and workspace, and the cheapest feasible one is returned.
+    /// `1` keeps the single-seed behaviour exactly; `curobo-motion`'s warmed
+    /// `plan_pose` path keeps its number at 1 and stays allocation-free.
+    ///
+    /// The owned IK endpoint seeder is not affected: its `solve_pose` argument
+    /// is `return_seeds`, the number of ranked solutions returned per problem,
+    /// not the number of seeds evaluated.
     pub num_seeds: usize,
     /// Whether to retime the optimized path with `TimeOptSolver`.
     ///
@@ -285,6 +308,29 @@ pub const MIN_MAX_DT: f32 = 1.0e-4;
 /// above any supported `knot_dt`/`max_dt` ratio (the default yields 29) while
 /// keeping a seven-joint robot under 128 KiB per slot.
 pub const MAX_TRAJECTORY_STEPS: usize = 4096;
+
+/// Upstream STATE c-space bound weights:
+/// position, velocity, acceleration, jerk, effort.
+pub const STATE_CSPACE_WEIGHTS: [f32; 5] = [1.0e4, 1.0e4, 1.0e2, 50.0, 1.0e2];
+
+/// Upstream STATE squared-l2 regularization weights:
+/// velocity, acceleration, jerk, torque, energy.
+pub const STATE_CSPACE_L2_WEIGHTS: [f32; 5] = [1.0e3, 1.0e4, 5.0, 0.0, 1.0e4];
+
+/// Scale applied to the STATE l2 block.
+///
+/// The port evaluates physical spline derivatives at `knot_dt` with the same
+/// `max_dt` dense grid, while the upstream term is evaluated on action-space
+/// derivatives. At a 0.1 s knot the physical second difference is `1/knot_dt^2`
+/// larger, so the raw upstream l2 values (`1e4` on acceleration) outweigh the
+/// port's tool-pose (`10`) and terminal-target weights by orders of magnitude
+/// and move the optimum away from the goal. The bound weights keep their
+/// upstream values; only the regularization block is scaled so the port's
+/// existing pose/collision balance is preserved.
+pub const STATE_CSPACE_L2_SCALE: f32 = 1.0e-2;
+
+/// Upstream STATE activation distances, as a fraction of each bound range.
+pub const STATE_CSPACE_ACTIVATION: [f32; 5] = [0.01; 5];
 
 impl TrajOptConfig {
     /// Validate budgets, times, and the derived dense sample horizon.
@@ -371,6 +417,7 @@ impl Default for TrajOptConfig {
             max_dt: 0.05,
             cspace_weight: 1.0,
             cspace_target_weight: 1.0,
+            cspace_state: false,
             pose_weight: 10.0,
             collision_weight: 5.0,
             self_collision_weight: 1.0e4,
@@ -382,6 +429,24 @@ impl Default for TrajOptConfig {
             cost_tolerance: 1.0e-6,
         }
     }
+}
+
+/// One trajectory seed optimized by a multi-seed solve.
+///
+/// Reported in generation order: index `0` is the linear start-to-goal polygon,
+/// higher indices are the deterministic bulged variants. Only multi-seed solves
+/// expose these; a single-seed result keeps [`TrajOptResult::seeds`] `None` so
+/// its contract is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrajOptSeed {
+    /// Generation order of the seed.
+    pub index: usize,
+    /// Final weighted cost of the seed.
+    pub cost: f32,
+    /// Whether the seed ended outside both collision margins.
+    pub feasible: bool,
+    /// Accepted iterations of the seed.
+    pub iterations: usize,
 }
 
 /// Goal a result is judged against.
@@ -429,6 +494,7 @@ pub struct TrajOptResult {
     positions: Option<Tensor>,
     control_points: Option<Tensor>,
     time_opt_timing: Option<TimeOptTiming>,
+    seeds: Option<Vec<TrajOptSeed>>,
     failure: Option<NoSolutionFailure>,
     reason: Option<String>,
 }
@@ -469,6 +535,7 @@ impl TrajOptResult {
             positions: None,
             control_points: None,
             time_opt_timing: None,
+            seeds: None,
             reason: Some(failure.to_string()),
             failure: Some(failure),
         }
@@ -499,6 +566,7 @@ impl TrajOptResult {
             positions: None,
             control_points: None,
             time_opt_timing: None,
+            seeds: None,
             failure: None,
             reason: None,
         }
@@ -664,6 +732,14 @@ impl TrajOptResult {
         self.time_opt_timing.as_ref()
     }
 
+    /// Per-seed outcomes of a multi-seed solve, in generation order.
+    ///
+    /// `None` when [`TrajOptConfig::num_seeds`] is `1` (the single-seed
+    /// contract is unchanged) or when the result is a no-solution repair.
+    pub fn seeds(&self) -> Option<&[TrajOptSeed]> {
+        self.seeds.as_deref()
+    }
+
     /// Convert a successful, unpadded result into a joint state.
     ///
     /// # Errors
@@ -721,8 +797,14 @@ pub struct TrajOptScratch<'a> {
 struct OptimizerScratch {
     /// `[knot_count, dof]` control polygon.
     controls: Vec<f32>,
-    /// `[samples, dof]` dense joint cotangent.
-    joint_gradient: Vec<f32>,
+    /// `[samples, dof]` dense position cotangent.
+    position_gradient: Vec<f32>,
+    /// `[samples, dof]` dense velocity cotangent.
+    velocity_gradient: Vec<f32>,
+    /// `[samples, dof]` dense acceleration cotangent.
+    acceleration_gradient: Vec<f32>,
+    /// `[samples, dof]` dense jerk cotangent.
+    jerk_gradient: Vec<f32>,
     /// `[knot_count, dof]` control cotangent.
     control_gradient: Vec<f32>,
     /// `(knot_count - 2) * dof` interior iterate.
@@ -733,6 +815,8 @@ struct OptimizerScratch {
     lower: Vec<f32>,
     /// `(knot_count - 2) * dof` tiled upper joint limits.
     upper: Vec<f32>,
+    /// `[knot_count, dof]` polygon of the best seed so far.
+    best_controls: Vec<f32>,
 }
 
 struct TrajOptWorkspace {
@@ -745,11 +829,9 @@ struct TrajOptWorkspace {
     cspace: CostOutput,
     scene: CostOutput,
     pose: ToolPoseOutput,
-    cspace_defaults: PositionCSpaceWorkspace,
+    cspace_defaults: StateCSpaceWorkspace,
     target_position: Tensor,
-    terminal_state: Tensor,
-    target_output: CostOutput,
-    target_defaults: PositionCSpaceWorkspace,
+    state_dt: Vec<f32>,
     self_collision: CostOutput,
     link_frames: Vec<Frame>,
 }
@@ -758,8 +840,7 @@ struct TrajOptWorkspace {
 pub struct TrajOptSolver {
     kinematics: Kinematics,
     cfg: TrajOptConfig,
-    cspace: PositionCSpaceCost,
-    cspace_target: PositionCSpaceCost,
+    cspace: StateCSpaceCost,
     pose_cost: ToolPoseCost,
     scene_collision: SceneCollisionCost,
     self_collision: Option<SelfCollisionCost>,
@@ -813,29 +894,55 @@ impl TrajOptSolver {
             Bounds::symmetric("trajopt.jerk", &jerk)?,
             Bounds::symmetric("trajopt.effort", &effort)?,
         )?;
-        let cspace = PositionCSpaceCost::new(
-            CSpaceCostCfg::new(
-                CSpaceCostType::Position,
-                &[cfg.cspace_weight, 0.0],
-                &[0.02, 0.02],
-                joint_limits.clone(),
-            )?
-            .with_compute_effort(false),
-        )?;
-        // Terminal joint-target attraction. The bound weights are zero so this
-        // only contributes the target term, measured on the terminal dense
-        // sample alone: a joint goal must decide where a redundant arm ends,
-        // which the terminal tool pose alone cannot.
-        let cspace_target = PositionCSpaceCost::new(
-            CSpaceCostCfg::new(
-                CSpaceCostType::Position,
-                &[0.0, 0.0],
-                &[0.02, 0.02],
-                joint_limits,
-            )?
-            .with_cspace_target_weight(cfg.cspace_target_weight)
-            .with_compute_effort(false),
-        )?;
+        // Upstream STATE c-space cost: five bound components with the
+        // trajectory YAML's weights, activation, and l2 regularization, retimed
+        // weights enabled. The terminal joint target rides on the position row
+        // with a zero non-terminal factor, so it still acts on the terminal
+        // dense sample only. Below, the solver scales the bound weights by
+        // `cspace_weight` (default 1.0 leaves the upstream values) and leaves
+        // the effort/energy terms inactive because the dense pass has no torque.
+        let state_weights = if cfg.cspace_state {
+            STATE_CSPACE_WEIGHTS.map(|weight| weight * cfg.cspace_weight)
+        } else {
+            // Position-only compatibility mode: one active bound component and
+            // zero l2, which reproduces the previous position c-space cost and
+            // leaves the velocity/acceleration/jerk cotangents exactly zero.
+            [cfg.cspace_weight, 0.0, 0.0, 0.0, 0.0]
+        };
+        // The terminal target rides on the position row, so it is scaled by the
+        // same position-bound weight class; otherwise the upstream l2 terms
+        // (velocity 1e3·dt, acceleration 1e4·dt^2) drown it and a redundant arm
+        // stops at the wrong configuration. `cspace_target_weight` (default 1.0)
+        // is the multiplier on that position scale and zero disables it.
+        let target_weight = if cfg.cspace_state {
+            cfg.cspace_target_weight * STATE_CSPACE_WEIGHTS[0]
+        } else {
+            cfg.cspace_target_weight
+        };
+        let activation = if cfg.cspace_state {
+            STATE_CSPACE_ACTIVATION
+        } else {
+            [0.02; 5]
+        };
+        let mut cspace_cfg = CSpaceCostCfg::new(
+            CSpaceCostType::State,
+            &state_weights,
+            &activation,
+            joint_limits,
+        )?
+        .with_cspace_target_weight(target_weight)
+        .with_cspace_non_terminal_weight_factor(0.0)
+        .with_compute_effort(false);
+        cspace_cfg.squared_l2_regularization_weight = if cfg.cspace_state {
+            STATE_CSPACE_L2_WEIGHTS
+                .map(|weight| weight * STATE_CSPACE_L2_SCALE)
+                .to_vec()
+        } else {
+            vec![0.0; 5]
+        };
+        cspace_cfg.retime_weights = true;
+        cspace_cfg.retime_regularization_weights = true;
+        let cspace = StateCSpaceCost::new(cspace_cfg)?;
         let tool_frames = kinematics.tool_frames().to_vec();
         let pose_cost = ToolPoseCost::new(ToolPoseCostCfg::rigid(
             &[cfg.pose_weight, cfg.pose_weight],
@@ -921,12 +1028,16 @@ impl TrajOptSolver {
             .map_err(|error| TrajOptError::Trajectory(error.to_string()))?;
         let optimizer_scratch = OptimizerScratch {
             controls: vec![0.0; controls * dof],
-            joint_gradient: vec![0.0; samples * dof],
+            position_gradient: vec![0.0; samples * dof],
+            velocity_gradient: vec![0.0; samples * dof],
+            acceleration_gradient: vec![0.0; samples * dof],
+            jerk_gradient: vec![0.0; samples * dof],
             control_gradient: vec![0.0; controls * dof],
             parameters: vec![0.0; parameter_len],
             parameter_gradient: vec![0.0; parameter_len],
             lower: parameter_lower,
             upper: parameter_upper,
+            best_controls: vec![0.0; controls * dof],
         };
         let workspace = TrajOptWorkspace {
             buffer: JointStateBuffer::zeros(&[1, samples], dof, true)
@@ -940,14 +1051,22 @@ impl TrajOptSolver {
             spline,
             interpolation: InterpolationWorkspace::new(dof)
                 .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?,
-            cspace: CostOutput::zeros_position(&[1, samples, dof])?,
+            cspace: CostOutput::new(
+                Tensor::zeros(&[1, samples])?,
+                CostGradient {
+                    position: Some(Tensor::zeros(&[1, samples, dof])?),
+                    velocity: Some(Tensor::zeros(&[1, samples, dof])?),
+                    acceleration: Some(Tensor::zeros(&[1, samples, dof])?),
+                    jerk: Some(Tensor::zeros(&[1, samples, dof])?),
+                    torque: Some(Tensor::zeros(&[1, samples, dof])?),
+                    ..CostGradient::default()
+                },
+            ),
             scene: CostOutput::zeros(&[1, samples], &[1, samples, sphere_count, 4])?,
             pose: ToolPoseOutput::zeros(1, samples, kinematics.tool_frames().len())?,
-            cspace_defaults: PositionCSpaceWorkspace::new(1, samples, dof)?,
+            cspace_defaults: StateCSpaceWorkspace::new(1, samples, dof)?,
             target_position: Tensor::zeros(&[1, dof])?,
-            terminal_state: Tensor::zeros(&[1, 1, dof])?,
-            target_output: CostOutput::zeros_position(&[1, 1, dof])?,
-            target_defaults: PositionCSpaceWorkspace::new(1, 1, dof)?,
+            state_dt: vec![0.0],
             self_collision: CostOutput::zeros(&[1, samples], &[1, samples, sphere_count, 4])?,
             link_frames: link_frame_scratch(&kinematics),
         };
@@ -955,7 +1074,6 @@ impl TrajOptSolver {
             kinematics,
             cfg,
             cspace,
-            cspace_target,
             pose_cost,
             scene_collision,
             self_collision,
@@ -1000,6 +1118,14 @@ impl TrajOptSolver {
     /// Mutable access to the single owned IK solver.
     pub fn ik_mut(&mut self) -> &mut IkSolver {
         &mut self.ik
+    }
+
+    /// The owned c-space term.
+    ///
+    /// Its [`curobo_cost::CSpaceCostCfg`] is the one the objective evaluates, so
+    /// a caller can rebuild the same term to check the solver's cost split.
+    pub fn cspace_cost(&self) -> &StateCSpaceCost {
+        &self.cspace
     }
 
     /// The collision world currently shared with the motion planner.
@@ -1354,6 +1480,7 @@ impl TrajOptSolver {
             positions: Some(positions),
             control_points: Some(controls),
             time_opt_timing,
+            seeds: path.seeds,
             failure: None,
             reason: None,
         })
@@ -1487,6 +1614,7 @@ impl TrajOptSolver {
                 "start and goal must be one state in joint order",
             ));
         }
+        let num_seeds = self.cfg.num_seeds.max(1);
         // The optimizer state is taken out so the objective can borrow the
         // solver. Every return below either restores what was taken or leaves
         // the solver exactly as it was, so a failed request can never wedge a
@@ -1518,71 +1646,110 @@ impl TrajOptSolver {
                 ));
             }
         };
-        let mut iterations = 0usize;
-        let mut optimizer_error: Option<String> = None;
-        {
-            let OptimizerScratch {
-                controls,
-                joint_gradient,
-                control_gradient,
-                parameters,
-                lower,
-                upper,
-                ..
-            } = &mut scratch;
-            for step in 0..knot_count {
-                let alpha = step as f32 / (knot_count - 1) as f32;
-                for joint in 0..dof {
-                    controls[step * dof + joint] =
-                        start[joint] + alpha * (goal[joint] - start[joint]);
+        // Best seed so far: cost, feasibility, accepted iterations, seed index,
+        // and the optimizer failure that seed reported, if any.
+        let mut chosen: Option<(f32, bool, usize, usize, Option<String>)> = None;
+        let mut seeds = (num_seeds > 1).then(|| Vec::with_capacity(num_seeds));
+        for seed in 0..num_seeds {
+            {
+                fill_seed_controls(&mut scratch.controls, start, goal, knot_count, dof, seed);
+                for row in 0..knot_count - 2 {
+                    let source = (row + 1) * dof;
+                    scratch.parameters[row * dof..(row + 1) * dof]
+                        .copy_from_slice(&scratch.controls[source..source + dof]);
                 }
-            }
-            for row in 0..knot_count - 2 {
-                let source = (row + 1) * dof;
-                parameters[row * dof..(row + 1) * dof]
-                    .copy_from_slice(&controls[source..source + dof]);
-            }
-            for _ in 0..self.cfg.outer_iterations.max(1) {
-                let mut objective = SolverObjective {
-                    solver: self,
-                    goal: goal_pose,
-                    start,
-                    end: goal,
-                    target: goal,
-                    controls: &mut controls[..],
-                    joint_gradient: &mut joint_gradient[..],
-                    control_gradient: &mut control_gradient[..],
-                };
-                match optimizer.minimize_with_workspace(
-                    &mut objective,
-                    &mut parameters[..],
-                    &lower[..],
-                    &upper[..],
-                    &mut workspace,
-                ) {
-                    Ok(outcome) => {
-                        iterations += outcome.iterations;
-                        if outcome.converged || outcome.iterations == 0 {
+                let mut seed_iterations = 0usize;
+                let mut seed_error: Option<String> = None;
+                for _ in 0..self.cfg.outer_iterations.max(1) {
+                    let mut objective = SolverObjective {
+                        solver: self,
+                        goal: goal_pose,
+                        start,
+                        end: goal,
+                        target: goal,
+                        controls: &mut scratch.controls,
+                        position_gradient: &mut scratch.position_gradient,
+                        velocity_gradient: &mut scratch.velocity_gradient,
+                        acceleration_gradient: &mut scratch.acceleration_gradient,
+                        jerk_gradient: &mut scratch.jerk_gradient,
+                        control_gradient: &mut scratch.control_gradient,
+                    };
+                    match optimizer.minimize_with_workspace(
+                        &mut objective,
+                        &mut scratch.parameters,
+                        &scratch.lower,
+                        &scratch.upper,
+                        &mut workspace,
+                    ) {
+                        Ok(outcome) => {
+                            seed_iterations += outcome.iterations;
+                            if outcome.converged || outcome.iterations == 0 {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            seed_error = Some(error.to_string());
                             break;
                         }
                     }
+                }
+                for row in 0..knot_count - 2 {
+                    let target = (row + 1) * dof;
+                    scratch.controls[target..target + dof]
+                        .copy_from_slice(&scratch.parameters[row * dof..(row + 1) * dof]);
+                }
+                // Report the seed's evaluated cost even when its optimizer
+                // failed: the value is still a diagnostic, the error ranks it
+                // as the chosen seed only when nothing better exists.
+                let evaluated = self.evaluate_objective(
+                    &scratch.controls,
+                    goal_pose,
+                    goal,
+                    &mut scratch.position_gradient,
+                    &mut scratch.velocity_gradient,
+                    &mut scratch.acceleration_gradient,
+                    &mut scratch.jerk_gradient,
+                    &mut scratch.control_gradient,
+                    &mut scratch.parameter_gradient,
+                );
+                let value = match evaluated {
+                    Ok(value) => value,
                     Err(error) => {
-                        optimizer_error = Some(error.to_string());
-                        break;
+                        self.optimizer = Some(optimizer);
+                        self.optimizer_workspace = Some(workspace);
+                        self.optimizer_scratch = Some(scratch);
+                        return Err(error);
                     }
+                };
+                let feasible = value.feasible;
+                let better = chosen.as_ref().is_none_or(|(cost, best, ..)| {
+                    (feasible && !*best) || (feasible == *best && value.cost < *cost)
+                });
+                if better {
+                    chosen = Some((value.cost, feasible, seed_iterations, seed, seed_error));
+                    scratch.best_controls.copy_from_slice(&scratch.controls);
+                }
+                if let Some(summaries) = seeds.as_mut() {
+                    summaries.push(TrajOptSeed {
+                        index: seed,
+                        cost: value.cost,
+                        feasible,
+                        iterations: seed_iterations,
+                    });
                 }
             }
-            for row in 0..knot_count - 2 {
-                let target = (row + 1) * dof;
-                controls[target..target + dof]
-                    .copy_from_slice(&parameters[row * dof..(row + 1) * dof]);
-            }
         }
+        let (_, _, iterations, _, optimizer_error) =
+            chosen.ok_or(TrajOptError::InvalidInput("no trajectory seed ran"))?;
+        scratch.controls.copy_from_slice(&scratch.best_controls);
         let value = self.evaluate_objective(
             &scratch.controls,
             goal_pose,
             goal,
-            &mut scratch.joint_gradient,
+            &mut scratch.position_gradient,
+            &mut scratch.velocity_gradient,
+            &mut scratch.acceleration_gradient,
+            &mut scratch.jerk_gradient,
             &mut scratch.control_gradient,
             &mut scratch.parameter_gradient,
         );
@@ -1594,6 +1761,7 @@ impl TrajOptSolver {
             value,
             iterations,
             optimizer_error,
+            seeds,
         })
     }
 
@@ -1894,6 +2062,20 @@ impl TrajOptSolver {
         Ok((positions, samples, dt, duration))
     }
 
+    /// Dense position/velocity/acceleration/jerk buffer of one polygon.
+    fn dense_state_buffer(&self, controls: &Tensor) -> Result<JointStateBuffer, TrajOptError> {
+        let plan = self.plan_for(controls, self.cfg.max_dt)?;
+        let mut buffer = plan
+            .allocate()
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let mut workspace = InterpolationWorkspace::new(plan.dof())
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        let spline = self.spline(controls, self.cfg.knot_dt)?;
+        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
+            .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
+        Ok(buffer)
+    }
+
     fn dense_positions(&self, controls: &Tensor) -> Result<Tensor, TrajOptError> {
         let plan = self.plan_for(controls, self.cfg.max_dt)?;
         let mut buffer = plan
@@ -1913,26 +2095,35 @@ impl TrajOptSolver {
 
     fn path_cost(
         &mut self,
-        positions: &Tensor,
+        buffer: &JointStateBuffer,
         goal: Option<&GoalToolPose>,
         target: Option<&[f32]>,
     ) -> Result<PathMetrics, TrajOptError> {
-        let shape = positions.shape();
+        let shape = buffer.position().shape();
         let (_batch, samples, dof) = (shape[0], shape[1], shape[2]);
-        let cspace = self.cspace.forward(&PositionCSpaceInputs::new(positions))?;
-        let mut cspace_cost = cspace.value.data().iter().copied().sum::<f32>();
-        if let Some(target) = target {
-            let terminal_start = (samples - 1) * dof;
-            let terminal = Tensor::new(&[1, 1, dof], positions.data()[terminal_start..].to_vec())?;
-            let target_row = Tensor::new(&[1, dof], target.to_vec())?;
-            let output = self
-                .cspace_target
-                .forward(&PositionCSpaceInputs::new(&terminal).with_target(&target_row, &[0]))?;
-            cspace_cost += output.value.data()[0];
+        let dt = buffer
+            .dt()
+            .and_then(|tensor| tensor.data().first().copied())
+            .unwrap_or(0.0);
+        let state_dt = [dt];
+        let target_row = target.map(|values| {
+            Tensor::new(&[1, dof], values.to_vec()).expect("the target row layout is valid")
+        });
+        let mut inputs = StateCSpaceInputs::new(
+            buffer.position(),
+            buffer.velocity(),
+            buffer.acceleration(),
+            buffer.jerk(),
+            &state_dt,
+        );
+        if let Some(row) = target_row.as_ref() {
+            inputs = inputs.with_target(row, &[0]);
         }
+        let cspace = self.cspace.forward(&inputs)?;
+        let cspace_cost = cspace.value.data().iter().copied().sum::<f32>();
         let needs_state = goal.is_some() || self.scene.is_some() || self.self_collision.is_some();
         let state = if needs_state {
-            let joint_state = JointState::from_position(positions.clone(), None)
+            let joint_state = JointState::from_position(buffer.position().clone(), None)
                 .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))?;
             let state = self
                 .kinematics
@@ -1997,24 +2188,29 @@ impl TrajOptSolver {
     ///
     /// This is the analytic companion of [`Self::path_cost`]: it rebuilds the
     /// same spline, samples it on the same `max_dt` grid with the same
-    /// `SplineTrajectory` path, evaluates the same c-space, scene-collision,
-    /// and tool-pose terms in the same order, and then back-propagates every
-    /// per-sample joint cotangent through the cubic position basis to the
-    /// control polygon. `control_gradient` is `[knot_count, dof]` flattened
-    /// and `parameter_gradient` holds the interior rows only, in the same
-    /// layout [`crate::TrajectoryObjective`] exposes.
+    /// `SplineTrajectory` path, evaluates the same STATE c-space,
+    /// scene-collision, self-collision, and tool-pose terms in the same order,
+    /// and then back-propagates every per-sample cotangent through the cubic
+    /// basis rows to the control polygon. Position, velocity, acceleration, and
+    /// jerk rows all contribute; the retimed schedule is applied after the
+    /// solve, so the cotangents here use the uniform `knot_dt` of the spline
+    /// this objective samples.
     ///
     /// # Errors
     ///
     /// Returns a typed error for a control layout that does not match the
     /// solver, a scratch buffer that is too small, or a rejected cost or
     /// kinematics evaluation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_objective(
         &mut self,
         controls: &[f32],
         goal: &GoalToolPose,
         target: &[f32],
-        joint_gradient: &mut [f32],
+        position_gradient: &mut [f32],
+        velocity_gradient: &mut [f32],
+        acceleration_gradient: &mut [f32],
+        jerk_gradient: &mut [f32],
         control_gradient: &mut [f32],
         parameter_gradient: &mut [f32],
     ) -> Result<TrajectoryObjectiveValue, TrajOptError> {
@@ -2047,6 +2243,11 @@ impl TrajOptSolver {
                 "the parameter gradient must hold the interior control rows",
             ));
         }
+        if target.len() != dof {
+            return Err(TrajOptError::InvalidInput(
+                "the c-space target must be one state in joint order",
+            ));
+        }
         {
             let points = self.workspace.spline.control_points_mut();
             points.resize(&[1, knot_count, dof], 0.0)?;
@@ -2056,17 +2257,26 @@ impl TrajOptSolver {
         let sample_len = samples.checked_mul(dof).ok_or(TrajOptError::InvalidConfig(
             "the sample layout overflows usize",
         ))?;
-        if joint_gradient.len() < sample_len {
-            return Err(TrajOptError::InvalidInput(
-                "the joint gradient scratch is too small for the dense horizon",
-            ));
+        for (what, buffer) in [
+            ("position", &*position_gradient),
+            ("velocity", &*velocity_gradient),
+            ("acceleration", &*acceleration_gradient),
+            ("jerk", &*jerk_gradient),
+        ] {
+            if buffer.len() < sample_len {
+                return Err(TrajOptError::InvalidInput(match what {
+                    "position" => "the position gradient scratch is too small",
+                    "velocity" => "the velocity gradient scratch is too small",
+                    "acceleration" => "the acceleration gradient scratch is too small",
+                    _ => "the jerk gradient scratch is too small",
+                }));
+            }
         }
 
         let TrajOptSolver {
             cfg,
             kinematics,
             cspace: cspace_cost,
-            cspace_target: cspace_target_cost,
             pose_cost,
             scene_collision,
             self_collision: self_collision_term,
@@ -2086,34 +2296,37 @@ impl TrajOptSolver {
             pose,
             cspace_defaults,
             target_position,
-            terminal_state,
-            target_output,
-            target_defaults,
+            state_dt,
             self_collision: self_output,
             link_frames,
             ..
         } = workspace;
         let samples = buffer.position().shape()[1];
         let sample_len = samples * dof;
-        let joint = &mut joint_gradient[..sample_len];
+        let position = &mut position_gradient[..sample_len];
+        let velocity = &mut velocity_gradient[..sample_len];
+        let acceleration = &mut acceleration_gradient[..sample_len];
+        let jerk = &mut jerk_gradient[..sample_len];
 
         cspace_output.value.resize(&[1, samples], 0.0)?;
-        cspace_output
-            .gradient
-            .position
-            .as_mut()
-            .ok_or(TrajOptError::InvalidInput(
-                "the c-space output has no position gradient",
-            ))?
-            .resize(&[1, samples, dof], 0.0)?;
-        cspace_output
-            .gradient
-            .torque
-            .as_mut()
-            .ok_or(TrajOptError::InvalidInput(
-                "the c-space output has no torque gradient",
-            ))?
-            .resize(&[1, samples, dof], 0.0)?;
+        for (what, gradient) in [
+            ("position", &mut cspace_output.gradient.position),
+            ("velocity", &mut cspace_output.gradient.velocity),
+            ("acceleration", &mut cspace_output.gradient.acceleration),
+            ("jerk", &mut cspace_output.gradient.jerk),
+            ("torque", &mut cspace_output.gradient.torque),
+        ] {
+            gradient
+                .as_mut()
+                .ok_or(TrajOptError::InvalidInput(match what {
+                    "position" => "the c-space output has no position gradient",
+                    "velocity" => "the c-space output has no velocity gradient",
+                    "acceleration" => "the c-space output has no acceleration gradient",
+                    "jerk" => "the c-space output has no jerk gradient",
+                    _ => "the c-space output has no torque gradient",
+                }))?
+                .resize(&[1, samples, dof], 0.0)?;
+        }
         cspace_defaults.resize(1, samples, dof)?;
         dense_state.position_mut().resize(&[1, samples, dof], 0.0)?;
         dense_state
@@ -2124,13 +2337,26 @@ impl TrajOptSolver {
         kinematics
             .forward_into(fk_state, fk_workspace, dense_state)
             .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
+        let dt = buffer
+            .dt()
+            .and_then(|tensor| tensor.data().first().copied())
+            .unwrap_or(0.0);
+        state_dt[0] = dt;
+        target_position.data_mut().copy_from_slice(target);
         cspace_cost.forward_into(
             cspace_output,
-            &PositionCSpaceInputs::new(buffer.position()),
+            &StateCSpaceInputs::new(
+                buffer.position(),
+                buffer.velocity(),
+                buffer.acceleration(),
+                buffer.jerk(),
+                state_dt,
+            )
+            .with_target(target_position, &[0]),
             cspace_defaults,
         )?;
-        let mut cspace_cost = cspace_output.value.data().iter().copied().sum::<f32>();
-        joint.copy_from_slice(
+        let cspace_cost = cspace_output.value.data().iter().copied().sum::<f32>();
+        position.copy_from_slice(
             cspace_output
                 .gradient
                 .position
@@ -2140,45 +2366,36 @@ impl TrajOptSolver {
                 ))?
                 .data(),
         );
-
-        // Terminal joint-target attraction, on the last dense sample only.
-        if target.len() != dof {
-            return Err(TrajOptError::InvalidInput(
-                "the c-space target must be one state in joint order",
-            ));
-        }
-        let terminal_start = (samples - 1) * dof;
-        target_position.data_mut().copy_from_slice(target);
-        terminal_state
-            .data_mut()
-            .copy_from_slice(&buffer.position().data()[terminal_start..sample_len]);
-        target_output.value.resize(&[1, 1], 0.0)?;
-        target_output
-            .gradient
-            .position
-            .as_mut()
-            .ok_or(TrajOptError::InvalidInput(
-                "the target c-space output has no position gradient",
-            ))?
-            .resize(&[1, 1, dof], 0.0)?;
-        cspace_target_cost.forward_into(
-            target_output,
-            &PositionCSpaceInputs::new(terminal_state).with_target(target_position, &[0]),
-            target_defaults,
-        )?;
-        cspace_cost += target_output.value.data()[0];
-        for (slot, cotangent) in joint[terminal_start..sample_len].iter_mut().zip(
-            target_output
+        velocity.copy_from_slice(
+            cspace_output
                 .gradient
-                .position
+                .velocity
                 .as_ref()
                 .ok_or(TrajOptError::InvalidInput(
-                    "the target c-space output has no position gradient",
+                    "the c-space output has no velocity gradient",
                 ))?
                 .data(),
-        ) {
-            *slot += *cotangent;
-        }
+        );
+        acceleration.copy_from_slice(
+            cspace_output
+                .gradient
+                .acceleration
+                .as_ref()
+                .ok_or(TrajOptError::InvalidInput(
+                    "the c-space output has no acceleration gradient",
+                ))?
+                .data(),
+        );
+        jerk.copy_from_slice(
+            cspace_output
+                .gradient
+                .jerk
+                .as_ref()
+                .ok_or(TrajOptError::InvalidInput(
+                    "the c-space output has no jerk gradient",
+                ))?
+                .data(),
+        );
 
         let mut collision_cost = 0.0f32;
         if let Some(world) = world.as_deref() {
@@ -2209,7 +2426,7 @@ impl TrajOptSolver {
                     .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
                 let span = sample * spheres * 4..(sample + 1) * spheres * 4;
                 chain_spheres(
-                    &mut joint[sample * dof..(sample + 1) * dof],
+                    &mut position[sample * dof..(sample + 1) * dof],
                     &points[span.clone()],
                     &cotangent[span],
                     link_frames,
@@ -2250,7 +2467,7 @@ impl TrajOptSolver {
                         .map_err(|error| TrajOptError::Kinematics(format!("{error:?}")))?;
                     let span = sample * spheres * 4..(sample + 1) * spheres * 4;
                     chain_spheres(
-                        &mut joint[sample * dof..(sample + 1) * dof],
+                        &mut position[sample * dof..(sample + 1) * dof],
                         &points[span.clone()],
                         &cotangent[span],
                         link_frames,
@@ -2326,7 +2543,7 @@ impl TrajOptSolver {
                             * position_cotangent[index * 3 + axis];
                         value += jacobians[base + (3 + axis) * dof + joint_index] * angular[axis];
                     }
-                    joint[sample * dof + joint_index] += value;
+                    position[sample * dof + joint_index] += value;
                 }
             }
         }
@@ -2349,7 +2566,12 @@ impl TrajOptSolver {
             .copied()
             .fold(0.0f32, f32::max);
         let total = cspace_cost + collision_cost + self_collision_cost + pose_cost_total;
-        if !total.is_finite() || joint.iter().any(|value| !value.is_finite()) {
+        if !total.is_finite()
+            || position.iter().any(|value| !value.is_finite())
+            || velocity.iter().any(|value| !value.is_finite())
+            || acceleration.iter().any(|value| !value.is_finite())
+            || jerk.iter().any(|value| !value.is_finite())
+        {
             return Err(TrajOptError::InvalidInput(
                 "the trajectory objective produced a non-finite value",
             ));
@@ -2361,7 +2583,17 @@ impl TrajOptSolver {
                 "the dense plan and the objective horizon disagree".to_owned(),
             ));
         }
-        accumulate_control_gradient(&plan, knot_count, dof, joint, control_gradient);
+        accumulate_control_gradient(
+            &plan,
+            knot_count,
+            dof,
+            cfg.knot_dt,
+            position,
+            velocity,
+            acceleration,
+            jerk,
+            control_gradient,
+        );
         for row in 1..knot_count - 1 {
             let source = row * dof;
             let target = (row - 1) * dof;
@@ -2406,8 +2638,8 @@ impl TrajOptSolver {
         let start_values = self.joint_vector(start, "start")?;
         let seed_values = self.joint_vector(seed, "goal")?;
         let controls = self.linear_controls(&start_values, &seed_values);
-        let positions = self.dense_positions(&controls)?;
-        let metrics = self.path_cost(&positions, Some(goal), Some(target))?;
+        let buffer = self.dense_state_buffer(&controls)?;
+        let metrics = self.path_cost(&buffer, Some(goal), Some(target))?;
         let plan = self.plan_for(&controls, self.cfg.max_dt)?;
         let duration =
             (plan.samples().saturating_sub(1)) as f32 * plan.dt().unwrap_or(self.cfg.knot_dt);
@@ -2428,10 +2660,48 @@ impl TrajOptSolver {
 struct OptimizedPath {
     /// Cost and per-term breakdown at the final iterate.
     value: TrajectoryObjectiveValue,
-    /// Accepted iterations.
+    /// Accepted iterations of the returned seed.
     iterations: usize,
-    /// The optimizer's own failure text, when it stopped instead of iterating.
+    /// The returned seed's optimizer failure text, when it stopped.
     optimizer_error: Option<String>,
+    /// Per-seed outcomes when more than one seed ran.
+    seeds: Option<Vec<TrajOptSeed>>,
+}
+
+/// Write one seed's control polygon.
+///
+/// Seed `0` is the linear start-to-goal polygon. Seed `s > 0` adds a closed-form
+/// parabolic bulge to the interior rows: amplitude `0.25 * ceil(s / 2)` of the
+/// start-to-goal delta, positive for odd `s` and negative for even `s`, weighted
+/// by `4 t (1 - t)` over the knot row's normalized progress `t`. There is no
+/// RNG, so the same request always generates the same polygons; the first and
+/// last control rows stay pinned.
+fn fill_seed_controls(
+    controls: &mut [f32],
+    start: &[f32],
+    goal: &[f32],
+    knot_count: usize,
+    dof: usize,
+    seed: usize,
+) {
+    for step in 0..knot_count {
+        let alpha = step as f32 / (knot_count - 1) as f32;
+        for joint in 0..dof {
+            controls[step * dof + joint] = start[joint] + alpha * (goal[joint] - start[joint]);
+        }
+    }
+    if seed == 0 {
+        return;
+    }
+    let sign = if seed % 2 == 1 { 1.0f32 } else { -1.0 };
+    let amplitude = 0.25 * (seed.div_ceil(2) as f32);
+    for row in 1..knot_count - 1 {
+        let progress = row as f32 / (knot_count - 1) as f32;
+        let bump = 4.0 * progress * (1.0 - progress);
+        for joint in 0..dof {
+            controls[row * dof + joint] += sign * amplitude * bump * (goal[joint] - start[joint]);
+        }
+    }
 }
 
 fn link_frame_scratch(kinematics: &Kinematics) -> Vec<Frame> {

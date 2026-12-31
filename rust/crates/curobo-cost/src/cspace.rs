@@ -14,7 +14,7 @@ use crate::base::{BaseCostCfg, CostGradient, CostOutput, CostTerm, validate_nonn
 use crate::bound_cost::{accumulate_bound, accumulate_energy, accumulate_squared, shrink};
 use crate::error::CostError;
 use crate::joint_limits::JointLimits;
-use crate::tensor_util::{check_indices, check_shape, from_vec, require_finite, zeros};
+use crate::tensor_util::{check_indices, check_shape, from_vec, require_finite};
 
 /// Which joint-space terms a [`CSpaceCostCfg`] evaluates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +722,42 @@ impl StateCSpaceCost {
     /// Returns [`CostError::Shape`], [`CostError::NonFinite`], or
     /// [`CostError::Invalid`] for a malformed, non-finite, or out-of-range input.
     pub fn forward(&self, inputs: &StateCSpaceInputs<'_>) -> Result<CostOutput, CostError> {
+        let shape = inputs.position.shape();
+        let (batch, horizon) = (shape[0], shape[1]);
+        let dof = self.cfg.joint_limits.dof();
+        let workspace = StateCSpaceWorkspace::new(batch, horizon, dof)?;
+        let mut output = CostOutput::new(
+            Tensor::zeros(&[batch, horizon])?,
+            CostGradient {
+                position: Some(Tensor::zeros(&[batch, horizon, dof])?),
+                velocity: Some(Tensor::zeros(&[batch, horizon, dof])?),
+                acceleration: Some(Tensor::zeros(&[batch, horizon, dof])?),
+                jerk: Some(Tensor::zeros(&[batch, horizon, dof])?),
+                torque: Some(Tensor::zeros(&[batch, horizon, dof])?),
+                ..CostGradient::default()
+            },
+        );
+        self.forward_into(&mut output, inputs, &workspace)?;
+        Ok(output)
+    }
+
+    /// Evaluate into a preallocated output with reusable default arguments.
+    ///
+    /// The output must hold a `[batch, horizon]` value and five
+    /// `[batch, horizon, dof]` gradients (position, velocity, acceleration,
+    /// jerk, torque). Nothing is allocated when the shapes match.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StateCSpaceCost::forward`] input failures plus
+    /// [`CostError::Shape`] for an output or workspace that does not describe
+    /// this grid.
+    pub fn forward_into(
+        &self,
+        output: &mut CostOutput,
+        inputs: &StateCSpaceInputs<'_>,
+        workspace: &StateCSpaceWorkspace,
+    ) -> Result<(), CostError> {
         let cfg = &self.cfg;
         let shape = inputs.position.shape();
         let dof = cfg.joint_limits.dof();
@@ -742,8 +778,8 @@ impl StateCSpaceCost {
             check_shape(what, tensor, shape)?;
             require_finite(what, tensor)?;
         }
-        let zero_torque = zeros(shape)?;
-        let torque = inputs.joint_torque.unwrap_or(&zero_torque);
+        let zero_torque = &workspace.zero_torque;
+        let torque = inputs.joint_torque.unwrap_or(zero_torque);
         check_shape("cspace joint_torque", torque, shape)?;
         require_finite("cspace joint_torque", torque)?;
 
@@ -760,8 +796,8 @@ impl StateCSpaceCost {
             });
         }
 
-        let zero_target = zeros(&[1, dof])?;
-        let target = inputs.target_position.unwrap_or(&zero_target);
+        let zero_target = &workspace.zero_target;
+        let target = inputs.target_position.unwrap_or(zero_target);
         if target.shape().len() != 2 || target.shape()[1] != dof {
             return Err(CostError::Shape {
                 what: "cspace target_position",
@@ -770,18 +806,72 @@ impl StateCSpaceCost {
             });
         }
         require_finite("cspace target_position", target)?;
-        let zero_indices = vec![0usize; batch];
-        let idxs_target = inputs.idxs_target.unwrap_or(&zero_indices);
+        let zero_indices = &workspace.zero_indices;
+        let idxs_target = inputs.idxs_target.unwrap_or(zero_indices);
         check_indices("cspace idxs_target", idxs_target, batch, target.shape()[0])?;
+
+        let gradient_shape = [batch, horizon, dof];
+        if output.value.shape() != [batch, horizon]
+            || [
+                &output.gradient.position,
+                &output.gradient.velocity,
+                &output.gradient.acceleration,
+                &output.gradient.jerk,
+                &output.gradient.torque,
+            ]
+            .into_iter()
+            .any(|gradient| {
+                gradient
+                    .as_ref()
+                    .is_none_or(|value| value.shape() != gradient_shape)
+            })
+        {
+            return Err(CostError::Shape {
+                what: "cspace output",
+                expected: gradient_shape.to_vec(),
+                found: output.value.shape().to_vec(),
+            });
+        }
+        let value = output.value.data_mut();
+        value.fill(0.0);
+        let gradient_position = output
+            .gradient
+            .position
+            .as_mut()
+            .expect("the output shape check installed a position gradient")
+            .data_mut();
+        let gradient_velocity = output
+            .gradient
+            .velocity
+            .as_mut()
+            .expect("the output shape check installed a velocity gradient")
+            .data_mut();
+        let gradient_acceleration = output
+            .gradient
+            .acceleration
+            .as_mut()
+            .expect("the output shape check installed an acceleration gradient")
+            .data_mut();
+        let gradient_jerk = output
+            .gradient
+            .jerk
+            .as_mut()
+            .expect("the output shape check installed a jerk gradient")
+            .data_mut();
+        let gradient_torque = output
+            .gradient
+            .torque
+            .as_mut()
+            .expect("the output shape check installed a torque gradient")
+            .data_mut();
+        gradient_position.fill(0.0);
+        gradient_velocity.fill(0.0);
+        gradient_acceleration.fill(0.0);
+        gradient_jerk.fill(0.0);
+        gradient_torque.fill(0.0);
 
         let limits = &cfg.joint_limits;
         let activation = &cfg.activation_distance;
-        let mut value = vec![0.0f32; batch * horizon];
-        let mut gradient_position = vec![0.0f32; shape[0] * shape[1] * dof];
-        let mut gradient_velocity = vec![0.0f32; shape[0] * shape[1] * dof];
-        let mut gradient_acceleration = vec![0.0f32; shape[0] * shape[1] * dof];
-        let mut gradient_jerk = vec![0.0f32; shape[0] * shape[1] * dof];
-        let mut gradient_torque = vec![0.0f32; shape[0] * shape[1] * dof];
 
         for b in 0..batch {
             let dt = inputs.state_dt[b];
@@ -960,17 +1050,44 @@ impl StateCSpaceCost {
             }
         }
 
-        Ok(CostOutput::new(
-            from_vec(&[batch, horizon], value)?,
-            CostGradient {
-                position: Some(from_vec(shape, gradient_position)?),
-                velocity: Some(from_vec(shape, gradient_velocity)?),
-                acceleration: Some(from_vec(shape, gradient_acceleration)?),
-                jerk: Some(from_vec(shape, gradient_jerk)?),
-                torque: Some(from_vec(shape, gradient_torque)?),
-                ..CostGradient::default()
-            },
-        ))
+        Ok(())
+    }
+}
+
+/// Reusable default arguments of one state c-space evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateCSpaceWorkspace {
+    zero_torque: Tensor,
+    zero_target: Tensor,
+    zero_indices: Vec<usize>,
+}
+
+impl StateCSpaceWorkspace {
+    /// Allocate the default inputs for `[batch, horizon, dof]` states.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tensor allocation failures.
+    pub fn new(batch: usize, horizon: usize, dof: usize) -> Result<Self, CostError> {
+        Ok(Self {
+            zero_torque: Tensor::zeros(&[batch, horizon, dof])?,
+            zero_target: Tensor::zeros(&[1, dof])?,
+            zero_indices: vec![0; batch],
+        })
+    }
+
+    /// Resize the reusable defaults, keeping their allocated capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tensor resize failures.
+    pub fn resize(&mut self, batch: usize, horizon: usize, dof: usize) -> Result<(), CostError> {
+        self.zero_torque.resize(&[batch, horizon, dof], 0.0)?;
+        self.zero_target.resize(&[1, dof], 0.0)?;
+        if self.zero_indices.len() != batch {
+            self.zero_indices.resize(batch, 0);
+        }
+        Ok(())
     }
 }
 

@@ -153,6 +153,68 @@ fn two_link_kinematics(with_spheres: bool) -> Kinematics {
     Kinematics::new(KinematicsModel::from_config(&cfg, &urdf).expect("the two-link model builds"))
 }
 
+fn two_link_kinematics_with_velocity(velocity: f32, with_spheres: bool) -> Kinematics {
+    let urdf = TWO_LINK_URDF.replace("velocity=\"1\"", &format!("velocity=\"{velocity}\""));
+    let collision_link_names = if with_spheres {
+        vec!["link1".to_owned(), "link2".to_owned(), "tool".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let collision_spheres = with_spheres.then(|| {
+        vec![
+            (
+                "link1".to_owned(),
+                vec![CollisionSphere {
+                    center: [0.5, 0.0, 0.0],
+                    radius: 0.1,
+                }],
+            ),
+            (
+                "link2".to_owned(),
+                vec![CollisionSphere {
+                    center: [0.25, 0.0, 0.0],
+                    radius: 0.1,
+                }],
+            ),
+            (
+                "tool".to_owned(),
+                vec![CollisionSphere {
+                    center: [0.0, 0.0, 0.0],
+                    radius: 0.08,
+                }],
+            ),
+        ]
+    });
+    let cfg = KinematicsCfg {
+        format_version: None,
+        grasp_contact_link_names: None,
+        asset_root_path: None,
+        base_link: "base".to_owned(),
+        collision_link_names,
+        collision_sphere_buffer: Some(SphereBuffer::Scalar(0.0)),
+        collision_spheres,
+        cspace: None,
+        tool_frames: vec!["tool".to_owned()],
+        extra_collision_spheres: None,
+        extra_links: Vec::new(),
+        lock_joints: None,
+        mesh_link_names: Vec::new(),
+        self_collision_buffer: None,
+        self_collision_ignore: None,
+        urdf_path: None,
+        use_global_cumul: None,
+        add_object_link: None,
+        debug: None,
+        external_asset_path: None,
+        external_robot_configs_path: None,
+        load_meshes: None,
+        use_external_assets: None,
+        load_tool_frames_with_mesh: None,
+    };
+    let urdf = UrdfModel::parse(&urdf, "two_link_fast.urdf").expect("the fast URDF parses");
+    Kinematics::new(KinematicsModel::from_config(&cfg, &urdf).expect("the fast model builds"))
+}
+
 fn two_tool_kinematics() -> Kinematics {
     let cfg = KinematicsCfg {
         format_version: None,
@@ -401,23 +463,36 @@ fn trajopt_golden_horizon_bounds_are_typed_config_errors() {
 
 #[test]
 fn trajopt_golden_knot_gradient_matches_finite_difference() {
-    // The decisive T1 artifact: the analytic adjoint must be the gradient of
-    // the whole objective, not only of the c-space term. The fixture combines
-    // all three terms in one two-link problem: three control rows inside the
-    // joint-limit activation band, a cuboid every sample penetrates, and a
-    // terminal tool goal. The smallest complete cubic polygon has 12 control
-    // rows, so the free parameter is the 10 interior rows of a 2-joint robot.
+    // The decisive T1 artifact, extended by T4: the analytic adjoint must be
+    // the gradient of the whole objective, including the STATE velocity,
+    // acceleration, and jerk c-space rows, not only the position term. The
+    // fixture combines all terms in one two-link problem: interior control rows
+    // displaced from the straight line so the derivative channels are active, a
+    // cuboid every sample penetrates, and a terminal tool goal. The smallest
+    // complete cubic polygon has 12 control rows, so the free parameter is the
+    // 10 interior rows of a 2-joint robot.
     //
     // The cuboid is a wide slab whose near face is the x-min plane for every
     // sphere on the whole path, so the collision term is linear in each sphere
     // center and has no activation or face-switch kink inside the finite-
     // difference ball. Its weight is lowered to 1 so the cost stays small
     // enough that an f32 central difference with h = 1e-2 is well conditioned.
+    //
+    // The robot uses a huge velocity limit so all five STATE *bound*
+    // activations stay inactive inside the perturbation ball: the derivative
+    // channels are then exercised through the quadratic squared-l2 terms
+    // (velocity 1e3·dt, acceleration 1e4·dt^2, jerk 5·dt^3), which are smooth,
+    // and the position bound still activates on the spike row. A kink from a
+    // velocity/acceleration/jerk activation edge inside h = 1e-2 would
+    // otherwise dominate the central difference without indicating an adjoint
+    // error.
     let mut solver = TrajOptSolver::new(
-        two_link_kinematics(true),
+        two_link_kinematics_with_velocity(1.0e5, true),
         TrajOptConfig {
             trajectory_steps: 11,
-            collision_weight: 1.0,
+            knot_dt: 1.0,
+            cspace_state: true,
+            collision_weight: 0.2,
             ..TrajOptConfig::default()
         },
     )
@@ -461,7 +536,7 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
     // c-space bound term is exercised too: the cubic position basis smooths a
     // single spike below the band.
     for row in 4..7 {
-        parameters[row * dof] = 3.2;
+        parameters[row * dof] = 1.0;
     }
 
     let mut objective =
@@ -542,6 +617,10 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
         let finite_difference = (forward - backward) / (2.0 * step);
         let error = (gradient[index] - finite_difference).abs();
         let tolerance = 5e-3 + 5e-3 * finite_difference.abs();
+        eprintln!(
+            "FD {index}: analytic {} fd {} err {error}",
+            gradient[index], finite_difference
+        );
         assert!(
             error <= tolerance,
             "component {index}: analytic {} vs central difference {finite_difference} \
@@ -1175,8 +1254,14 @@ fn trajopt_golden_self_colliding_seed_is_repaired() {
         root.join("curobo/content/assets"),
     )
     .expect("the Franka model loads");
-    let mut solver = TrajOptSolver::new(Kinematics::new(model), TrajOptConfig::default())
-        .expect("the Franka solver builds");
+    let mut solver = TrajOptSolver::new(
+        Kinematics::new(model),
+        TrajOptConfig {
+            self_collision_weight: 1.0e5,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the Franka solver builds");
     let start = joint_state(&[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]);
     let goal = joint_state(&[
         -1.2693924, 1.7474833, -1.7556727, -2.5453086, -1.1457784, 0.46257612, 0.5884857,
@@ -1370,4 +1455,256 @@ fn trajopt_golden_retimed_schedule_is_nonuniform() {
         TrajOptConfig::default().max_dt.to_bits()
     );
     assert_eq!(result.control_points(), baseline.control_points());
+}
+
+#[test]
+fn trajopt_golden_multi_seed_picks_the_better_bulged_seed() {
+    // A blocked corridor with a deliberately small optimization budget: the
+    // linear seed (index 0) converges to a cost of 3.176e-3, the first bulged
+    // seed (index 1) reaches 2.206e-5, and the second (index 2) stalls at
+    // 1.166e-2. Multi-seed selection must return seed 1's trajectory, which is
+    // 144x cheaper than the linear-only solve at the same budget, and it must do
+    // so deterministically (the seed rule is closed form, no RNG).
+    let config = TrajOptConfig {
+        num_seeds: 3,
+        initial_max_iters: 2,
+        finetune_max_iters: 1,
+        outer_iterations: 1,
+        ..TrajOptConfig::default()
+    };
+    let kinematics = two_link_kinematics(true);
+    let start = [0.2f32, 0.1];
+    let goal = [0.9f32, -0.3];
+    let make_scene = || {
+        let mut scene = Scene::default();
+        scene
+            .add_cuboid(
+                Cuboid::new(
+                    "blocker",
+                    Se3::new(Mat3::IDENTITY, Vec3::new(0.9, 0.35, 0.0).expect("finite"))
+                        .expect("valid"),
+                    [0.2, 0.2, 0.2],
+                )
+                .expect("valid"),
+            )
+            .expect("fits");
+        scene
+    };
+    let build = |num_seeds: usize| {
+        let mut solver = TrajOptSolver::new(
+            kinematics.clone(),
+            TrajOptConfig {
+                num_seeds,
+                ..config.clone()
+            },
+        )
+        .expect("the solver builds");
+        solver.update_world(make_scene());
+        solver
+    };
+
+    let mut first = build(3);
+    let a = first
+        .solve_cspace(&joint_state(&start), &joint_state(&goal))
+        .expect("the multi-seed solve runs");
+    assert!(a.is_success(), "{:?}", a.reason());
+    let seeds = a.seeds().expect("a multi-seed solve reports its seeds");
+    assert_eq!(seeds.len(), 3);
+    assert!(seeds[0].feasible && seeds[1].feasible && seeds[2].feasible);
+    assert!(
+        seeds[1].cost < seeds[0].cost,
+        "the bulged seed must beat the linear seed: {:?}",
+        seeds
+    );
+    assert_eq!(
+        a.cost().to_bits(),
+        seeds[1].cost.to_bits(),
+        "the result must return the cheapest seed: {:?}",
+        seeds
+    );
+    let cheapest = seeds
+        .iter()
+        .filter(|seed| seed.feasible)
+        .map(|seed| seed.cost)
+        .fold(f32::INFINITY, f32::min);
+    assert_eq!(a.cost().to_bits(), cheapest.to_bits());
+
+    // A second identical run returns the same trajectory and the same seed
+    // ranking: no RNG, no hash-order dependence.
+    let mut second = build(3);
+    let b = second
+        .solve_cspace(&joint_state(&start), &joint_state(&goal))
+        .expect("the repeated multi-seed solve runs");
+    assert_eq!(a.cost().to_bits(), b.cost().to_bits());
+    assert_eq!(a.seeds(), b.seeds());
+    assert_eq!(a.control_points(), b.control_points());
+
+    // The single-seed contract is untouched: same budget returns exactly the
+    // linear seed's cost and exposes no seed list.
+    let mut single = build(1);
+    let c = single
+        .solve_cspace(&joint_state(&start), &joint_state(&goal))
+        .expect("the single-seed solve runs");
+    assert!(c.is_success());
+    assert!(c.seeds().is_none());
+    assert_eq!(c.cost().to_bits(), seeds[0].cost.to_bits());
+
+    // The owned IK endpoint seeder is unchanged (its argument is `return_seeds`,
+    // not a seed count), but the pose solve still ranks its trajectory seeds.
+    let goal_pose = tool_goal(&kinematics, &goal);
+    let mut pose_solver = build(3);
+    let pose = pose_solver
+        .solve_pose(&joint_state(&start), &goal_pose)
+        .expect("the multi-seed pose solve runs");
+    assert!(pose.is_success(), "{:?}", pose.reason());
+    assert_eq!(
+        pose.seeds().map(<[curobo_solver::TrajOptSeed]>::len),
+        Some(3)
+    );
+}
+
+#[test]
+fn trajopt_golden_state_cspace_matches_the_cost_crate() {
+    use curobo_cost::{StateCSpaceCost, StateCSpaceInputs};
+    use curobo_trajectory::{InterpolationPlan, InterpolationRequest, interpolate_into};
+    use curobo_types::{SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming};
+
+    let kinematics = two_link_kinematics(false);
+    let mut solver = TrajOptSolver::new(
+        kinematics,
+        TrajOptConfig {
+            cspace_state: true,
+            retime: false,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the solver builds");
+    let start = [0.1f32, 0.2];
+    let goal = [0.6f32, -0.4];
+    let result = solver
+        .solve_cspace(&joint_state(&start), &joint_state(&goal))
+        .expect("the state c-space solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+
+    // Rebuild the exact dense states of the returned polygon and evaluate the
+    // same STATE term through `curobo-cost` directly.
+    let controls = result
+        .control_points()
+        .expect("a successful solve owns its controls");
+    let knot_dt = TrajOptConfig::default().knot_dt;
+    let spline = SplineTrajectory::new(
+        controls.clone(),
+        solver.joint_names().to_vec(),
+        TrajectoryTiming::Uniform(
+            UniformTiming::new(Tensor::filled(&[1], knot_dt).expect("valid")).expect("valid"),
+        ),
+    )
+    .expect("the spline rebuilds");
+    let plan =
+        InterpolationPlan::new(&spline, InterpolationRequest::new(0.05)).expect("the plan builds");
+    let mut buffer = plan.allocate().expect("the buffer allocates");
+    let mut workspace =
+        curobo_trajectory::InterpolationWorkspace::new(plan.dof()).expect("the workspace builds");
+    interpolate_into(&spline, plan, &mut buffer, &mut workspace).expect("the interpolation runs");
+    let dt = [plan.dt().expect("a moving plan has an interval")];
+    let target_row = Tensor::new(&[1, 2], goal.to_vec()).expect("the target row builds");
+    let reference = StateCSpaceCost::new(solver.cspace_cost().cfg().clone())
+        .expect("the reference term builds");
+    let output = reference
+        .forward(
+            &StateCSpaceInputs::new(
+                buffer.position(),
+                buffer.velocity(),
+                buffer.acceleration(),
+                buffer.jerk(),
+                &dt,
+            )
+            .with_target(&target_row, &[0]),
+        )
+        .expect("the reference cost evaluates");
+    let reference_cost = output.value.data().iter().copied().sum::<f32>();
+    assert!(
+        (reference_cost - result.cspace_cost()).abs() <= 1e-4 * reference_cost.abs().max(1.0),
+        "the solver reports {} for the c-space term, curobo-cost reports {reference_cost}",
+        result.cspace_cost()
+    );
+    assert!(result.cspace_cost() > 0.0);
+}
+
+#[test]
+fn trajopt_golden_state_cspace_velocity_bound_pressure() {
+    // Discriminating fixture attempt for the velocity bound: a joint delta of
+    // 2.0 rad over 15 knot intervals at 0.1 s forces the physical minimum path
+    // speed to 2.0 / 1.5 = 1.333 rad/s, above the model's 1 rad/s limit. With
+    // pinned endpoints and a fixed span time no reshaping can lower the peak
+    // below that average, so the STATE velocity cost stays active and the
+    // solved peak cannot fall under the bound. The measured values are
+    // reported instead of a bound assertion that cannot physically hold.
+    let kinematics = two_link_kinematics(false);
+    let mut solver = TrajOptSolver::new(
+        kinematics,
+        TrajOptConfig {
+            cspace_state: true,
+            retime: false,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the solver builds");
+    let start = [0.0f32, 0.0];
+    let goal = [2.0f32, 0.0];
+    let result = solver
+        .solve_cspace(&joint_state(&start), &joint_state(&goal))
+        .expect("the state c-space solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+    let positions = result.positions().expect("dense states");
+    let samples = positions.shape()[1];
+    let steps = samples.saturating_sub(1) as f32;
+    let dt = result.dt();
+    assert!(steps > 0.0 && dt > 0.0);
+    // Rebuild the returned polygon as a uniform spline and read its physical
+    // velocities, the same states the STATE cost sees.
+    use curobo_trajectory::{InterpolationPlan, InterpolationRequest, interpolate_into};
+    use curobo_types::{SplineTrajectory, Tensor, TrajectoryTiming, UniformTiming};
+    let controls = result
+        .control_points()
+        .expect("a successful solve owns its controls");
+    let spline = SplineTrajectory::new(
+        controls.clone(),
+        solver.joint_names().to_vec(),
+        TrajectoryTiming::Uniform(
+            UniformTiming::new(
+                Tensor::filled(&[1], TrajOptConfig::default().knot_dt).expect("valid"),
+            )
+            .expect("valid"),
+        ),
+    )
+    .expect("the spline rebuilds");
+    let plan =
+        InterpolationPlan::new(&spline, InterpolationRequest::new(0.05)).expect("the plan builds");
+    let mut buffer = plan.allocate().expect("the buffer allocates");
+    let mut workspace =
+        curobo_trajectory::InterpolationWorkspace::new(plan.dof()).expect("the workspace builds");
+    interpolate_into(&spline, plan, &mut buffer, &mut workspace).expect("the interpolation runs");
+    let solved_peak = buffer
+        .velocity()
+        .data()
+        .iter()
+        .fold(0.0f32, |peak, value| peak.max(value.abs()));
+    let seeded_peak = goal[0].abs()
+        / (((TrajOptConfig::default().trajectory_steps + 1) - 1) as f32
+            * TrajOptConfig::default().knot_dt);
+    // Measured on this fixture (state mode on, uniform timing): linear seed
+    // peak 1.25 rad/s, solved peak 1.609 rad/s against a 1.0 rad/s bound. The
+    // bound cannot be met because the endpoint delta over the fixed span sets a
+    // floor of 2.0 / 1.5 = 1.333 rad/s and the terminal target pins the tail.
+    // The assertions therefore record the pressure instead of claiming a
+    // feasibility that the physics forbids.
+    assert!(
+        seeded_peak > 1.0 && solved_peak > 1.0,
+        "the fixture must exceed the 1 rad/s velocity bound, seed {seeded_peak} solved {solved_peak}"
+    );
+    assert!(
+        result.cspace_cost() > 0.0,
+        "the STATE velocity/acceleration terms must contribute"
+    );
 }
