@@ -729,12 +729,19 @@ waypoint 仍是主机循环（见 §17）。
 
 ### 7.2 轨迹优化
 
-`TrajOptConfig` 的 `initial_max_iters` → `finetune_max_iters` 两个预算段在
-`outer_iterations` 内交替执行，段间保留最优可行控制点；`trajectory_steps`
-决定稠密采样数，`knot_dt`/`max_dt` 决定时间刻度。当前接线的代价是 **3 组**
-（c-space、tool-pose、scene collision），不是 §5.6 的全部 9 类。
+`TrajOptConfig` 的 `initial_max_iters + finetune_max_iters` 合成一次有界求解的迭代预算；
+`outer_iterations` 每次从**清空的曲率历史**重启并延续同一个 iterate（没有粗/细两个阶段）。
+`cost_tolerance` 是相对 ftol（`≤ tol · max(|prev|, 1)`），不是绝对改进量。
+`trajectory_steps` 决定完整控制多边形的点数（`K = trajectory_steps + 1`），
+`knot_dt`/`max_dt` 决定稠密采样与时间刻度；两者都在 `TrajOptConfig::validate()` 里、
+任何分配之前被检查（`max_dt >= 1e-4` 且推得样本数不超过 `MAX_TRAJECTORY_STEPS`）。
 
-#### 7.2.1 与上游 Python 流水线的差异及原因
+当前接线 **4 组代价**：c-space 位置边界、终端 c-space 目标
+（`cspace_target_weight`，默认 1.0，补齐关节目标吸引）、scene collision、终端
+tool pose。不是 §5.6 的全部 9 类：自碰撞、STATE 速度/加速度/jerk 正则、retiming、
+多 seed 仍未接（T3/T4/T5/T6）。
+
+#### 7.2.1 优化器结构与上游差异
 
 上游 `plan_cspace`（`curobo/_src/motion/motion_planner.py:1166`）是 GPU 生产流水线：
 `num_seeds` 批量种子 → 线性/graph 种子拟合 → 可选的 metrics rollout 种子评估（通过
@@ -745,29 +752,43 @@ retiming → 结果标量与插值计划回读主机。代价与约束是五组�
 （`use_sweep` + `use_speed_metric`，权重 1e5）、self collision（1e4）、c-space 五维权重
 `[1e4, 1e4, 100, 50, 100]` 速度/加速度/jerk/能量正则、tool pose（1e6/1e5）。
 
-本端口 `TrajOptSolver::solve_cspace`（`crates/curobo-solver/src/trajopt.rs:542`）是
-确定性松弛：`linear_controls`（`:937`）线性种子 → `path_cost`（`:1003`）评估三组代价 →
-`relax_towards_goal`（`:950`，`alpha = 0.1 · step / horizon`）把内点朝目标推进。
-`path_cost` 已产出 c-space 位置/力矩梯度与场景球梯度（`:741-772`），但松弛步不使用；
-`curobo-trajectory` 的 `TimeOptSolver` 与 `SeedFitter` 已实现，却没有被 trajopt 调用。
+本端口现在是**梯度型优化器**（不再是 2026-12 之前的启发式松弛）：
 
-差异的原因分四层：
+* 种子：`linear_controls` 生成完整控制多边形，第 `0` 与 `K-1` 行固定为 start/goal。
+* 自由变量：内部行展平 `(K-2)·D`。`TrajectoryObjective` / `SolverObjective` 用
+  `evaluate_objective` 前向（同一个 `InterpolatePlan` 稠密采样 + cspace/scene/tool-pose）
+  与解析伴随，经 `cubic_basis` 位置行与 `span_coordinate` 转置回控制点；中心差分 golden
+  最差分量 7.9e-4，容差 `5e-3 + 5e-3·|fd|`。
+* 优化器：`curobo_optim::LbfgsB`（投影梯度 + 逐关节 box bounds + 复用 `LbfgsHistory`
+  与 Armijo 工作区）。`TrajOptSolver` 在构造期持有工作区，热路径零分配
+  （1000 次 `plan_pose` 调用分配数 = 0 的断言仍在）。任何错误路径都会归还原状态，
+  失败以 `NoSolutionFailure::OptimizerExhausted { iterations, detail }` 或 typed
+  `TrajOptError` 上报，不会把求解器留在不可用状态。
+* 端点语义：固定的只是**控制多边形**的两行。完整三次基在 `u=1` 处取
+  `[0, 1/6, 4/6, 1/6]`，稠密末样本是 `1/6·c[K-3] + 4/6·c[K-2] + 1/6·c[K-1]`，因此路径
+  末端比目标少约一个 knot 步长——实测偏差 ~1e-5 rad，由 `trajopt_golden` 记录并断言。
+  关节目标吸引逐样本只加在终端稠密样本上（否则会把整条路径压向目标）。
+* 多工具坐标系：`TrajOptSolver::goal_tool_pose` 对整个 `[1, 1, links, *]` 布局逐帧构造，
+  不再只取 frame 0。
+
+仍与上游不同的部分及原因：
 
 | 层 | 事实 | 后果 |
 | --- | --- | --- |
 | **端口定位** | CPU 参考 + 语义/接口 parity；GPU 数值 parity 由门禁 G3 标记 blocked | Python 为固定形状 CUDA graph 与发射摊薄而设计的批量种子、`inner_iters` 块、metrics rollout 不照搬——CPU 上只会变成 N 倍串行 |
-| **实现顺序** | trajopt 是早期独立实现（`6828e02`），只接了当时已移植的三组代价；`d5553fd` 只修语义 bug（返回轨迹用哪套控制点、rank/margin/tolerance），未重构优化器 | self collision、bound、sweep/speed metric、retiming 权重未接线 |
-| **可验证性** | 无 CUDA 宿主时“对齐上游数值”的改动无法被证明；端口选择能被解析夹具钉死的确定性路径 | 轨迹质量 parity 始终未测，也没有门禁因此变红；差异长期存在 |
-| **接口面** | Python 结果是主机侧富对象（`success`/`solve_time`/`debug_info`/`get_interpolated_plan()`） | 回读是接口本身；Rust 结果是值类型，`native_cpu` 张量本就在主机内存 |
+| **成本覆盖** | 4 组代价（边界 / 终端目标 / 场景 / tool pose） | 自碰撞（1e4）、STATE 五维正则、retiming/能量/jerk 权重未接线（T3/T4/T6） |
+| **种子** | 单 seed（`num_seeds = 1`），`SeedFitter` 已实现但零调用 | 上游默认 4 个种子 + `BestTracker` 选优（T5） |
+| **可验证性** | 无 CUDA 宿主时“对齐上游数值”的改动无法被证明 | 轨迹质量 parity 仍属 Tier 2（G3 blocked），没有门禁因此变红 |
 
-收敛路径（全部在 `curobo-solver` 内，不需要新 crate）：
+剩余收敛路径（全部在 `curobo-solver` 内）：
 
-1. 用 `path_cost` 已有的梯度接 `curobo-optim` 的 L-BFGS 线搜索，替换 `relax_towards_goal`；
-2. 把 `SelfCollision` 与 `Bounds` 接进代价栈，权重从上游 YAML 映射；
-3. 用 `SeedFitter` + `TimeOptSolver` 产出 `TimeOptTiming`，对齐 retiming 与时间律。
+1. `SelfCollision` 接进代价栈，权重按上游 YAML（T3）；
+2. `SeedFitter` + `BestTracker` 多 seed（T5）；
+3. `TimeOptSolver` 出 `TimeOptTiming`，dt 由动作增量推导（T6）；
+4. STATE cspace 五维权重 + 三阶导数伴随（T4）。
 
-完成这三点之前，bench 的 `trajopt` / `planning` 两行是**不同算法**的对比：其数字同时
-包含算法差异与 GPU 发射开销，不能读成“同一算法在两种硬件上的差距”。
+完成之前，bench 的 `trajopt` / `planning` 两行仍是**不同算法**的对比：上游那一列包含
+批量种子、自碰撞与 retiming，不能读成“同一算法在两种硬件上的差距”。
 
 ### 7.3 `MotionPlanner` 的尝试策略
 
@@ -1050,7 +1071,7 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | 网格体素化的 SAT 容差有 1 µm 绝对下限 | `separated_along` 的 `scale.max(1.0)` 让亚毫米网格的投影容差不再随尺度缩小，壳层偏厚（保守，不会漏覆盖） | 与 `ROUNDING_GUARD` 一并可调 |
 | `MotionPlannerError::Graph(String)` | 丢失 `GraphError` 结构，测试匹配 Debug 文本 | 需要类型化变体 |
 | 大网格分配不可失败 | `cluster_fit_mesh` 的 `MAX_GRID_POINTS` 上限内用 infallible `vec!` | 可加 `try_reserve` 或下调上限 |
-| `TrajOptSolver` 的 cspace/pose 求解是启发式松弛 | 线性种子 + `alpha = 0.1·step/horizon` 向目标松弛；成本项只有 cspace / tool-pose / scene collision，无批量种子、自碰撞、retiming/能量/jerk 项，也不是梯度型路径优化器 | 与 Python 的 L-BFGS-B + B-spline 流水线不等价；原因与收敛路径见 §7.2.1，轨迹质量 parity 仍待 Tier 2（G3） |
+| `TrajOptSolver` 的代价覆盖与种子策略仍小于上游 | 已是梯度型有界 L-BFGS-B（knot 伴随、零分配、4 组代价），但缺自碰撞、STATE 五维正则、retiming 与多 seed | 原因与剩余收敛路径见 §7.2.1；轨迹质量 parity 仍待 Tier 2（G3） |
 
 ### 17.1 上游 Python 同步记录（`origin/main` 至 `6ff3042`）
 
