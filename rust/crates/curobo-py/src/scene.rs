@@ -5,6 +5,45 @@ use curobo_collision::{
     Capsule, Cuboid, Cylinder, MeshObstacle, ObstacleHandle, ObstacleType, Scene as CollisionScene,
     SceneCapacity, Sphere, TriangleMesh, VoxelGrid,
 };
+
+/// Build a [`SceneCapacity`] from optional per-category counts.
+///
+/// A negative count keeps the supplied default for that category, so a Python
+/// caller can name only the categories it cares about. Every accepted count is
+/// a `usize`.
+pub(crate) fn scene_capacity_from_counts(
+    counts: [i64; 7],
+    default: SceneCapacity,
+) -> Result<SceneCapacity, String> {
+    let labels = [
+        "cuboid",
+        "mesh",
+        "capsule",
+        "cylinder",
+        "sphere",
+        "voxel_grid",
+        "voxels_per_grid",
+    ];
+    let mut capacity = default;
+    for (value, label) in counts.iter().zip(labels) {
+        if *value < 0 {
+            continue;
+        }
+        let converted = usize::try_from(*value)
+            .map_err(|_| format!("scene_capacity[{label}] is not a usize"))?;
+        match label {
+            "cuboid" => capacity.cuboid = converted,
+            "mesh" => capacity.mesh = converted,
+            "capsule" => capacity.capsule = converted,
+            "cylinder" => capacity.cylinder = converted,
+            "sphere" => capacity.sphere = converted,
+            "voxel_grid" => capacity.voxel_grid = converted,
+            "voxels_per_grid" => capacity.voxels_per_grid = converted,
+            _ => unreachable!("the labels are fixed"),
+        }
+    }
+    Ok(capacity)
+}
 use curobo_core::{Se3, Vec3};
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyFileNotFoundError;

@@ -11,19 +11,24 @@
 //! * `RuntimeError` ([`runtime_error`]) for solver, handle, or live-state
 //!   failures that a corrected argument cannot fix: a destroyed handle, a stale
 //!   obstacle handle, a non-converged solve, an infeasible path.
-//! * `TypeError` ([`type_error`]) for a Python argument of the wrong type.
+//! * `TypeError` ([`type_error`]) for a Python argument of the wrong type or a
+//!   request whose dimensions do not match the configured layout.
 //!
 //! Every message keeps the `curobo_py: <context>: <error>` shape. The typed
 //! mappers ([`scene_error`], [`cluster_fit_error`], [`planner_error`],
 //! [`ik_error`], [`mpc_error`], [`trajopt_error`], [`trajectory_error`])
 //! classify the Rust enum by that split — recursively, so a solver failure that
 //! wraps a rejected argument stays a `ValueError` — instead of rendering every
-//! variant as `ValueError`.
+//! variant as `ValueError`. Graph requests dispatch per variant: a wrong joint
+//! count is `TypeError`, an out-of-range environment index, non-finite sample,
+//! lane limit, or config is `ValueError`, and a state or path rejected by the
+//! planner's exact validation is `RuntimeError`.
 
 use std::fmt::Display;
 
 use curobo_collision::{ClusterFitError, SceneError};
 use curobo_core::{Quat, Se3, Vec3};
+use curobo_graph::GraphError;
 use curobo_motion::MotionPlannerError;
 use curobo_optim::OptimError;
 use curobo_solver::{IkError, MpcError, TrajOptError};
@@ -38,6 +43,8 @@ use pyo3::{
 enum Category {
     /// Caller-supplied value, configuration, or request: `ValueError`.
     Config,
+    /// Request dimension mismatch: `TypeError`.
+    Dimension,
     /// Solver, handle, or live-state failure: `RuntimeError`.
     State,
 }
@@ -46,6 +53,7 @@ fn categorized(context: &str, error: impl Display, category: Category) -> PyErr 
     match category {
         Category::Config => value_error(context, error),
         Category::State => runtime_error(context, error),
+        Category::Dimension => type_error(context, error),
     }
 }
 
@@ -91,12 +99,28 @@ fn trajectory_category(error: &TrajectoryError) -> Category {
     }
 }
 
+fn graph_category(error: &GraphError) -> Category {
+    match error {
+        // A malformed state has the wrong joint count: a Python argument shape.
+        GraphError::InvalidDimension { .. } => Category::Dimension,
+        // Caller-shaped request fields the caller can correct.
+        GraphError::InvalidConfig(_)
+        | GraphError::NonFinite(_)
+        | GraphError::LaneLimit { .. }
+        | GraphError::EnvIndexOutOfRange { .. } => Category::Config,
+        // A state or path that failed the planner's own exact validation.
+        GraphError::InvalidPath(_) | GraphError::PathTooLong { .. } => Category::State,
+    }
+}
+
 fn trajopt_category(error: &TrajOptError) -> Category {
     match error {
         // The endpoint seeder reports request-shaped failures (an unknown tool
         // frame, an unreachable goal) as a string, so a caller can correct it.
         TrajOptError::Ik(_) => Category::Config,
-        TrajOptError::Kinematics(_) | TrajOptError::Trajectory(_) => Category::State,
+        TrajOptError::Kinematics(_) | TrajOptError::Trajectory(_) | TrajOptError::Internal(_) => {
+            Category::State
+        }
         TrajOptError::TimeOpt(inner) => trajectory_category(inner),
         TrajOptError::UnsuccessfulResult { .. } | TrajOptError::PaddedResult { .. } => {
             Category::State
@@ -135,7 +159,8 @@ pub(crate) fn cluster_fit_error(context: &str, error: ClusterFitError) -> PyErr 
 /// caller value.
 pub(crate) fn planner_error(context: &str, error: MotionPlannerError) -> PyErr {
     let category = match &error {
-        MotionPlannerError::Destroyed | MotionPlannerError::Graph(_) => Category::State,
+        MotionPlannerError::Destroyed => Category::State,
+        MotionPlannerError::Graph(inner) => graph_category(inner),
         MotionPlannerError::Solver(inner) => trajopt_category(inner),
         _ => Category::Config,
     };

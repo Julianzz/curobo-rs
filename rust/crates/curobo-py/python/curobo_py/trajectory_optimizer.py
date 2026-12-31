@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from enum import Enum
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import Any, Dict, List, Mapping, Optional, Type, Union
 
 import numpy as np
 
@@ -96,7 +96,12 @@ def _validate_trajopt_knots(value: object, name: str) -> int:
 
 @dataclass
 class TrajOptSolverCfg:
-    """Configuration specific to the Trajectory Optimization solver."""
+    """Configuration specific to the Trajectory Optimization solver.
+
+    ``scene_capacity`` is a Rust extension, not an upstream field: set it as an
+    attribute before construction (``cfg.scene_capacity = {"sphere": 96}``) to
+    widen the collision-world budget accepted by ``update_world``.
+    """
 
     core_cfg: SolverCoreCfg
     robot_config: RobotCfg
@@ -448,6 +453,58 @@ def _trajopt_robot_config_json(config: "TrajOptSolverCfg") -> str:
             "robot_config.kinematics.generator_config is required to build the native solver",
         )
     return _loader_config_json(loader)
+
+
+_SCENE_CAPACITY_FIELDS = (
+    "cuboid",
+    "mesh",
+    "capsule",
+    "cylinder",
+    "sphere",
+    "voxel_grid",
+    "voxels_per_grid",
+)
+
+
+def _validated_scene_capacity(value: Any) -> Optional[Dict[str, int]]:
+    """Validate the optional per-category scene capacity mapping."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise value_error(
+            "scene_capacity",
+            "must be a mapping of obstacle counts or None",
+        )
+    counts: Dict[str, int] = {}
+    for name in _SCENE_CAPACITY_FIELDS:
+        if name not in value:
+            continue
+        counts[name] = _integer(value[name], f"scene_capacity[{name}]", minimum=0)
+    for name in value:
+        if name not in _SCENE_CAPACITY_FIELDS:
+            raise value_error(
+                "scene_capacity",
+                f"unknown capacity field {name!r}; expected one of {_SCENE_CAPACITY_FIELDS}",
+            )
+    return counts
+
+
+def scene_capacity_counts(config: "TrajOptSolverCfg") -> tuple[int, ...]:
+    """Per-category capacity counts, with -1 meaning the Rust default.
+
+    This is a Rust extension, not part of the pinned T1 configuration surface:
+    the upstream ``TrajOptSolverCfg`` has no ``scene_capacity`` field. Set it as
+    an attribute on the config before construction:
+
+    ``cfg.trajopt_solver_config.scene_capacity = {"sphere": 96}``
+
+    or on a plain ``TrajOptSolverCfg`` for ``TrajectoryOptimizer``. Missing
+    categories keep the Rust default (64 cuboids / 16 meshes / 64 spheres, ...).
+    """
+    counts = _validated_scene_capacity(getattr(config, "scene_capacity", None))
+    if counts is None:
+        return tuple(-1 for _ in _SCENE_CAPACITY_FIELDS)
+    return tuple(int(counts.get(name, -1)) for name in _SCENE_CAPACITY_FIELDS)
 
 
 def _trajopt_native_parameters(
@@ -1224,6 +1281,7 @@ class TrajOptSolver:
             int(finetune_max_iters),
             int(outer_iterations),
             float(collision_margin),
+            *scene_capacity_counts(config),
         )
         self._destroyed = False
         initial_scene = _initial_scene_config(config)
@@ -1418,6 +1476,14 @@ class TrajOptSolver:
         )
 
     def update_world(self, scene_cfg: Any) -> None:
+        """Replace the collision world.
+
+        The scene must fit the solver's configured ``scene_capacity`` budget
+        (the Rust extension attribute ``config.scene_capacity`` on the
+        ``TrajOptSolverCfg``, or the Rust default of 64 cuboids / 16 meshes /
+        64 spheres). A larger world raises ``ValueError`` and leaves the
+        previous world active.
+        """
         self._ensure_alive()
         if scene_cfg is None:
             raise value_error(

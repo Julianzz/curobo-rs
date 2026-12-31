@@ -430,7 +430,7 @@ mod tests {
         let step = 1e-3f32;
         for channel in 0..3 {
             let mut control = vec![0.0f32; knot_count * dof];
-            let mut position = zeros.clone();
+            let position = zeros.clone();
             let mut velocity = zeros.clone();
             let mut acceleration = zeros.clone();
             let mut jerk = zeros.clone();
@@ -439,7 +439,6 @@ mod tests {
                 1 => acceleration = cotangent.clone(),
                 _ => jerk = cotangent.clone(),
             }
-            let _ = &mut position;
             accumulate_control_gradient(
                 &plan,
                 knot_count,
@@ -500,17 +499,45 @@ mod tests {
         let plan =
             InterpolationPlan::new(&spline, curobo_trajectory::InterpolationRequest::new(0.05))
                 .unwrap();
-        let mut control = vec![0.0; knot_count * dof];
-        let mut sample = vec![0.0; plan.samples() * dof];
-        let mut velocity = vec![0.0; plan.samples() * dof];
-        let mut acceleration = vec![0.0; plan.samples() * dof];
-        let mut jerk = vec![0.0; plan.samples() * dof];
+        let count = plan.samples() * dof;
+        let mut sample = vec![0.0; count];
         for (index, value) in sample.iter_mut().enumerate() {
             *value = 1.0 + index as f32;
+        }
+        let zeros = vec![0.0f32; count];
+        let mut control = vec![0.0; knot_count * dof];
+        accumulate_control_gradient(
+            &plan,
+            knot_count,
+            dof,
+            0.1,
+            &sample,
+            &zeros,
+            &zeros,
+            &zeros,
+            &mut control,
+        );
+        // The first and last control rows only receive their own basis weight;
+        // every interior row is touched by the spans around it.
+        assert!(control.iter().all(|value| value.is_finite()));
+        assert!(control.chunks_exact(dof).any(|row| row[0] != 0.0));
+        // The position basis rows sum to one, so the control weights conserve
+        // the sample cotangents exactly.
+        let total: f32 = control.chunks_exact(dof).map(|row| row[0]).sum();
+        let expected: f32 = sample.iter().step_by(dof).sum();
+        assert!((total - expected).abs() < 1e-3);
+
+        // The derivative rows sum to zero, so adding them cannot move the
+        // conserved position total; the combined call stays finite.
+        let mut velocity = vec![0.0; count];
+        let mut acceleration = vec![0.0; count];
+        let mut jerk = vec![0.0; count];
+        for index in 0..count {
             velocity[index] = 0.5 - index as f32 * 0.01;
             acceleration[index] = 0.25 + index as f32 * 0.001;
             jerk[index] = 0.125 - index as f32 * 0.0001;
         }
+        let mut combined = vec![0.0; knot_count * dof];
         accumulate_control_gradient(
             &plan,
             knot_count,
@@ -520,18 +547,10 @@ mod tests {
             &velocity,
             &acceleration,
             &jerk,
-            &mut control,
+            &mut combined,
         );
-        // The first and last control rows only receive their own basis weight;
-        // every interior row is touched by the spans around it.
-        assert!(control.iter().all(|value| value.is_finite()));
-        assert!(control.chunks_exact(dof).any(|row| row[0] != 0.0));
-        // Every basis row sums to one for position and to zero for the three
-        // derivative rows, so the total weight of the derivative channels is
-        // exactly zero and only the position channel is conserved. That is the
-        // property the centered gather relies on.
-        let total: f32 = control.chunks_exact(dof).map(|row| row[0]).sum();
-        let expected: f32 = sample.iter().step_by(dof).sum();
-        assert!((total - expected).abs() < 1e-2);
+        assert!(combined.iter().all(|value| value.is_finite()));
+        let combined_total: f32 = combined.chunks_exact(dof).map(|row| row[0]).sum();
+        assert!((combined_total - expected).abs() < 1e-2);
     }
 }

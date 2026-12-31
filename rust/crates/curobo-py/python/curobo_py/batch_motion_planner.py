@@ -47,6 +47,7 @@ from .trajectory_optimizer import (
     _state_position_and_names,
     _trajopt_native_parameters,
     _trajopt_robot_config_json,
+    scene_capacity_counts,
 )
 from .types import (
     GoalToolPose,
@@ -367,6 +368,7 @@ class BatchMotionPlanner:
             int(layout.native_horizon),
             int(layout.padding),
             int(capacity),
+            *scene_capacity_counts(config.trajopt_solver_config),
         )
         self._destroyed = False
         self._attachment_manager = _BatchAttachmentManagerView(self)
@@ -1521,6 +1523,13 @@ class BatchMotionPlanner:
         return position_error, rotation_error, cspace_error
 
     def update_world(self, scene_cfg: Any, env_idx: int = 0) -> None:
+        """Replace one environment's collision world.
+
+        The scene must fit the configured ``scene_capacity`` budget (the Rust
+        extension attribute ``trajopt_solver_config.scene_capacity``, or the
+        Rust default of 64 cuboids / 16 meshes / 64 spheres); a larger world
+        raises ``ValueError`` and leaves the previous world active.
+        """
         """Update one fixed collision environment (default slot 0)."""
         self._ensure_alive()
         if scene_cfg is None:

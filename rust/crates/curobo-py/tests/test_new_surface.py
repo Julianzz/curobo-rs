@@ -264,9 +264,9 @@ class MotionPlannerFeasibilityTest(_ContentTestCase):
 
             with_env = native.check_samples_feasibility_with_env(samples, [0, 0])
             self.assertEqual(with_env, mask)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ValueError):
                 native.check_samples_feasibility_with_env(samples, [0, 1])
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(TypeError):
                 native.check_samples_feasibility_with_env(samples, [0])
 
             with self.assertRaisesRegex(ValueError, "one column per joint"):

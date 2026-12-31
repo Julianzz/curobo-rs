@@ -61,6 +61,7 @@ from .trajectory_optimizer import (
     _state_position_and_names,
     _trajopt_native_parameters,
     _trajopt_robot_config_json,
+    scene_capacity_counts,
 )
 from .types import (
     DeviceCfg,
@@ -1265,6 +1266,7 @@ class MotionPlanner:
             int(config.trajopt_solver_config.num_seeds),
             int(layout.native_horizon),
             int(layout.padding),
+            *scene_capacity_counts(config.trajopt_solver_config),
         )
         self._destroyed = False
         self._attachment_manager = _AttachmentManagerView(self)
@@ -2254,6 +2256,13 @@ class MotionPlanner:
         return None
 
     def update_world(self, scene_cfg: Any) -> None:
+        """Replace the collision world.
+
+        The scene must fit the planner's configured ``scene_capacity`` budget
+        (the Rust extension attribute ``trajopt_solver_config.scene_capacity``,
+        or the Rust default of 64 cuboids / 16 meshes / 64 spheres). A larger
+        world raises ``ValueError`` and leaves the previous world active.
+        """
         self._ensure_alive()
         if scene_cfg is None:
             raise value_error(

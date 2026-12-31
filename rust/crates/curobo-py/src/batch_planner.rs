@@ -838,6 +838,13 @@ impl NativeBatchMotionPlanner {
         native_horizon: usize,
         waypoint_padding: usize,
         capacity: usize,
+        scene_cuboid: i64,
+        scene_mesh: i64,
+        scene_capsule: i64,
+        scene_cylinder: i64,
+        scene_sphere: i64,
+        scene_voxel_grid: i64,
+        scene_voxels_per_grid: i64,
     ) -> PyResult<Self> {
         require_finite(
             "BatchMotionPlanner.knot_dt",
@@ -845,6 +852,19 @@ impl NativeBatchMotionPlanner {
         )?;
         let model =
             build_model(&config_json).map_err(|error| model_error("BatchMotionPlanner", error))?;
+        let scene_capacity = crate::scene::scene_capacity_from_counts(
+            [
+                scene_cuboid,
+                scene_mesh,
+                scene_capsule,
+                scene_cylinder,
+                scene_sphere,
+                scene_voxel_grid,
+                scene_voxels_per_grid,
+            ],
+            curobo_solver::DEFAULT_SCENE_CAPACITY,
+        )
+        .map_err(|error| value_error("scene_capacity", error))?;
         let cfg = MotionPlannerConfig {
             trajopt: TrajOptConfig {
                 initial_max_iters,
@@ -854,6 +874,7 @@ impl NativeBatchMotionPlanner {
                 knot_dt,
                 max_dt,
                 collision_margin,
+                scene_capacity,
                 ..TrajOptConfig::default()
             },
             max_attempts,

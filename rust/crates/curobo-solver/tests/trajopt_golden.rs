@@ -463,6 +463,48 @@ fn trajopt_golden_horizon_bounds_are_typed_config_errors() {
     assert!(samples <= MAX_TRAJECTORY_STEPS);
 }
 
+fn assert_knot_gradient_matches_fd(
+    objective: &mut TrajectoryObjective<'_>,
+    parameters: &[f32],
+    gradient: &[f32],
+) {
+    let step = 1e-2f32;
+    let mut worst_error = 0.0f32;
+    let mut worst_index = 0usize;
+    let mut worst_fd = 0.0f32;
+    let mut analytic = vec![0.0f32; parameters.len()];
+    for index in 0..parameters.len() {
+        let base = parameters[index];
+        let mut plus = parameters.to_vec();
+        plus[index] = base + step;
+        let forward = objective
+            .evaluate(&plus, &mut analytic)
+            .expect("the perturbed objective evaluates")
+            .cost;
+        let mut minus = parameters.to_vec();
+        minus[index] = base - step;
+        let backward = objective
+            .evaluate(&minus, &mut analytic)
+            .expect("the perturbed objective evaluates")
+            .cost;
+        let finite_difference = (forward - backward) / (2.0 * step);
+        let error = (gradient[index] - finite_difference).abs();
+        let tolerance = 5e-3 + 5e-3 * finite_difference.abs();
+        assert!(
+            error <= tolerance,
+            "component {index}: analytic {} vs central difference {finite_difference} \
+             (error {error}, tolerance {tolerance})",
+            gradient[index]
+        );
+        if error > worst_error {
+            worst_error = error;
+            worst_index = index;
+            worst_fd = finite_difference;
+        }
+    }
+    println!("worst knot gradient component {worst_index}: fd {worst_fd}, error {worst_error}");
+}
+
 #[test]
 fn trajopt_golden_knot_gradient_matches_finite_difference() {
     // The decisive T1 artifact, extended by T4: the analytic adjoint must be
@@ -477,8 +519,8 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
     // The cuboid is a wide slab whose near face is the x-min plane for every
     // sphere on the whole path, so the collision term is linear in each sphere
     // center and has no activation or face-switch kink inside the finite-
-    // difference ball. Its weight is lowered to 1 so the cost stays small
-    // enough that an f32 central difference with h = 1e-2 is well conditioned.
+    // difference ball. Its weight is 0.2 so the cost stays small enough that an
+    // f32 central difference with h = 1e-2 is well conditioned.
     //
     // The robot uses a huge velocity limit so all five STATE *bound*
     // activations stay inactive inside the perturbation ball: the derivative
@@ -536,9 +578,10 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
         parameters[row * dof] = start[0] + alpha * (end[0] - start[0]);
         parameters[row * dof + 1] = start[1] + alpha * (end[1] - start[1]);
     }
-    // Hold three interior rows inside the shrunk limit band of pi so the
-    // c-space bound term is exercised too: the cubic position basis smooths a
-    // single spike below the band.
+    // Push three interior rows off the straight line so the derivative channels
+    // carry a non-zero cotangent through the squared-l2 terms. The values stay
+    // below the position activation band; the c-space cost they contribute is
+    // the l2 block, not a bound.
     for row in 4..7 {
         parameters[row * dof] = 1.0;
     }
@@ -599,46 +642,7 @@ fn trajopt_golden_knot_gradient_matches_finite_difference() {
     assert_eq!(trait_cost, value.cost);
     assert_eq!(trait_gradient, gradient);
 
-    let step = 1e-2f32;
-    let mut worst_error = 0.0f32;
-    let mut worst_index = 0usize;
-    let mut worst_fd = 0.0f32;
-    let mut analytic = vec![0.0f32; parameters.len()];
-    for index in 0..parameters.len() {
-        let base = parameters[index];
-        let mut plus = parameters.clone();
-        plus[index] = base + step;
-        let forward = objective
-            .evaluate(&plus, &mut analytic)
-            .expect("the perturbed objective evaluates")
-            .cost;
-        let mut minus = parameters.clone();
-        minus[index] = base - step;
-        let backward = objective
-            .evaluate(&minus, &mut analytic)
-            .expect("the perturbed objective evaluates")
-            .cost;
-        let finite_difference = (forward - backward) / (2.0 * step);
-        let error = (gradient[index] - finite_difference).abs();
-        let tolerance = 5e-3 + 5e-3 * finite_difference.abs();
-        eprintln!(
-            "FD {index}: analytic {} fd {} err {error}",
-            gradient[index], finite_difference
-        );
-        assert!(
-            error <= tolerance,
-            "component {index}: analytic {} vs central difference {finite_difference} \
-             (error {error}, tolerance {tolerance})",
-            gradient[index]
-        );
-        if error > worst_error {
-            worst_error = error;
-            worst_index = index;
-            worst_fd = finite_difference;
-        }
-    }
-    // Reported for the task record; a silent pass keeps the worst known bound.
-    println!("worst knot gradient component {worst_index}: fd {worst_fd}, error {worst_error}");
+    assert_knot_gradient_matches_fd(&mut objective, &parameters, &gradient);
 }
 
 fn interior_rows(controls: &Tensor, dof: usize) -> Vec<f32> {
@@ -1738,8 +1742,9 @@ fn trajopt_golden_update_world_capacity_is_typed_and_atomic() {
         .expect("the colliding request returns a result");
     assert!(!before.is_success());
 
+    // Above the solver's DEFAULT_SCENE_CAPACITY budget (64 cuboids).
     let over = Scene::new(SceneCapacity {
-        cuboid: 9,
+        cuboid: 65,
         ..SceneCapacity::default()
     });
     assert!(matches!(
@@ -1762,4 +1767,56 @@ fn trajopt_golden_update_world_capacity_is_typed_and_atomic() {
         .solve_cspace(&joint_state(&[0.0, 0.0]), &goal)
         .expect("the cleared solve runs");
     assert!(clear.is_success());
+}
+
+#[test]
+fn trajopt_golden_position_only_knot_gradient_matches_finite_difference() {
+    // The shipped default configuration is position-only c-space. This fixture
+    // pins the whole-objective adjoint there: three interior rows inside the
+    // joint-limit activation band (the same shape as the T1 artifact), a slab
+    // the path penetrates, and a terminal tool goal. The derivative cotangents
+    // of the STATE channels are exactly zero in this mode, so this is a
+    // position-plus-scene-plus-pose FD check.
+    let mut solver = TrajOptSolver::new(
+        two_link_kinematics(true),
+        TrajOptConfig {
+            trajectory_steps: 11,
+            collision_weight: 1.0,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the solver builds");
+    assert!(!solver.cfg().cspace_state);
+    let box_pose = Se3::new(
+        Mat3::IDENTITY,
+        Vec3::new(2.0, 0.0, 0.0).expect("the box translation is finite"),
+    )
+    .expect("the box pose is valid");
+    let mut scene = Scene::default();
+    scene
+        .add_cuboid(Cuboid::new("box", box_pose, [8.0, 20.0, 20.0]).expect("the cuboid is valid"))
+        .expect("the cuboid fits the scene");
+    solver
+        .update_world(scene)
+        .expect("the scene fits the configured capacity");
+    let kinematics = solver.kinematics().clone();
+    let goal = tool_goal(&kinematics, &[1.1, 0.4]);
+    let knot_count = 12;
+    let dof = 2;
+    let start = [0.3f32, 0.2];
+    let end = [1.1f32, 0.4];
+    let mut parameters = linear_interior(&start, &end, knot_count);
+    for row in 4..7 {
+        parameters[row * dof] = 3.2;
+    }
+    let mut objective =
+        TrajectoryObjective::new(&mut solver, goal, &start, &end).expect("the objective builds");
+    let mut gradient = vec![0.0f32; parameters.len()];
+    let value = objective
+        .evaluate(&parameters, &mut gradient)
+        .expect("the objective evaluates");
+    assert!(value.cspace_cost > 0.0, "{value:?}");
+    assert!(value.collision_cost > 0.0, "{value:?}");
+    assert!(value.pose_cost > 0.0, "{value:?}");
+    assert_knot_gradient_matches_fd(&mut objective, &parameters, &gradient);
 }

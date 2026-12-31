@@ -808,9 +808,29 @@ impl NativeTrajOptSolver {
         finetune_max_iters: usize,
         outer_iterations: usize,
         collision_margin: f32,
+        scene_cuboid: i64,
+        scene_mesh: i64,
+        scene_capsule: i64,
+        scene_cylinder: i64,
+        scene_sphere: i64,
+        scene_voxel_grid: i64,
+        scene_voxels_per_grid: i64,
     ) -> PyResult<Self> {
         let model =
             build_model(&config_json).map_err(|error| model_error("TrajectoryOptimizer", error))?;
+        let scene_capacity = crate::scene::scene_capacity_from_counts(
+            [
+                scene_cuboid,
+                scene_mesh,
+                scene_capsule,
+                scene_cylinder,
+                scene_sphere,
+                scene_voxel_grid,
+                scene_voxels_per_grid,
+            ],
+            curobo_solver::DEFAULT_SCENE_CAPACITY,
+        )
+        .map_err(|error| value_error("scene_capacity", error))?;
         let cfg = TrajOptConfig {
             initial_max_iters,
             finetune_max_iters,
@@ -819,6 +839,7 @@ impl NativeTrajOptSolver {
             knot_dt,
             max_dt,
             collision_margin,
+            scene_capacity,
             ..TrajOptConfig::default()
         };
         let solver = TrajOptSolver::new(Kinematics::new(model), cfg)

@@ -790,7 +790,7 @@ retiming → 结果标量与插值计划回读主机。代价与约束是五组�
 | 层 | 事实 | 后果 |
 | --- | --- | --- |
 | **端口定位** | CPU 参考 + 语义/接口 parity；GPU 数值 parity 由门禁 G3 标记 blocked | Python 为固定形状 CUDA graph 与发射摊薄而设计的批量种子、`inner_iters` 块、metrics rollout 不照搬——CPU 上只会变成 N 倍串行 |
-| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose） | STATE 五维正则与能量/jerk 权重未接线（T4） |
+| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose）；五维 STATE 项已接线但默认关闭（`cspace_state`，l2 按 `STATE_CSPACE_L2_SCALE = 1e-2` 缩放） | effort/energy 两个分量仍未接（稠密pass无 torque）；STATE 默认关闭的导数标定原因见 §7.2（开发测量，未被测试钉住） |
 | **种子** | `num_seeds`（默认 1）已接线：lane 0 是线性多边形，其余为闭式抛物线鼓包（幅度 0.25·⌈s/2⌉ 的 start→goal 增量，奇正偶负，无 RNG），逐 lane 复用同一 `LbfgsB` 工作区，按最终可行代价选优；`SeedFitter` 仍零调用 | 上游默认 4 个种子，用 `SeedFitter` 拟合 graph 路径并用 `BestTracker` 选优；IK 端点仍是 1 个（`solve_pose` 的第四参数是 `return_seeds`，不是种子数） |
 | **可验证性** | 无 CUDA 宿主时“对齐上游数值”的改动无法被证明 | 轨迹质量 parity 仍属 Tier 2（G3 blocked），没有门禁因此变红 |
 

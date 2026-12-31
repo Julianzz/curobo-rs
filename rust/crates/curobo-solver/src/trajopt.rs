@@ -125,6 +125,9 @@ pub enum TrajOptError {
     /// A caller-supplied state or goal is malformed.
     #[error("invalid trajectory-optimizer input: {0}")]
     InvalidInput(&'static str),
+    /// An internal invariant failed; the caller cannot fix this.
+    #[error("internal trajectory-optimizer failure: {0}")]
+    Internal(&'static str),
     /// A shared cost term rejected its input.
     #[error("cost failure: {0}")]
     Cost(#[from] CostError),
@@ -260,10 +263,11 @@ pub struct TrajOptConfig {
     /// Collision-world capacity the solver accepts.
     ///
     /// [`TrajOptSolver::update_world`] rejects a replacement scene whose
-    /// capacity exceeds this budget, so a caller cannot swap in a world larger
-    /// than the one they constructed the solver for. The default is
-    /// [`SceneCapacity::default`]; raise it here (or through
-    /// `MotionPlannerConfig`) for bigger worlds.
+    /// capacity exceeds this budget. Storage lives in the `Scene`, so this is a
+    /// declarative work bound, not a cached allocation. The default is
+    /// [`DEFAULT_SCENE_CAPACITY`] (64 cuboids / 16 meshes / 64 spheres, …),
+    /// which keeps previously working worlds such as 9 cuboids valid; raise it
+    /// here (or through `MotionPlannerConfig`) for bigger worlds.
     pub scene_capacity: SceneCapacity,
     /// Number of trajectory seeds optimized per request.
     ///
@@ -271,8 +275,9 @@ pub struct TrajOptConfig {
     /// used; further seeds are deterministic closed-form bulges of that path
     /// (alternating sign, no RNG). Each seed is optimized with the same bounded
     /// optimizer and workspace, and the cheapest feasible one is returned.
-    /// `1` keeps the single-seed behaviour exactly; `curobo-motion`'s warmed
-    /// `plan_pose` path keeps its number at 1 and stays allocation-free.
+    /// `1` keeps the single-seed behaviour exactly and is the only value under
+    /// which the warmed `curobo-motion` `plan_pose` path is allocation-free: a
+    /// multi-seed solve allocates its per-seed summary vector.
     ///
     /// The owned IK endpoint seeder is not affected: its `solve_pose` argument
     /// is `return_seeds`, the number of ranked solutions returned per problem,
@@ -316,6 +321,25 @@ pub const MIN_MAX_DT: f32 = 1.0e-4;
 /// above any supported `knot_dt`/`max_dt` ratio (the default yields 29) while
 /// keeping a seven-joint robot under 128 KiB per slot.
 pub const MAX_TRAJECTORY_STEPS: usize = 4096;
+
+/// Default collision-world capacity a solver accepts.
+///
+/// This is a declarative budget, not a cached allocation: scene storage lives
+/// in the [`Scene`] itself, so the cap buys no allocation safety and only stops
+/// a caller from swapping in a world larger than the one they constructed the
+/// solver for. It is deliberately well above [`SceneCapacity::default`] (8
+/// cuboids / 2 meshes) so worlds that worked before an update contract existed
+/// keep working; a 9-cuboid scene fits. Callers with larger worlds raise
+/// `TrajOptConfig::scene_capacity` (or `MotionPlannerConfig`'s copy).
+pub const DEFAULT_SCENE_CAPACITY: SceneCapacity = SceneCapacity {
+    cuboid: 64,
+    mesh: 16,
+    capsule: 16,
+    cylinder: 16,
+    sphere: 64,
+    voxel_grid: 4,
+    voxels_per_grid: 1 << 20,
+};
 
 /// Upstream STATE c-space bound weights:
 /// position, velocity, acceleration, jerk, effort.
@@ -433,7 +457,7 @@ impl Default for TrajOptConfig {
             position_tolerance: 0.005,
             rotation_tolerance: 0.05,
             num_seeds: 1,
-            scene_capacity: SceneCapacity::default(),
+            scene_capacity: DEFAULT_SCENE_CAPACITY,
             retime: true,
             cost_tolerance: 1.0e-6,
         }
@@ -1416,7 +1440,7 @@ impl TrajOptSolver {
             &[1, knot_count, dof],
             self.optimizer_scratch
                 .as_ref()
-                .ok_or(TrajOptError::InvalidInput(
+                .ok_or(TrajOptError::Internal(
                     "the optimizer scratch is unavailable",
                 ))?
                 .controls
@@ -1426,9 +1450,10 @@ impl TrajOptSolver {
         // table when `retime` is active. A rejected path is a typed error, not a
         // silent fallback: the caller must see that the retimed solve failed.
         let (positions, samples, dt, duration, time_opt_timing) = if self.cfg.retime {
-            let time_opt = self.time_opt.as_ref().ok_or(TrajOptError::InvalidInput(
-                "the retiming solver is unavailable",
-            ))?;
+            let time_opt = self
+                .time_opt
+                .as_ref()
+                .ok_or(TrajOptError::Internal("the retiming solver is unavailable"))?;
             let velocity = start.velocity().map(|tensor| tensor.data());
             let acceleration = start.acceleration().map(|tensor| tensor.data());
             let start_states = start_values
@@ -1520,10 +1545,12 @@ impl TrajOptSolver {
     /// call performs no heap allocation as long as `positions` has enough
     /// capacity for the dense trajectory.
     ///
-    /// This path keeps uniform knot timing even when [`TrajOptConfig::retime`]
-    /// is true: `TimeOptSolver::retime` allocates per request, which the warmed
-    /// planner path cannot do. Retiming is applied by the allocating
-    /// [`Self::solve_cspace`] and [`Self::solve_pose`] paths.
+    /// The zero-allocation contract holds **at `num_seeds == 1`**: that path
+    /// reuses the optimizer workspace and allocates nothing, while
+    /// `num_seeds > 1` allocates the per-seed summary vector. This path also
+    /// keeps uniform knot timing even when [`TrajOptConfig::retime`] is true:
+    /// `TimeOptSolver::retime` allocates per request. Retiming is applied by the
+    /// allocating [`Self::solve_cspace`] and [`Self::solve_pose`] paths.
     pub fn solve_cspace_values(
         &mut self,
         start: &[f32],
@@ -1650,7 +1677,7 @@ impl TrajOptSolver {
         let mut optimizer = match self.optimizer.take() {
             Some(value) => value,
             None => {
-                return Err(TrajOptError::InvalidInput(
+                return Err(TrajOptError::Internal(
                     "the bounded optimizer state is unavailable",
                 ));
             }
@@ -1659,7 +1686,7 @@ impl TrajOptSolver {
             Some(value) => value,
             None => {
                 self.optimizer = Some(optimizer);
-                return Err(TrajOptError::InvalidInput(
+                return Err(TrajOptError::Internal(
                     "the bounded optimizer workspace is unavailable",
                 ));
             }
@@ -1669,7 +1696,7 @@ impl TrajOptSolver {
             None => {
                 self.optimizer = Some(optimizer);
                 self.optimizer_workspace = Some(workspace);
-                return Err(TrajOptError::InvalidInput(
+                return Err(TrajOptError::Internal(
                     "the optimizer scratch is unavailable",
                 ));
             }
@@ -1750,9 +1777,18 @@ impl TrajOptSolver {
                     }
                 };
                 let feasible = value.feasible;
-                let better = chosen.as_ref().is_none_or(|(cost, best, ..)| {
-                    (feasible && !*best) || (feasible == *best && value.cost < *cost)
-                });
+                let better = chosen
+                    .as_ref()
+                    .is_none_or(|(cost, best, _, _, best_error)| {
+                        seed_is_better(
+                            value.cost,
+                            feasible,
+                            seed_error.as_deref(),
+                            *cost,
+                            *best,
+                            best_error.as_deref(),
+                        )
+                    });
                 if better {
                     chosen = Some((value.cost, feasible, seed_iterations, seed, seed_error));
                     scratch.best_controls.copy_from_slice(&scratch.controls);
@@ -1768,7 +1804,7 @@ impl TrajOptSolver {
             }
         }
         let (_, _, iterations, _, optimizer_error) =
-            chosen.ok_or(TrajOptError::InvalidInput("no trajectory seed ran"))?;
+            chosen.ok_or(TrajOptError::Internal("no trajectory seed ran"))?;
         scratch.controls.copy_from_slice(&scratch.best_controls);
         let value = self.evaluate_objective(
             &scratch.controls,
@@ -2732,6 +2768,25 @@ fn fill_seed_controls(
     }
 }
 
+/// Whether a seed beats the current best.
+///
+/// Feasibility ranks first, then a seed that produced a usable iterate outranks
+/// one whose optimizer errored, and only then the cost decides. A multi-seed
+/// solve must never report `OptimizerExhausted` while a feasible, error-free
+/// seed exists.
+fn seed_is_better(
+    cost: f32,
+    feasible: bool,
+    error: Option<&str>,
+    best_cost: f32,
+    best_feasible: bool,
+    best_error: Option<&str>,
+) -> bool {
+    let rank = (feasible, error.is_none());
+    let best_rank = (best_feasible, best_error.is_none());
+    rank > best_rank || (rank == best_rank && cost < best_cost)
+}
+
 /// Whether every category of `requested` fits inside `allowed`.
 fn capacity_fits(requested: SceneCapacity, allowed: SceneCapacity) -> bool {
     requested.cuboid <= allowed.cuboid
@@ -2762,4 +2817,43 @@ struct PathMetrics {
     /// Whether the path is collision free and the cost finite.
     #[allow(dead_code)]
     feasible: bool,
+}
+
+#[cfg(test)]
+mod seed_rank_tests {
+    use super::seed_is_better;
+
+    #[test]
+    fn error_seed_never_beats_a_feasible_error_free_seed() {
+        // Seed 0 errored after a cheaper iterate; seed 1 is feasible and
+        // error-free. The ranking must prefer seed 1 so a multi-seed solve
+        // cannot report OptimizerExhausted while a feasible path exists.
+        assert!(seed_is_better(
+            0.5,
+            true,
+            None,
+            1.0,
+            true,
+            Some("numerical")
+        ));
+        assert!(!seed_is_better(
+            0.5,
+            true,
+            Some("numerical"),
+            1.0,
+            true,
+            None
+        ));
+        // Feasibility still outranks the error flag when the seeds disagree.
+        assert!(seed_is_better(
+            2.0,
+            true,
+            Some("numerical"),
+            1.0,
+            false,
+            None
+        ));
+        // Equal rank falls back to cost.
+        assert!(seed_is_better(0.9, true, None, 1.0, true, None));
+    }
 }

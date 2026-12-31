@@ -3,6 +3,9 @@
 
 //! A warmed planner must serve repeated pose requests without heap allocation.
 //!
+//! This covers the default configuration, `num_seeds == 1`: a multi-seed solve
+//! (T5) allocates its per-seed summary vector by design.
+//!
 //! Python-oracle parity and CUDA parity remain G3-blocked; this is a
 //! self-consistency allocation contract for the shipped CPU planner.
 
@@ -158,6 +161,7 @@ fn goal_from(kinematics: &Kinematics, values: &[f32]) -> GoalToolPose {
 
 #[test]
 fn warmed_plan_pose_allocates_nothing_for_one_thousand_calls() {
+    // Default `num_seeds == 1`; see the module note for the multi-seed exception.
     let mut planner = MotionPlanner::new(two_link_kinematics(), MotionPlannerConfig::default())
         .expect("the planner builds");
     let kinematics = Kinematics::new(

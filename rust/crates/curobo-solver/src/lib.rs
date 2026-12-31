@@ -54,8 +54,9 @@ pub use result::IkResult;
 pub use solver::{IkSolver, LinkInertialUpdate};
 pub use trajectory_objective::{TrajectoryObjective, TrajectoryObjectiveValue};
 pub use trajopt::{
-    MAX_TRAJECTORY_STEPS, MIN_MAX_DT, NoSolutionFailure, SeedEvaluation, TrajOptConfig,
-    TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSeed, TrajOptSolver, TrajectoryGoal,
+    DEFAULT_SCENE_CAPACITY, MAX_TRAJECTORY_STEPS, MIN_MAX_DT, NoSolutionFailure, SeedEvaluation,
+    TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSeed, TrajOptSolver,
+    TrajectoryGoal,
 };
 
 pub use curobo_optim::{SeedInput, SeedWindow};

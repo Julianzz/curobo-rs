@@ -536,8 +536,9 @@ fn planner_golden_update_world_capacity_is_typed_and_atomic() {
     assert!(!before.any_success());
 
     // A world above the configured capacity is a typed rejection.
+    // Above the solver's DEFAULT_SCENE_CAPACITY budget (64 cuboids).
     let over = Scene::new(SceneCapacity {
-        cuboid: 9,
+        cuboid: 65,
         ..SceneCapacity::default()
     });
     assert_eq!(
