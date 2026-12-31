@@ -20,7 +20,7 @@
 | P0-2 `#773 goal_query_idx` 是未移植的能力 | 上游 `e170ad6` **只加了一层委托**；Rust 既无 goal 表也无 rollout 工具位姿度量，索引无处可选。真正缺的是文档契约，不是参数 | `resources_rrt_planner.py`、`curobo-graph/src/lib.rs:906-951` |
 | P0-1"全部在 curobo-solver 与 curobo-trajectory 内" | 还要动 `curobo-optim`（实现 `Objective`）、`curobo-cost`（`CostManager` 与自碰撞项）、`curobo-kinematics`（`Dynamics`） | §3.1 |
 | P1-7"facade 补齐新公开名" | 完整 facade 不在本分支；且在 parity 分支上这些新名字**同样未绑定**。必须先桥接分支 | `rust/crates/curobo-py/src/lib.rs:30-38`、`git grep` 于分支 |
-| bench 表"两列各 30 次采样、finetune 25" | 代码默认 `trajopt_finetune_iterations = 6`（无 env 覆盖），README 写 25；Python 探针实际重复策略是 `{warm:3, fk:30, ik:10, plan:8}` | `bench/config.rs:163`、`fixtures/bench/README.md:112-113`、`.omo/evidence/.../bench_py.log:38` |
+| bench 表"两列各 30 次采样、finetune 25" | 代码默认 `trajopt_finetune_iterations = 6`（无 env 覆盖），README 写 25；Python 探针实际重复策略是 `{warm:3, fk:30, ik:10, plan:8}` | `bench/config.rs:163`、`fixtures/bench/README.md:111-113`、`.omo/evidence/.../bench_py.log:38` |
 
 ---
 
@@ -34,6 +34,10 @@
 
 纪律不变：T2/T3 一律记 `blocked`，不写 PASS、不填数字。
 
+下文的"三件套"固定指
+`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo fmt --all -- --check`。
+
 ---
 
 ## 3. P0 · 正确性与契约
@@ -46,14 +50,14 @@
 
 | 子项 | 动作（文件 / 函数） | 验收（T1） | 风险 | 量 |
 | --- | --- | --- | --- | --- |
-| **T1 knot 伴随** | 新模块 `curobo-solver/src/trajectory_objective.rs`：实现 `curobo_optim::Objective`（`line_search.rs:32-43`），参数为展平 `K×D` knot；用 `complete_cubic_controls`（`boundary.rs:90`）+ `cubic_basis` 位置行（`basis.rs:36`）把逐样本代价回推到 knot；把 `chain_spheres`（`objective.rs:244`）与 `sphere_joint_columns`（`solver.rs:1020`）从私有提升为 `pub(crate)` | 全轨迹目标函数的中心差分校验（两连杆 + cuboid + 末端位姿权重），容差模式照 `objective.rs:318-419` | 低（不接线前是纯新增） | L |
-| **T2 接 L-BFGS** | `solve_cspace`/`solve_cspace_values` 改调 `Lbfgs::minimize_with_workspace`（`lbfgs.rs:773`）+ `LineSearchStrategy`（`line_search.rs:260`）；**核心优化器没有 box 约束**，用 IK 的既有先例"每步后夹到关节限位"（`solver.rs:892`）；删除 `relax_towards_goal`（`:950`） | 新增 golden：代价随迭代单调下降、端点误差 ≤1e-6、`dt ∈ (0, knot_dt]`；`cargo test -p curobo-solver --test trajopt_golden`、`-p curobo-motion --test planner_golden` 全绿 | **高**：两连杆 ±0.02 末端断言、`telemetry.successes==21`、margin 无解的 reason 字符串（见 P0-8） | L |
-| **T3 自碰撞 + 代价管理器** | 用 `RobotCostManagerCfg::build`（`manager_cfg.rs:156-206`）组装代价（今天是手搓三项 `:395-424`）；加 `self_collision_weight`（上游 yml 1e4、activation 0.0025）与"无球模型则跳过"规则；夹具改用带球的 `two_link_kinematics(true)` | 碰撞种子被**修复**（代价下降、末态碰撞为 0）；Franka 起始位姿自碰撞项为 0 | 中：起始位姿若有近接触会翻转语料成功率 | M |
+| **T1 knot 伴随** | 新模块 `curobo-solver/src/trajectory_objective.rs`：实现 `curobo_optim::Objective`（`line_search.rs:32-43`），参数为展平 `K×D` knot；用 `complete_cubic_controls`（`boundary.rs:90`）+ `cubic_basis` 位置行（`basis.rs:37`）把逐样本代价回推到 knot；把 `chain_spheres`（`objective.rs:244`）与 `sphere_joint_columns`（`solver.rs:1020`）从私有提升为 `pub(crate)` | 全轨迹目标函数的中心差分校验（两连杆 + cuboid + 末端位姿权重），容差模式照 `objective.rs:318-419` | 低（不接线前是纯新增） | L |
+| **T2 接 L-BFGS** | `curobo-optim` **已有真正的有界 L-BFGS-B**：`lbfgs_b`（`scipy_quasi_newton.rs:150`，投影梯度 + box bounds），经 `ScipyOpt::new(config, layout, lows, highs)`（`scipy_opt.rs:326`）与 `ScipyMinimizeMethod::LbfgsB`（`scipy_opt.rs:457`）可达，但今天只被 `adapter_golden` 使用。T2 直接用它（不需要新算法），必要时先把它从"SciPy 适配器"提升为核心优化器；`Lbfgs::minimize`（`lbfgs.rs:876`）自身无界，夹步（`solver.rs:892` 的先例）只作为回退；删除 `relax_towards_goal`（`:950`） | 新增 golden：代价随迭代单调下降、端点误差 ≤1e-6、`dt ∈ (0, knot_dt]`；`cargo test -p curobo-solver --test trajopt_golden`、`-p curobo-motion --test planner_golden` 全绿 | **高**：`planner_golden.rs:201,210`（±0.02 与 `telemetry.successes==21`）、`planner_allocation_stability.rs:201-212`（1000 次预热调用**零分配**，任何每次调用增长的 L-BFGS 工作区都会红）、`trajopt_golden.rs:275`（cspace 种子与 pose 种子代价相等，T3/T4 换代价管理器会破）、`:154-155`（`iterations>0`、`valid_steps==total_steps`）、`:229` 的无解 reason 字符串（与 P0-8 同批）。今天 duration/cost 只有 `>0`/finite 断言（`:151-153`），不是风险点 | L |
+| **T3 自碰撞 + 代价管理器** | 用 `RobotCostManagerCfg::build`（`manager_cfg.rs:156-206`）组装代价（今天是手搓三项 `:395-424`）；加 `self_collision_weight`（自碰撞 weight 1e4 在 `lbfgs_bspline_trajopt.yml:45`；`0.0025` 是**场景**项的 activation，`yml:39`；自碰撞 activation 默认 0.0，`collision_robot_scene_cfg.py:83`）与"无球模型则跳过"规则；注意 IK cfg 里已有同名 `self_collision_weight`（默认 5000，`curobo-solver/src/config.rs:46,81`），T8 要说明 trajopt 权重与它是两套配置；夹具改用带球的 `two_link_kinematics(true)` | 碰撞种子被**修复**（代价下降、末态碰撞为 0）；Franka 起始位姿自碰撞项为 0 | 中：起始位姿若有近接触会翻转语料成功率 | M |
 | **T4 STATE cspace** | 五维权重 `[1e4,1e4,1e2,50,1e2]` + l2 `[1e3,1e4,5,0,1e4]` + activation 0.01；用 `JointStateBuffer` 的速度/加速度/jerk 与 dt 喂 `StateCSpaceCost`，并把基函数的导数行接进 T1 的伴随 | 解析值 + 过 spline 的差分梯度 | 中：会改变最优解形态 | L |
-| **T5 多 seed + SeedFitter** | 新增种子入口（`solve_cspace_seeds`/`solve_pose_seeds`），用 `SeedFitter::fit` 的 `num_lanes` 轴（`seed_fitter.rs:876`）一次拟合多种子，`BestTracker` 选优；默认 `num_seeds=1` 保持现有语义，上游默认 4 作为 opt-in | 双 lane 拟合给出各自 `required_dt`，选优确定性可复现 | 中：`return_seeds` 语义被 `MotionPlanner` 消费 | M |
-| **T6 TimeOpt retiming** | `TrajOptSolver` 持有 `Dynamics`（`curobo-kinematics`）；`TimeOptConfig::new(K,1,dof).with_reference(true)` + `TimeOptRequest` → `TimeOptTiming`；把"dt 由 `max_dt` 决定"换成上游语义"由动作增量与关节限位推导、夹在 [0.002, 0.2]"（`rollout_robot.py:350-390`） | 复用 `timeopt_golden` 夹具；断言 duration 与时间律一致、插值尊重它 | 中：会拒绝今天能过的路径（转 `TrajectoryError`） | M |
-| **T7 结果契约** | `PathMetrics`（`:1120-1127`）暴露逐项代价 + 末端位置/旋转误差；`success` 改为容差判据（位置 0.005、旋转 0.05，`processor_trajopt_result.py:1060-1085`） | 两连杆末端误差等于解析 FK 误差 | 低 | S |
-| **T8 配置面与文档** | 加 `num_seeds`、独立 `knot_count`（今天 `trajectory_steps` 兼作"控制点数−1"且被 `validate_control_count ≥ 12` 约束，`layout.rs:253`）、容差、retime 开关、自碰撞权重；同步改写 §7.2.1 与 §17（"两组代价 / 无 knot 梯度"） | `cargo doc` 无新警告；§7.2.1 与代码一致 | 低 | S |
+| **T5 多 seed + SeedFitter** | 新增种子入口（`solve_cspace_seeds`/`solve_pose_seeds`），用 `SeedFitter::fit` 的 `num_lanes` 轴（`seed_fitter.rs:876`）一次拟合多种子，`BestTracker` 选优；默认 `num_seeds=1` 保持现有语义，上游默认 4（`solver_trajopt_cfg.py:54`）作为 opt-in。**依赖未解**：T1 的目标是单个展平 `K×D`，`Lbfgs::minimize`/`LbfgsWorkspace::new(dim,…)` 都是单问题（`lbfgs.rs:773-779`、`:635-640`），而 `SeedFitter` 只产出 knots 与 `required_dt`；`num_seeds>1` 需要逐 lane 的工作区循环或批量目标函数，并与 `reset_seed` 的 IK 种子窗口交互 | 双 lane 拟合给出各自 `required_dt`，选优确定性可复现 | 中：`return_seeds` 语义被 `MotionPlanner` 消费 | M |
+| **T6 TimeOpt retiming** | `TrajOptSolver` 持有 `Dynamics`（`curobo-kinematics`）；`TimeOptConfig::new(K,1,dof).with_reference(true)` + `TimeOptRequest` → `TimeOptTiming`；把"dt 由 `max_dt` 决定"换成上游语义"由动作增量与关节限位推导、夹在 [0.002, 0.2]"（界值在 `solver_trajopt_cfg.py:72,74`，推导见 `rollout_robot.py:350-390`）；上游 `enable_timeopt: True` 且 `enable_inverse_dynamics: True`（`:86,88`），即 retiming 默认开启 | 复用 `timeopt_golden` 夹具；断言 duration 与时间律一致、插值尊重它 | 中：默认开启会改变所有既有结果的时长，且会拒绝今天能过的路径（转 `TrajectoryError`） | M |
+| **T7 结果契约** | 逐项代价 + 末端位置/旋转误差对外可见：`PathMetrics` 是私有（`:1120-1127`），`SeedEvaluation`（`:83-100`）已有两个误差字段，扩展它而不是另造类型；`success` 改为容差判据（位置 0.005、旋转 0.05，界值在 `solver_trajopt_cfg.py:56,59`，判定流程见 `processor_trajopt_result.py:1060-1085`） | 两连杆末端误差等于解析 FK 误差 | 低 | S |
+| **T8 配置面与文档** | 加 `num_seeds`、独立 `knot_count`（今天 `trajectory_steps` 兼作"控制点数−1"且被 `validate_control_count ≥ 12` 约束，`layout.rs:253`）、容差、retime 开关（默认跟随上游开启，`solver_trajopt_cfg.py:86`）、自碰撞权重（与 IK cfg 的 5000 区分）；同步改写 §7.2.1 与 §17（"两组代价 / 无 knot 梯度"） | `cargo doc` 无新警告；§7.2.1 与代码一致 | 低 | S |
 
 顺序：**T1 → T2 → T7 → T3 → T6 → T5 → T4 → T8**。T1/T2 让"真的有优化器"成立；
 T7 先把结果契约补上，后面每一步的验收才有可比较的指标；T4 最后，因为它需要三阶
@@ -68,12 +72,12 @@ T7 先把结果契约补上，后面每一步的验收才有可比较的指标�
 | --- | --- | --- | --- | --- |
 | **P0-2** `goal_query_idx` 文档契约 | Rust 只接 `env_query_idx`（`graph/lib.rs:906-951`），注释谈了 `clone_output` 却没说 `goal_query_idx` 为何缺席 | 在 `lib.rs:883-905` 与 `planner.rs:991-1026` 写明"单 goal 契约"，并在 `feasibility_golden.rs` 加断言：掩码与 `plan_cspace(start,start)` 的接受度一致 | 测试表达了"加索引也不许改变结果" | S |
 | **P0-3** 错误类型结构化 | `MotionPlannerError::Graph(String)`（`planner.rs:22-42`）把 `GraphError{EnvIndexOutOfRange,InvalidDimension,...}` 抹成 Debug 文本；`Solver(String)` 同理 | 改 `Graph(#[from] GraphError)`、`Solver(#[from] TrajOptError)`；`TrajOptError::Cost` 也持 `CostError`——**需先给 `CostError` 补 `Clone, PartialEq`**（`cost/error.rs:9-10` 目前没有）；改 4 处 `map_err`（`:542/:544/:721/:1057`）与 13 处 `Solver(String)` | `feasibility_golden.rs:174-197` 从比对 Debug 文本改为比对结构体 | M（因跨 crate derive） |
-| **P0-4** 网格分配可失败 | `cluster_fit_mesh` 在 `MAX_GRID_POINTS = 50_000_000`（`sphere_fit.rs:46`）上限内用 `vec![false; cells]`（`:756`、`:776`）、`queue`（`:777`）、`centers`（`:825`），合法输入即可要 >2 GB；`Allocation` 变体已存在（`:312-320`）却只有 `reserve` 路径用 | 换 `try_reserve`/`try_new_vec`，失败转 `Allocation`；把 `Allocation` 补进 `# Errors`（`:683-694`） | 新增测试：`cells == MAX_GRID_POINTS+1` 在**任何分配前**返回 `MeshGridTooLarge`；巨大 capacity 返回 `Allocation` | M |
-| **P0-5** `DegeneratePose` 守卫与文档 | `Se3` 全部构造器都校验（`se3.rs:37-45`、`quat.rs:109-119`），`validate_pose`（`scene.rs:63-78`）不可能得到 ≤1e-6 的四元数；`DegeneratePose` 只能由原始 7 值入口 `validate_obstacle_pose`（`:470-477`）触发；14 行 `# Errors` 写错 | 改写 14 行文档；`validate_pose` 标注"按构造不可达"或降级为内部 `InvalidPose` | 新增单元测试：5e-7 的四元数被重归一化后通过（现有 `voxel_access.rs:505-552` 已证明） | S |
-| **P0-6** 按环境附着 | `attach_from_scene(_with_offset)` 只收 `&mut Scene`（`attachment.rs:361-437`）；`MultiEnvScene` 已存在（`scene.rs:781-808`）但没接 `AttachmentManager` | 加 `attach_from_scene_multi(&mut MultiEnvScene, per-env handles, …, offsets)`：在 env0 首障碍坐标系拟合一次，逐环境解析世界变换；加 `MultiEnvScene::obstacle_pose(env, handle)` | 新测试：env0 位姿 A / env1 位姿 B ⇒ 两环境球分别在 A、B；显式 offsets 覆盖两者 | M |
+| **P0-4** 网格分配可失败 | `cluster_fit_mesh`（`sphere_fit_cluster.rs`）先 `checked_mul` 并把 `cells` 限在 `MAX_GRID_POINTS = 50_000_000`（`sphere_fit.rs:46`，检查在 `:746-752`，发生在分配前），所以"超大网格"已被挡住；未挡的是 `vec![false; cells]`（`:756`、`:776`，`Vec<bool>` 位压缩≈6 MB）、`queue`（`:777`）、`centers`（`:825`）与随后的球心数组——合法输入最坏约 1.1–1.7 GB 的**不可失败**分配；`Allocation` 变体（`:301`）已存在，`try_reserve` 路径在 `:882`，但网格路径没用 | 把网格路径的四处分配改走 `try_reserve`/`try_new_vec`，失败转 `Allocation`；`# Errors`（`:686-694`）显式列出 `Allocation`（现在只说"fit 的所有错误"） | 新增测试：`cells == MAX_GRID_POINTS+1` 在任何分配前返回 `MeshGridTooLarge`（固化现有顺序）；压测点用不可失败的 `queue`/`centers` 路径构造 `Allocation` | S/M |
+| **P0-5** `DegeneratePose` 守卫与文档 | `Se3` 全部构造器都校验（`se3.rs:37-45`、`quat.rs:109-119`），`validate_pose`（`scene.rs:63-78`）不可能得到 ≤1e-6 的四元数；`DegeneratePose` 只能由原始 7 值入口 `validate_obstacle_pose`（`:470-477`）触发；14 行 `# Errors` 写错（`scene.rs:58-70` 已说明 `validate_pose` 按构造不可失败，缺的是各 `add_*`/`update_*` 的 14 行） | 改写 14 行文档；`validate_pose` 标注"按构造不可达"或降级为内部 `InvalidPose` | 新增单元测试：5e-7 的四元数被重归一化后通过（现有 `voxel_access.rs:505-552` 已证明） | S |
+| **P0-6** 按环境附着 | `attach_from_scene(_with_offset)` 只收 `&mut Scene`（`attachment.rs:361-437`）；`MultiEnvScene` 已存在（`scene.rs:769-808`）但没接 `AttachmentManager` | 加 `attach_from_scene_multi(&mut MultiEnvScene, per-env handles, …, offsets)`：在 env0 首障碍坐标系拟合一次，逐环境解析世界变换；加 `MultiEnvScene::obstacle_pose(env, handle)` | 新测试：env0 位姿 A / env1 位姿 B ⇒ 两环境球分别在 A、B；显式 offsets 覆盖两者 | M |
 | **P0-7**（新）地平线上界 | `max_dt` 只校验 `finite && > 0`（`trajopt.rs:362`），`max_steps = (duration/max_dt).ceil() as usize + 1`（`planner.rs:553-566`）后 `vec![0.0; max_steps * dof]`（未检查乘法），且 **1024 个结果槽各持一个 `[1, max_steps, dof]`**（`planner.rs:56`、`:567`、`:213`）；`max_dt` 取 1e-6 级别即 GB 级分配，`as` 饱和后 `*dof` 回绕 → 后续越界 | `validate` 加 `max_dt` 下界与 `max_steps` 上限（typed `InvalidConfig`）；`checked_mul`；结果槽按配置上限分配或按需扩展 | 新测试：极小 `max_dt` 得到 `InvalidConfig` 而非 OOM/panic | M |
 | **P0-8**（新）失败分类 | `planner.rs:687` 与 `:749` 用 `unwrap_or_else` 把 `TrajOptError` 转成 `no_solution`，把畸形输入的 `TrajOptError` 变成 `NoSolution`，与真正不可行无法区分 | 传播 `MotionPlannerError::Solver/TrajOptError`；`no_solution` 只保留给优化器耗尽 | `trajopt_golden` 的 margin 无解用例改成匹配结构（与 P0-3 同批） | S |
-| **P0-9**（新）容量截断 | `Storage::insert` 把索引 `as u32`（`storage.rs:209-215`），`SceneCapacity` 字段是无校验 `usize`（`:71-100`），`Scene::new` 不可失败（`scene.rs:100`）→ capacity ≥ 2³² 静默别名 | 加 `Scene::try_new`（`Scene::new` 保留为 `try_new().expect` 或 debug_assert），容量 ≤ `u32::MAX` | 新测试：超限容量得到 typed 错误；handle 不再别名 | S |
+| **P0-9**（新）容量截断 | `Storage::insert` 把索引 `as u32`（`storage.rs:217`），`SceneCapacity` 字段是无校验 `usize`（`:71-100`），`Scene::new` 不可失败（`scene.rs:100`）→ capacity ≥ 2³² 静默别名 | 加 `Scene::try_new`（`Scene::new` 保留为 `try_new().expect` 或 debug_assert），容量 ≤ `u32::MAX` | 新测试：超限容量得到 typed 错误；handle 不再别名 | S |
 | **P0-10**（新）附着非原子 | `attach_from_scene_with_offset` 先 `detach`→`install`→循环 `set_obstacle_enabled(...)?`（`:429-435`），中途失败会留下"球已装、障碍已部分禁用"的半附着状态 | 先校验全部 handle（存活、类型支持、互不重复），再变更；install 放最后 | 新测试：含失效 handle 的请求返回错误且 scene 与 fit 状态不变 | S |
 
 ---
@@ -113,8 +117,8 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 
 ### 4.3 MPC 与 §17.1 登记纠偏（复核新增）
 
-- Rust `MpcConfig` 只有 8 个标量字段（`mpc.rs:138-218`），无 `tool_frames`、无 multi-env、
-  单固定关节目标；上游 `MPCSolver` 58 个成员、36 字段 cfg。这是**仅次于轨迹优化的
+- Rust `MpcConfig` 只有 8 个字段（`mpc.rs:138-155`，其中 `candidate_dts` 是向量），无 `tool_frames`、无 multi-env、
+  单固定关节目标；上游 `MPCSolverCfg` 有 20 个 dataclass 字段 / 37 个 `__init__` 参数，`MPCSolver` 有 58 个方法/属性。这是**仅次于轨迹优化的
   用户可见差距**。
 - §17.1 把上游 `#784`（MPC multi_env/max_batch_size）与 `#790`（MPC tool_frames 子集校验）
   标成 N/A，理由是"Rust 无该用户输入面"——那正是缺口本身，不是等价性。改为"债务"行。
@@ -137,11 +141,11 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 | --- | --- | --- | --- |
 | **P2-1** | `backend` 只是标签：adapter 完全忽略它（`adapters/mod.rs:73-79`），`portable` 又硬编码 `CubeClWgpu`（`portable.rs:27`），于是 `native_cpu` 报告里同时存在 wgpu 数字 | 报告区分 `adapter_backend` 与 `portable_backend`；加 `CUROBO_BENCH_PORTABLE=0/1` | 报告 schema 字段自洽；CPU-only 主机可完全跳过 GPU 段 |
 | **P2-2** | CI 把退出码 2 当通过，只要出现两条 `blocked`（`rust-ci.yml:74-85`） | 只接受"预期 blocked 集合"；出现非预期 `Fail` 即失败 | CI job 对注入的假失败能红 |
-| **P2-3** | README 预算漂移：finetune 25 vs 代码 6（`config.rs:163`）；"两列 30 次"vs Python 3/30/10/8（`bench_py.log:38`） | 预算从报告里读、README 由报告生成；Python 重复策略写进报告字段 | README 表格不再手写这些数字 |
+| **P2-3** | README 预算漂移：finetune 25 vs 代码 6（`config.rs:161`）；"两列 30 次"vs Python 3/30/10/8（`bench_py.log:38`） | 预算从报告里读、README 由报告生成；Python 重复策略写进报告字段 | README 表格不再手写这些数字 |
 | **P2-4** | `plan_pose` 无 adapter，Python 的 12.494 ms 没有对手 | 加 `Adapter::PlanPose`（`adapters/mod.rs:37-45` + `arm.rs`，`RobotEnv::tool_goal` 已有 `robot.rs:114-133`） | `jq` 统计 `.measurements` 中 `adapter=="plan_pose"` 的行数 == 20 |
 | **P2-5** | 只有 `PortableComparison` 一处 GPU 批量数字，不是标准测量行 | 把 32,768 行自碰撞批测写成普通 `Measurement`（`adapter:"wgpu_self_collision_batch"`），wgpu 不可用时保持 blocked | `portable_2x_cpu` 与测量行同源同值 |
 | **P2-6** | 跨实现结果只存在 `.omo/evidence/`（未跟踪），无 schema | 新增 `rust/fixtures/bench/measured/<impl>-<sha7>-<hw>-<backend>-<mode>.json`：`PerformanceReport` + `implementation`/`probe_repeat_policy`/`host_fingerprint`；配 JSON Schema | 旧 `BaselineContract` 读取忽略新字段；表可由这些文件生成 |
-| **P2-7** | 对比流程全靠手工 SSH，探针只活在远端 | `rust/tools/probe_python.py` + `rust/tools/bench_reproduce.py`：pin `f492df22…`、torch 2.7.1+cu126、warp 1.20.1、python 3.11.18、`Cargo.lock` 哈希、`nvidia-smi name/driver`；主机/凭据只从 env 读 | 一条命令产出与 README 同形的表；仓库内无 SSH 明文 |
+| **P2-7** | 对比流程全靠手工 SSH；`rust/probes/t43-external-probe/` 只有一次外探针，`rust/tools/` 的 3 个脚本都与对比无关 | `rust/tools/probe_python.py` + `rust/tools/bench_reproduce.py`：pin `f492df22…`、torch 2.7.1+cu126、warp 1.20.1、python 3.11.18、`Cargo.lock` 哈希、`nvidia-smi name/driver`；主机/凭据只从 env 读 | 一条命令产出与 README 同形的表；仓库内无 SSH 明文 |
 
 P2-8（原 P2-9）oracle 套件：仍在**主机授权**之后，把 5 套从 `blocked` 变 `measured`；
 不声称性能 SLA。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
@@ -200,11 +204,15 @@ B1 是唯一"高风险且不可跳过"的一批；若 B1 的 ±0.02 与 telemetr
 2. P2-7 若进 CI，需要主机访问授权（脚本只从 env 读，不落明文）。
 3. `/Users/liuzhenzhong/rustbuild`（75 GB cargo 缓存）是否删除。
 
-**明确不做（带理由）**
-- `curobo-rollout` 充实为独立 API：语义目前由 `curobo-cost`/`curobo-optim` 承担，拆出
-  只会造第二个抽象层。
-- perception 的 `SDFPoseDetector`（18 字段 cfg）：端口不在相机/仿真器 I/O 范围内，
-  记为 `OUT_OF_SCOPE_INTERNALS` 而非缺失。
+**明确不做（带理由，且必须在 gap matrix 里落行）**
+
+"不做"不等于"不登记"：§4.4 的规则要求每条都属于四个允许类别之一，否则就是
+"体系外 UNSUPPORTED"。
+- `curobo-rollout` 充实为独立 API：语义目前由 `curobo-cost`/`curobo-optim` 承担，
+  `curobo-rollout` 只是 6 行占位，parity facade 也只绑了 `RosenbrockRollout`；登记为
+  `OUT_OF_SCOPE_INTERNALS`，并补 `RolloutBase`/`RolloutRobot` 两行。
+- perception 的 `SDFPoseDetector`（16 字段 cfg，`sdf_pose_detector_cfg.py`）：端口不在
+  相机/仿真器 I/O 范围内，登记 `OUT_OF_SCOPE_INTERNALS`（不是"缺失"）。
 - retarget 重写为 IK+MPC：上游是全局/局部 IK 流水线，Rust 是逐关节轴映射，标
   `DIVERGENT`（gap matrix 已有 3 行），不承诺对齐。
 - C ABI：刻意设计，只有 artifact 契约与 PyO3。
