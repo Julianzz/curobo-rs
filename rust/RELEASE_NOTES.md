@@ -42,9 +42,11 @@ wgpu path uses software capture.
 
 ### Known gaps
 
-- Tier 2 Python-oracle and CUDA parity remain blocked by gate G3: no CUDA host
-  or RTX 5090 runner is available here. Only Tier 1 analytical and
-  self-consistency fixtures are claimed.
+- Tier 2 numeric parity remains blocked by gate G3: there is no RTX 5090
+  runner and no trajectory-output comparison. Python *timings* are now measured
+  on an A100 (`fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json`,
+  curobo f492df22 / torch 2.7.1+cu126 / warp 1.20.1, seven suites, 0 failed
+  samples), which is a benchmark document, not a parity claim.
 - CUDA absolute benchmarks and the Metal-first baseline have no hardware
   measurements; the benchmark report records those gates as blocked.
 - Waypoint planning keeps the host loop across CUDA graph replays; the

@@ -432,14 +432,24 @@ class ProbeRuntime:
         from curobo.types import CameraObservation, Pose
 
         image = int(self.args.mapper_image)
+        # `Mapper.integrate` expects (num_cameras, H, W), not a batch dimension.
         depth = self.torch.full(
-            (1, 1, image, image), 0.6, dtype=self.torch.float32, device=self.device
+            (1, image, image), 0.6, dtype=self.torch.float32, device=self.device
         )
         camera = Pose.from_list([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
             device_cfg=self._device_cfg())
+        focal = float(image)
+        intrinsics = self.torch.tensor(
+            [[[focal, 0.0, image / 2.0], [0.0, focal, image / 2.0], [0.0, 0.0, 1.0]]],
+            dtype=self.torch.float32,
+            device=self.device,
+        )
+        rgb = self.torch.zeros((1, image, image, 3), dtype=self.torch.uint8, device=self.device)
         observation = CameraObservation(
             name="bench_probe",
             depth_image=depth,
+            rgb_image=rgb,
+            intrinsics=intrinsics,
             resolution=[image, image],
             pose=camera,
             timestamp=self.torch.zeros(1, device=self.device),

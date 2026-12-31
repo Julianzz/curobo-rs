@@ -28,7 +28,7 @@
   565 个 Python unittest OK。
 
 **剩余（不是未开工）**
-- E3-10：oracle 套件需授权的 CUDA 主机（blocked，不伪造）。
+- E3-10 已用 A100 实测（七套、0 失败）；**数值 parity 仍 blocked**（只测时，不比轨迹输出）。
 - 已知局限（有实测证据）：T4 `cspace_state` 保持 opt-in；multi-env MPC 仍是债务行；
   `num_seeds > 1` 时热路径分配计数为 N；retimed 与 uniform 时长随请求形状不同。
 
@@ -70,7 +70,7 @@
 | 1 | B5 | T5 多 seed、T4 STATE cspace | B1、B3 | M/L | **完成**（T4 以 `cspace_state` opt-in 交付，默认关） |
 | 2 | B7 | parity 分支桥接 | — | M | **完成**（`5c0121f`，D1 取默认） |
 | 2 | B8 | facade 批次 A–D、MPC 范围、§17.1 纠偏 | B7 | M/项 | **完成**（薄名字/球拟合/异常映射已绑；E2-6 多帧目标已验证，multi-env MPC 记债务） |
-| 3 | B9 | 证据/性能剩余 | — | M | **完成**（E3-1…9 落地；E3-10 blocked，需授权 CUDA 主机） |
+| 3 | B9 | 证据/性能剩余 | — | M | **完成**（E3-1…10；A100 上 Python 七套测时 0 失败） |
 | 4 | B10 | 清理与 panic 类 | — | S | **完成**（E4-1…8） |
 
 并行约束：B6 内部多数可并行，但 E0-1/E0-2/E0-8 都改 `planner.rs`，须串行；E0-2 必须先于
@@ -305,7 +305,7 @@ E0-8 先落地。B7 与阶段 1 可并行；B8 必须等 B7；B8 的绑定批次
 | E3-7 | CI 门禁收紧：只接受预期 blocked 集合，非预期 `Fail` 判红；`cuda_graph`/`wgpu_capabilities` 测试先 probe 再 skip | 未开始 |
 | E3-8 | trajopt 迭代/分配预算（E1-2 之后） | 未开始 |
 | E3-9 | README 预算漂移：finetune 25 vs `bench/config.rs:161`=6、Python 重复策略未记录；README 表格改由报告生成 | 未开始 |
-| E3-10 | oracle 套件 5 套从 blocked → measured（需 D2 授权主机；不声称 SLA） | blocked（D2） |
+| E3-10 | oracle 套件 measured（A100 授权主机；只声称计时，数值 parity 仍 blocked） | **完成**（`measured/python-f492df2-a100-0-cuda-warm.json`） |
 
 ### 阶段 4 · 清理（B10）
 

@@ -159,8 +159,8 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 测试修好之前，`rust-ci.yml` 的 push 触发保持上游的 `[main]`，不在 `local_main` 分支
 上每次推送都产生红色运行。
 
-P2-8（原 P2-9）oracle 套件：仍在**主机授权**之后，把 5 套从 `blocked` 变 `measured`；
-不声称性能 SLA。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
+P2-8（原 P2-9）oracle 套件：**已完成**（A100 授权主机，七套 0 失败，落盘
+`measured/python-f492df2-a100-0-cuda-warm.json`）；只声称计时，数值 parity 仍 `blocked`。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
 T2 完成后补 trajopt 的迭代/分配预算。
 
 ---

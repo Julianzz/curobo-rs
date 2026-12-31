@@ -131,14 +131,22 @@ authoritative for the run that produced the table (defaults today:
 
 | workload | Rust CPU, x86 host | Rust CPU, M1 Max | Python CUDA, A100 |
 | --- | --- | --- | --- |
-| `fk` | 0.006 | 0.002 | 0.230 |
-| `ik` | 1.774 | 0.627 | 2.083 |
+| `fk` | 0.006 | 0.002 | 0.195 |
+| `ik` | 1.774 | 0.627 | 2.397 |
 | `collision` (1 cuboid scene) | 0.012 | 0.005 | not probed |
-| `trajopt` | 0.143 | 0.081 | 8.880 |
-| `plan_cspace` (= `planning`) | 0.245 | 0.136 | 10.746 |
-| `plan_pose` | not probed | 1.50 * | 12.494 |
+| `trajopt` | 0.143 | 0.081 | 12.667 |
+| `plan_cspace` (= `planning`) | 0.245 | 0.136 | 10.961 |
+| `plan_pose` | not probed | 1.50 * | 12.964 |
+| `rrt` | not probed | not probed | 14.033 |
 | `mpc` | 0.006 | 0.003 | not probed |
-| `mapping` | 0.077 | 0.023 | not probed |
+| `mapping` / `mapper` | 0.077 | 0.023 | 0.606 |
+
+The Python column is now backed by a committed measured file:
+`measured/python-f492df2-a100-0-cuda-warm.json` (curobo `f492df2`, torch
+2.7.1+cu126, warp 1.20.1, `{warm:3, fk:30, ik:10, plan:8}`, 140 rows, 0 failed
+samples). Regenerate or merge columns with
+`python3 rust/tools/render_bench_table.py rust/fixtures/bench/measured/*.json
+rust/target/curobo-bench/report-native_cpu-warm.json`.
 
 `*` marks a local-only run: the `plan_pose` M1 Max figure is this repo's own
 adapter executed on that host (added 2026-12, `CUROBO_BENCH_SAMPLES=10`). **The

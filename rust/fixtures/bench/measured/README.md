@@ -98,10 +98,14 @@ correct outcome on a host that cannot produce the numbers.
 Consumers: `rust/tools/render_bench_table.py` (accepts this directory and
 prints one column per file) and `rust/tools/compare_bench_reports.py`.
 
-## Why the directory is otherwise empty
+## Contents
 
-There is no authorized CUDA host in this repository's history, and the RTX
-5090 / Metal baselines are still absent, so no cross-implementation file exists
-yet. An empty `measured/` with a documented schema is the honest state; a
-fabricated file would be indistinguishable from a measured one in every later
-comparison.
+`python-f492df2-a100-0-cuda-warm.json` — the Python reference, measured on
+`cuda:0` of an `NVIDIA A100-SXM4-80GB` with curobo `f492df22`, torch
+2.7.1+cu126 and warp 1.20.1, repeat policy `{warm:3, fk:30, ik:10, plan:8}`.
+140 rows, 0 failed samples, all seven suites (`fk`, `ik`, `mapper`, `planning`,
+`plan_pose`, `rrt`, `trajopt`). It is a timing document: no trajectory outputs
+were compared, so numeric parity remains a separate, still-blocked claim.
+
+The RTX 5090 and Metal baselines remain absent; a fabricated file would be
+indistinguishable from a measured one in every later comparison.
