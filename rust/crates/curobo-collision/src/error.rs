@@ -6,7 +6,12 @@
 use crate::storage::{ObstacleHandle, ObstacleType};
 
 /// Failure while building, mutating, or querying a [`crate::Scene`].
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` and `PartialEq` let callers store, compare, and forward a scene
+/// failure (the collision cost error keeps the value instead of rendering it
+/// into a string). `Eq` is deliberately absent: several variants carry `f32`
+/// measurements, which have no total equality.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SceneError {
     /// A fixed-capacity obstacle category cannot accept another obstacle.
     #[error("{kind:?} capacity of {capacity} obstacles is exhausted")]
@@ -15,6 +20,37 @@ pub enum SceneError {
         kind: ObstacleType,
         /// Configured capacity of that category.
         capacity: usize,
+    },
+    /// A requested scene capacity exceeds the addressable slot range.
+    ///
+    /// [`ObstacleHandle`] stores its slot index in a `u32`, so a category with
+    /// more than [`crate::MAX_SCENE_SLOTS`] slots could not name its last
+    /// obstacle, and the scene rejects the configuration instead of truncating
+    /// handles. This is a construction-time error: a live scene never changes
+    /// its capacities.
+    #[error("{field} capacity of {value} exceeds the {maximum}-slot limit")]
+    CapacityTooLarge {
+        /// Capacity dimension that failed the check, such as `cuboid` or
+        /// `total`.
+        field: &'static str,
+        /// Requested capacity.
+        value: usize,
+        /// Largest accepted value.
+        maximum: usize,
+    },
+    /// A scene category's slot storage could not be reserved.
+    ///
+    /// The capacity is within the addressable range but larger than the
+    /// allocator grants; the request is a typed error rather than an abort, so
+    /// an untrusted capacity never takes the process down.
+    #[error("failed to reserve {capacity} {kind:?} slots: {message}")]
+    Allocation {
+        /// Category whose slots could not be reserved.
+        kind: ObstacleType,
+        /// Number of slots requested.
+        capacity: usize,
+        /// Underlying allocator message.
+        message: String,
     },
     /// A same-category obstacle already holds this name.
     ///
@@ -109,6 +145,15 @@ pub enum SceneError {
         /// Grid-local coordinate that the caller repeated.
         coordinate: [u32; 3],
     },
+    /// The obstacle category has no attachable pose representation.
+    ///
+    /// Attachment fits a group of obstacles in one obstacle frame, so it needs a
+    /// cuboid or a mesh pose; every other category is rejected here.
+    #[error("obstacle category {kind:?} has no attachable pose; use a cuboid or a mesh")]
+    UnsupportedObstacle {
+        /// Category of the rejected obstacle.
+        kind: ObstacleType,
+    },
     /// An obstacle pose carries a quaternion too close to zero to be a rotation.
     #[error("obstacle {obstacle:?} pose quaternion norm {norm} is at or below 1e-6")]
     DegeneratePose {
@@ -161,7 +206,11 @@ pub enum SceneError {
 }
 
 /// Failure while loading a triangle mesh.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` and `PartialEq` match [`SceneError`], so an attachment failure that
+/// wraps a mesh error can be stored and compared; `Eq` is absent because the
+/// `NonFinite` variant carries an `f32`.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum MeshError {
     /// The mesh has no vertices or no triangles.
     #[error("mesh has no triangles")]

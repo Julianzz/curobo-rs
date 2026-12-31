@@ -690,8 +690,11 @@ pub struct ClusterMeshFitResult {
 /// [`ClusterFitError::MeshVolume`] when the mesh bounds have no volume,
 /// [`ClusterFitError::MeshPitch`] for an explicit pitch that is not positive and
 /// finite, [`ClusterFitError::MeshGridTooLarge`] when the grid exceeds
-/// [`MAX_GRID_POINTS`], [`ClusterFitError::MeshEmptyCells`] when voxelization
-/// finds no cell, and every error [`ClusterSphereFitter::fit`] can report.
+/// [`MAX_GRID_POINTS`], [`ClusterFitError::Allocation`] when the cell, flood-fill,
+/// or center workspace cannot be reserved (a legal grid can still be too large
+/// for the allocator, and that failure is reported rather than aborting),
+/// [`ClusterFitError::MeshEmptyCells`] when voxelization finds no cell, and every
+/// error [`ClusterSphereFitter::fit`] can report.
 pub fn cluster_fit_mesh(
     mesh: &TriangleMesh,
     config: ClusterMeshFitConfig,
@@ -753,7 +756,11 @@ pub fn cluster_fit_mesh(
 
     let [nx, ny, nz] = grid;
     let stride_yz = ny * nz;
-    let mut surface = vec![false; cells];
+    // Every workspace vector of this path is reserved fallibly: a legal grid can
+    // still exceed what the allocator grants, and that must be a typed error
+    // rather than an abort. `surface`, `outside`, `queue`, and `centers` each
+    // hold at most one entry per cell.
+    let mut surface: Vec<bool> = try_new_vec(cells, false, "surface")?;
     for index in 0..mesh.triangle_count() {
         let Some(corners) = mesh.triangle(index) else {
             continue;
@@ -773,8 +780,8 @@ pub fn cluster_fit_mesh(
 
     // Flood the complement of the surface from the grid boundary; any
     // unreached non-surface cell is enclosed volume.
-    let mut outside = vec![false; cells];
-    let mut queue: Vec<usize> = Vec::new();
+    let mut outside: Vec<bool> = try_new_vec(cells, false, "outside")?;
+    let mut queue: Vec<usize> = try_with_capacity(cells, "queue")?;
     for x in 0..nx {
         for y in 0..ny {
             for z in 0..nz {
@@ -822,7 +829,7 @@ pub fn cluster_fit_mesh(
         }
     }
 
-    let mut centers: Vec<[f32; 3]> = Vec::new();
+    let mut centers: Vec<[f32; 3]> = try_with_capacity(cells, "centers")?;
     for x in 0..nx {
         for y in 0..ny {
             for z in 0..nz {
@@ -884,6 +891,27 @@ fn reserve<T>(
             count,
             message: error.to_string(),
         })
+}
+
+/// Build a `Vec<T>` with `count` copies of `fill`, reporting a failed reservation
+/// as [`ClusterFitError::Allocation`] instead of aborting.
+fn try_new_vec<T: Clone>(
+    count: usize,
+    fill: T,
+    field: &'static str,
+) -> Result<Vec<T>, ClusterFitError> {
+    let mut values = Vec::new();
+    reserve(&mut values, count, field)?;
+    values.resize(count, fill);
+    Ok(values)
+}
+
+/// Build a `Vec<T>` with room for `count` entries, reporting a failed
+/// reservation as [`ClusterFitError::Allocation`] instead of aborting.
+fn try_with_capacity<T>(count: usize, field: &'static str) -> Result<Vec<T>, ClusterFitError> {
+    let mut values = Vec::new();
+    reserve(&mut values, count, field)?;
+    Ok(values)
 }
 
 /// Largest voxel side whose squared radius stays representable, `sqrt(f32::MAX
@@ -1105,4 +1133,53 @@ fn separated_along(corners: &[Vec3; 3], center: Vec3, axis: Vec3, half: f32) -> 
         .max(1.0);
     let tolerance = 8.0 * f32::EPSILON * scale;
     minimum > cube_center + cube_half + tolerance || maximum < cube_center - cube_half - tolerance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClusterFitError, try_new_vec, try_with_capacity};
+
+    #[test]
+    fn mesh_workspace_reservations_report_allocation_failure() {
+        // A legal but unsatisfiable reservation must surface as the typed
+        // `Allocation` error instead of aborting the process. The count is
+        // larger than the address space, so the allocator rejects it without
+        // allocating anything.
+        let surface = try_new_vec::<bool>(usize::MAX, false, "surface");
+        assert!(
+            matches!(
+                surface,
+                Err(ClusterFitError::Allocation {
+                    field: "surface",
+                    count: usize::MAX,
+                    ..
+                })
+            ),
+            "a failed surface reservation is an Allocation error: {surface:?}"
+        );
+
+        let centers = try_with_capacity::<[f32; 3]>(usize::MAX, "centers");
+        assert!(
+            matches!(
+                centers,
+                Err(ClusterFitError::Allocation {
+                    field: "centers",
+                    count: usize::MAX,
+                    ..
+                })
+            ),
+            "a failed centers reservation is an Allocation error: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_workspace_reservations_succeed_within_reach() {
+        // The same helpers allocate ordinary workspaces, so the fallible path is
+        // not restricted to the failure case.
+        let filled = try_new_vec(3, false, "surface").expect("three booleans allocate");
+        assert_eq!(filled, vec![false; 3]);
+        let empty = try_with_capacity::<usize>(4, "queue").expect("four indices allocate");
+        assert!(empty.is_empty());
+        assert!(empty.capacity() >= 4);
+    }
 }

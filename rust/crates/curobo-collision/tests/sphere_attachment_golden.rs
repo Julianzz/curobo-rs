@@ -225,7 +225,8 @@ fn sphere_attachment_golden_fit_metrics_match_the_independent_dump() {
             "sphere surface sample count",
         ),
     };
-    let metrics = compute_sphere_fit_metrics(&mesh, &fitted.spheres, metric_cfg);
+    let metrics = compute_sphere_fit_metrics(&mesh, &fitted.spheres, metric_cfg)
+        .expect("the fitted centers are finite");
     let expected = &finger["metrics"];
     assert_eq!(
         metrics.num_spheres,

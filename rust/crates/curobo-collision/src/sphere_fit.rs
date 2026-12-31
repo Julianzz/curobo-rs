@@ -91,7 +91,11 @@ pub struct SphereFitResult {
 }
 
 /// Failure of [`fit_spheres_to_mesh`].
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` and `PartialEq` match [`crate::SceneError`], so
+/// [`crate::AttachmentError`] can wrap this error and still be stored and
+/// compared; `Eq` is absent because two variants carry `f32` measurements.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SphereFitError {
     /// The requested sphere count is zero.
     #[error("num_spheres must be positive")]
@@ -117,6 +121,18 @@ pub enum SphereFitError {
     /// No cell center was inside the mesh above the minimum radius.
     #[error("voxel fitting found no interior centers; use a closed volume or a finer fit")]
     NoInteriorCenters,
+    /// A coordinate implied by finite input was not finite.
+    ///
+    /// Finite mesh bounds can still produce an infinite derived coordinate when
+    /// a grid or sample offset is added near `f32::MAX`; this error reports that
+    /// instead of panicking.
+    #[error("{field} is not finite: {value}")]
+    NonFinite {
+        /// Name of the offending coordinate.
+        field: &'static str,
+        /// Offending value.
+        value: f32,
+    },
 }
 
 /// Fit inscribed spheres to `mesh` with a deterministic bounding-box voxel grid.
@@ -181,12 +197,14 @@ pub fn fit_spheres_to_mesh(
     for x in 0..counts[0] {
         for y in 0..counts[1] {
             for z in 0..counts[2] {
-                let center = Vec3::from_array([
-                    lower[0] + (x as f32 + 0.5) * cell[0],
-                    lower[1] + (y as f32 + 0.5) * cell[1],
-                    lower[2] + (z as f32 + 0.5) * cell[2],
-                ])
-                .expect("a cell center inside finite bounds is finite");
+                let center = finite_point(
+                    "fit cell center",
+                    [
+                        lower[0] + (x as f32 + 0.5) * cell[0],
+                        lower[1] + (y as f32 + 0.5) * cell[1],
+                        lower[2] + (z as f32 + 0.5) * cell[2],
+                    ],
+                )?;
                 let signed = mesh.oriented_signed_distance(center);
                 if signed.is_nan() || signed >= 0.0 {
                     continue;
@@ -319,13 +337,19 @@ pub struct SphereFitMetrics {
 ///
 /// With no spheres the result mirrors the Python empty case: zero coverage,
 /// full protrusion, infinite surface gaps, and a zero volume ratio.
+///
+/// # Errors
+///
+/// Returns [`SphereFitError::NonFinite`] when a caller-supplied sphere center is
+/// NaN or infinite; every sample point derived from a finite mesh stays finite,
+/// so the fast path costs one bound check per sphere.
 pub fn compute_sphere_fit_metrics(
     mesh: &TriangleMesh,
     spheres: &[CollisionSphere],
     cfg: SphereFitMetricCfg,
-) -> SphereFitMetrics {
+) -> Result<SphereFitMetrics, SphereFitError> {
     if spheres.is_empty() {
-        return SphereFitMetrics {
+        return Ok(SphereFitMetrics {
             num_spheres: 0,
             coverage: 0.0,
             protrusion: 1.0,
@@ -335,8 +359,15 @@ pub fn compute_sphere_fit_metrics(
             surface_gap_p95: f32::INFINITY,
             max_uncovered_gap: f32::INFINITY,
             volume_ratio: 0.0,
-        };
+        });
     }
+    // Validate every center once: the loops below then use plain `Vec3`
+    // centers, so a non-finite caller input is a typed error rather than a
+    // panic deep inside a sampling loop.
+    let centers = spheres
+        .iter()
+        .map(|sphere| finite_point("sphere center", sphere.center))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let [lower, upper] = mesh.bounds();
     let extents = [
@@ -351,7 +382,8 @@ pub fn compute_sphere_fit_metrics(
     for point in &interior {
         if spheres
             .iter()
-            .any(|sphere| point_distance(*point, *sphere) < sphere.radius)
+            .zip(&centers)
+            .any(|(sphere, center)| point_distance(*point, *center) < sphere.radius)
         {
             covered += 1;
         }
@@ -366,10 +398,9 @@ pub fn compute_sphere_fit_metrics(
     let mut protruding: Vec<f32> = Vec::new();
     let mut sampled = 0usize;
     let directions = fibonacci_directions(cfg.sphere_surface_samples.max(1));
-    for sphere in spheres {
-        let center = Vec3::from_array(sphere.center).expect("a fitted center is finite");
+    for (sphere, center) in spheres.iter().zip(&centers) {
         for direction in &directions {
-            let point = center + *direction * sphere.radius;
+            let point = *center + *direction * sphere.radius;
             sampled += 1;
             let signed = mesh.oriented_signed_distance(point);
             if signed > 0.0 {
@@ -388,8 +419,8 @@ pub fn compute_sphere_fit_metrics(
     let mut gaps: Vec<f32> = Vec::with_capacity(cfg.surface_samples);
     for point in surface_samples(mesh, cfg.surface_samples) {
         let mut nearest = f32::INFINITY;
-        for sphere in spheres {
-            nearest = nearest.min(point_distance(point, *sphere) - sphere.radius);
+        for (sphere, center) in spheres.iter().zip(&centers) {
+            nearest = nearest.min(point_distance(point, *center) - sphere.radius);
         }
         gaps.push(nearest.max(0.0));
     }
@@ -407,7 +438,7 @@ pub fn compute_sphere_fit_metrics(
         .unwrap_or(extents[0] * extents[1] * extents[2]);
     let volume_ratio = sphere_volume / mesh_volume.max(1.0e-12);
 
-    SphereFitMetrics {
+    Ok(SphereFitMetrics {
         num_spheres: spheres.len(),
         coverage,
         protrusion,
@@ -417,11 +448,26 @@ pub fn compute_sphere_fit_metrics(
         surface_gap_p95,
         max_uncovered_gap,
         volume_ratio,
-    }
+    })
 }
 
-fn point_distance(point: Vec3, sphere: CollisionSphere) -> f32 {
-    let center = Vec3::from_array(sphere.center).expect("a sphere center is finite");
+/// Convert raw coordinates to a point, naming the field when it is not finite.
+///
+/// The validated grid and sample paths hit the fast `Ok` arm; this exists so an
+/// extreme-but-finite coordinate derived near `f32::MAX` is a typed error, not a
+/// panic.
+fn finite_point(field: &'static str, values: [f32; 3]) -> Result<Vec3, SphereFitError> {
+    Vec3::from_array(values).map_err(|_| SphereFitError::NonFinite {
+        field,
+        value: values
+            .iter()
+            .copied()
+            .find(|value| !value.is_finite())
+            .unwrap_or(f32::NAN),
+    })
+}
+
+fn point_distance(point: Vec3, center: Vec3) -> f32 {
     (point - center).norm()
 }
 
@@ -544,4 +590,140 @@ fn radical_inverse(mut index: u32, base: u32) -> f32 {
         scale /= base as f32;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SphereFitConfig, SphereFitError, SphereFitMetricCfg, compute_sphere_fit_metrics,
+        finite_point, fit_spheres_to_mesh,
+    };
+    use crate::mesh::TriangleMesh;
+    use curobo_model::CollisionSphere;
+    use curobo_types::Vec3;
+
+    fn point(values: [f32; 3]) -> Vec3 {
+        Vec3::from_array(values).expect("a test coordinate is finite")
+    }
+
+    /// A closed box whose x range starts near `f32::MAX`.
+    fn near_max_mesh() -> TriangleMesh {
+        let low = 3.3e38f32;
+        let high = f32::MAX;
+        let vertices = vec![
+            point([low, 0.0, 0.0]),
+            point([high, 0.0, 0.0]),
+            point([high, 1.0, 0.0]),
+            point([low, 1.0, 0.0]),
+            point([low, 0.0, 1.0]),
+            point([high, 0.0, 1.0]),
+            point([high, 1.0, 1.0]),
+            point([low, 1.0, 1.0]),
+        ];
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        TriangleMesh::from_triangles(vertices, triangles).expect("the fixture vertices are finite")
+    }
+
+    #[test]
+    fn extreme_but_finite_mesh_bounds_are_typed_errors() {
+        // Bounds near `f32::MAX` can overflow the derived volume, the grid
+        // counts, or a cell center. Each of those is a typed error; none may
+        // panic.
+        let mesh = near_max_mesh();
+        let error = fit_spheres_to_mesh(
+            &mesh,
+            SphereFitConfig {
+                num_spheres: 8,
+                minimum_radius: 0.0,
+            },
+        )
+        .expect_err("a box spanning to f32::MAX cannot be grid-fitted");
+        assert!(
+            matches!(
+                error,
+                SphereFitError::BoundingBox { .. }
+                    | SphereFitError::GridTooLarge { .. }
+                    | SphereFitError::NonFinite { .. }
+            ),
+            "unexpected failure: {error:?}"
+        );
+
+        // The same guard covers the metrics entry point, so an extreme mesh
+        // never panics there either.
+        let metrics = compute_sphere_fit_metrics(
+            &mesh,
+            &[CollisionSphere {
+                center: [3.3e38, 0.5, 0.5],
+                radius: 0.1,
+            }],
+            SphereFitMetricCfg {
+                interior_samples: 8,
+                surface_samples: 2,
+                sphere_surface_samples: 2,
+            },
+        );
+        assert!(
+            metrics.is_ok() || matches!(metrics, Err(SphereFitError::NonFinite { .. })),
+            "metrics either answer or report a typed error: {metrics:?}"
+        );
+    }
+
+    #[test]
+    fn derived_point_conversion_is_typed_not_panicking() {
+        // The helper behind the cell-center and sample conversions: an infinite
+        // coordinate reports the offending component instead of aborting.
+        match finite_point("fit cell center", [0.0, f32::INFINITY, 0.0]) {
+            Err(SphereFitError::NonFinite { field, value }) => {
+                assert_eq!(field, "fit cell center");
+                assert!(value.is_infinite() && value > 0.0);
+            }
+            other => panic!("expected a non-finite coordinate error, found {other:?}"),
+        }
+        assert!(
+            finite_point("fit cell center", [0.0, 0.0, 0.0]).is_ok(),
+            "the normal fast path still converts"
+        );
+    }
+
+    #[test]
+    fn metrics_reject_non_finite_sphere_centers() {
+        let mesh = near_max_mesh();
+        let error = compute_sphere_fit_metrics(
+            &mesh,
+            &[CollisionSphere {
+                center: [f32::INFINITY, 0.0, 0.0],
+                radius: 0.1,
+            }],
+            SphereFitMetricCfg {
+                interior_samples: 1,
+                surface_samples: 1,
+                sphere_surface_samples: 1,
+            },
+        )
+        .expect_err("a non-finite center cannot be measured");
+        match error {
+            SphereFitError::NonFinite { field, value } => {
+                assert_eq!(field, "sphere center");
+                assert!(value.is_infinite());
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+
+        let empty = compute_sphere_fit_metrics(&mesh, &[], SphereFitMetricCfg::default())
+            .expect("the empty sphere set mirrors the Python empty case");
+        assert_eq!(empty.num_spheres, 0);
+    }
 }

@@ -77,5 +77,5 @@ pub use sphere_fit_morphit::{
     MorphItConfig, MorphItError, MorphItLossWeights, MorphItLosses, MorphItObjective,
     MorphItResult, MorphItWarning, morphit_loss_and_gradient, morphit_sphere_fit,
 };
-pub use storage::{ObstacleHandle, ObstacleType, SceneCapacity};
+pub use storage::{MAX_SCENE_SLOTS, ObstacleHandle, ObstacleType, SceneCapacity};
 pub use swept::{SWEEP_STEPS, SweptCollision, SweptCollisionCfg, apply_speed_metric};

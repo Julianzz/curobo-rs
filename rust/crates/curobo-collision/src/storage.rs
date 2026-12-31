@@ -8,6 +8,15 @@ use curobo_types::{Se3, Vec3};
 use crate::error::SceneError;
 use crate::primitive::Primitive;
 
+/// Largest slot count one scene category, or all categories together, can
+/// address.
+///
+/// [`ObstacleHandle`] stores the slot index in a `u32`, so a category with more
+/// slots could not name its last obstacle. Slot insertion therefore converts
+/// the index with `as u32` only for capacities a scene validated against this
+/// limit.
+pub const MAX_SCENE_SLOTS: usize = u32::MAX as usize;
+
 /// Public obstacle categories, matching the Python `SceneCfg` fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObstacleType {
@@ -50,7 +59,19 @@ impl ObstacleHandle {
         self.kind
     }
 
-    /// Slot index inside its category.
+    /// Slot index inside its category, as storage currently holds it.
+    ///
+    /// This is a **reused** slot, not a creation ordinal: insertion takes the
+    /// lowest free slot, so removing an obstacle and adding another reuses its
+    /// index with a new generation. Python instead addresses obstacles by name
+    /// and appends `current_count`, so its numeric positions need not match
+    /// these indices after any removal; do not use the index to compare Rust
+    /// obstacles with Python's ordering.
+    ///
+    /// Identity is the whole handle — [`ObstacleType`] plus this index plus the
+    /// generation — never the index alone. A different obstacle can occupy the
+    /// same index later, and the generation is what makes this handle stale
+    /// instead of resolving to it.
     pub fn index(self) -> u32 {
         self.index
     }
@@ -67,6 +88,10 @@ impl ObstacleHandle {
 /// `SceneData.create_cache` signature, whose capsule, cylinder, and voxel
 /// caches default to `None`. Categories Python leaves unallocated therefore
 /// default to zero here and must be requested explicitly.
+///
+/// Every dimension must stay within [`MAX_SCENE_SLOTS`] for an [`ObstacleHandle`]
+/// to address its slot index. `Scene::try_new` rejects an out-of-range request
+/// with `SceneError::CapacityTooLarge`; `Scene::new` clamps it instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneCapacity {
     /// Maximum cuboids.
@@ -95,6 +120,26 @@ impl Default for SceneCapacity {
             sphere: 0,
             voxel_grid: 0,
             voxels_per_grid: 0,
+        }
+    }
+}
+
+impl SceneCapacity {
+    /// Clamp every dimension to [`MAX_SCENE_SLOTS`].
+    ///
+    /// [`crate::Scene::new`] is infallible, so it clamps an out-of-range
+    /// capacity instead of rejecting it; [`crate::Scene::try_new`] reports the
+    /// same request as [`SceneError::CapacityTooLarge`]. A clamped request is a
+    /// construction bug, so [`crate::Scene::new`] also trips a `debug_assert!`.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            cuboid: self.cuboid.min(MAX_SCENE_SLOTS),
+            mesh: self.mesh.min(MAX_SCENE_SLOTS),
+            capsule: self.capsule.min(MAX_SCENE_SLOTS),
+            cylinder: self.cylinder.min(MAX_SCENE_SLOTS),
+            sphere: self.sphere.min(MAX_SCENE_SLOTS),
+            voxel_grid: self.voxel_grid.min(MAX_SCENE_SLOTS),
+            voxels_per_grid: self.voxels_per_grid.min(MAX_SCENE_SLOTS),
         }
     }
 }
@@ -175,6 +220,29 @@ impl<T: Primitive> EntryQuery for Entry<T> {
 }
 
 impl<T: Primitive> Storage<T> {
+    /// Allocate one category's slots, reporting a failed reservation as
+    /// [`SceneError::Allocation`] instead of aborting.
+    ///
+    /// A capacity can be within [`MAX_SCENE_SLOTS`] and still exceed what the
+    /// allocator grants, so a scene built from untrusted input uses this path.
+    pub(crate) fn try_new(kind: ObstacleType, capacity: usize) -> Result<Self, SceneError> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|error| SceneError::Allocation {
+                kind,
+                capacity,
+                message: error.to_string(),
+            })?;
+        slots.extend((0..capacity).map(|_| Slot {
+            generation: 0,
+            entry: None,
+        }));
+        Ok(Self { kind, slots })
+    }
+
+    /// Allocate one category's slots infallibly, for a capacity the caller
+    /// already clamped to [`MAX_SCENE_SLOTS`].
     pub(crate) fn new(kind: ObstacleType, capacity: usize) -> Self {
         Self {
             kind,
@@ -187,6 +255,12 @@ impl<T: Primitive> Storage<T> {
         }
     }
 
+    /// Insert one obstacle, returning its handle.
+    ///
+    /// The slot index is stored in a `u32`. That conversion is lossless because
+    /// the scene validated every capacity against [`MAX_SCENE_SLOTS`] before
+    /// allocating the slots, so `count`, `iter_all`, and `insert` all keep the
+    /// documented per-category capacity semantics.
     pub(crate) fn insert(&mut self, data: T) -> Result<ObstacleHandle, SceneError> {
         let index = self
             .slots
@@ -291,6 +365,20 @@ impl<T: Primitive> Storage<T> {
         Ok(())
     }
 
+    /// Live obstacles in this category, **including disabled ones**.
+    ///
+    /// Disabling an obstacle keeps its reserved slot, matching the Python
+    /// `SceneCfg` capacity contract, where a cache slot stays occupied until the
+    /// obstacle is removed and `current_count` counts reserved slots rather than
+    /// collision-visible ones. Counting reserved slots also keeps
+    /// [`Storage::insert`]'s capacity check and this count consistent: the count
+    /// never exceeds the category capacity, and a disabled obstacle still
+    /// spends one of those slots.
+    ///
+    /// [`Storage::iter`] is [`Storage::iter_all`] filtered by the enable flag,
+    /// and every collision and swept query walks it, so those visits see only
+    /// enabled obstacles. A disabled obstacle is therefore visible to `count`
+    /// and to [`Storage::iter_all`] name lookups, but not to iteration.
     pub(crate) fn count(&self) -> usize {
         self.slots
             .iter()

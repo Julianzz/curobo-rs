@@ -28,8 +28,8 @@
 use std::path::{Path, PathBuf};
 
 use curobo_collision::{
-    AttachmentManager, Cuboid, INACTIVE_SPHERE_RADIUS, MeshObstacle, Scene, SceneCapacity,
-    SphereFitConfig, TriangleMesh,
+    AttachmentError, AttachmentManager, Cuboid, INACTIVE_SPHERE_RADIUS, MeshObstacle, Scene,
+    SceneCapacity, SceneError, SphereFitConfig, TriangleMesh,
 };
 use curobo_model::KinematicsModel;
 use curobo_types::{Quat, Se3, Vec3};
@@ -596,4 +596,92 @@ fn attachment_frame_mixed_cuboid_and_mesh_group_uses_the_reference_frame() {
             sphere.center
         );
     }
+}
+
+#[test]
+fn attachment_frame_stale_handle_leaves_manager_and_scene_unchanged() {
+    // A request that names a stale obstacle must be rejected before any
+    // mutation: the previous attachment stays installed, its world object stays
+    // disabled, and the stale request's own obstacles stay enabled.
+    let model = franka_model();
+    let mut manager = AttachmentManager::from_model(&model);
+    let mut scene = Scene::new(SceneCapacity::default());
+
+    let dims = [0.2f32, 0.2f32, 0.2f32];
+    let live_pose = translation([0.3, 0.0, 0.2]);
+    let live = scene
+        .add_cuboid(Cuboid::new("live", live_pose, dims).expect("the box is valid"))
+        .expect("the box fits the scene");
+    let doomed_pose = translation([0.6, 0.0, 0.2]);
+    let doomed = scene
+        .add_cuboid(Cuboid::new("doomed", doomed_pose, dims).expect("the box is valid"))
+        .expect("the box fits the scene");
+
+    let installed_fit = manager
+        .attach_from_scene(
+            &mut scene,
+            "attached_object",
+            &[live],
+            fit_config(4),
+            identity(),
+        )
+        .expect("the live box attaches");
+    assert!(
+        !scene.is_obstacle_enabled(live).expect("live handle"),
+        "the attached world copy is disabled"
+    );
+
+    // The doomed obstacle is removed, so its handle no longer resolves.
+    scene.remove(doomed).expect("the doomed box is live");
+    let previous_spheres = installed(&manager);
+
+    let error = manager
+        .attach_from_scene(
+            &mut scene,
+            "attached_object",
+            &[live, doomed],
+            fit_config(4),
+            identity(),
+        )
+        .expect_err("a stale handle must fail the request");
+    assert!(
+        matches!(
+            error,
+            AttachmentError::Scene(SceneError::UnknownObstacle { .. })
+                | AttachmentError::Scene(SceneError::UnsupportedObstacle { .. })
+        ),
+        "unexpected failure: {error:?}"
+    );
+
+    // Manager: the previous attachment is still installed and live.
+    assert!(manager.is_attached("attached_object").expect("known link"));
+    assert_eq!(
+        installed(&manager),
+        previous_spheres,
+        "the failed request did not replace the installed spheres"
+    );
+    assert_eq!(
+        installed(&manager).len(),
+        installed_fit.spheres.len(),
+        "the previous fit is still installed"
+    );
+
+    // Scene: the still-live obstacle is still disabled and the failed request
+    // did not disable anything new or drop the previous restore record.
+    assert!(
+        !scene.is_obstacle_enabled(live).expect("live handle"),
+        "the previous attachment still owns the live world copy"
+    );
+    let outcome = manager
+        .detach(&mut scene, Some("attached_object"))
+        .expect("detach restores the previous attachment");
+    assert_eq!(
+        outcome.restored_objects,
+        vec![live],
+        "exactly the previously disabled obstacle is restored"
+    );
+    assert!(
+        scene.is_obstacle_enabled(live).expect("live handle"),
+        "the world copy is enabled again"
+    );
 }

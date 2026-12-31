@@ -17,7 +17,9 @@ use crate::primitive::{
     Capsule, Cuboid, Cylinder, Sphere, VoxelGrid, is_swept_sphere_outside_box, require_finite,
     require_non_negative,
 };
-use crate::storage::{EntryQuery, ObstacleHandle, ObstacleType, SceneCapacity, Storage};
+use crate::storage::{
+    EntryQuery, MAX_SCENE_SLOTS, ObstacleHandle, ObstacleType, SceneCapacity, Storage,
+};
 
 /// Smallest quaternion norm accepted for an obstacle pose.
 ///
@@ -55,19 +57,20 @@ pub(crate) fn validate_pose_quaternion(
     Ok(())
 }
 
-/// Check the rotation a pose already carries.
+/// Registration-time and mutation-time rotation guard for a validated [`Se3`].
 ///
-/// [`Se3`] stores a validated rotation matrix, so the quaternion recovered from
-/// it is unit length and this check cannot fail for a pose a caller can build;
-/// it guards the same invariant for any pose that could carry a degenerate
-/// frame, and keeps every scene mutation on one pose-validation path.
-/// Registration-time pose guard for a validated [`curobo_core::Se3`].
+/// [`Se3`] stores a `Mat3` that already passed `validate_rotation` and rejected
+/// quaternion norms at or below `1e-7`. The quaternion recovered from that
+/// matrix is therefore unit length, so this check **cannot fail by
+/// construction** for any pose a caller can build: the only failure is a matrix
+/// that no longer converts back to a quaternion, which [`Se3`]'s constructors
+/// exclude. It is kept as the single defensive path so every scene mutation
+/// shares one pose-validation path.
 ///
-/// `Se3` stores a `Mat3` that already passed `validate_rotation` and rejected
-/// quaternion norms at or below `1e-7`, so this can only fail for a matrix that
-/// no longer converts back to a quaternion; it is kept as the single defensive
-/// path, and the honest `1e-6` parity guard for raw seven-value input is
-/// [`Scene::validate_obstacle_pose`].
+/// [`SceneError::DegeneratePose`] is therefore unreachable from the `add_*` and
+/// `update_*` entry points that take an [`Se3`]. The honest `1e-6` parity guard
+/// for raw seven-value input is [`Scene::validate_obstacle_pose`], which is the
+/// only place the quaternion band between `1e-7` and `1e-6` can be observed.
 fn validate_pose(obstacle: &str, pose: Se3) -> Result<(), SceneError> {
     match pose.quaternion() {
         Ok(quaternion) => validate_pose_quaternion(obstacle, quaternion.to_array()),
@@ -76,6 +79,53 @@ fn validate_pose(obstacle: &str, pose: Se3) -> Result<(), SceneError> {
             norm: 0.0,
         }),
     }
+}
+
+/// Validate every capacity dimension against the handle range.
+///
+/// [`ObstacleHandle`] stores its slot index in a `u32`, so every category, and
+/// the total number of allocated slots across categories, must stay within
+/// [`MAX_SCENE_SLOTS`]. Per-grid voxel capacity is bounded as well: a grid's
+/// voxel count is a `usize` the ESDF code multiplies, and the same limit keeps
+/// every grid addressable.
+fn validate_capacity(capacity: SceneCapacity) -> Result<(), SceneError> {
+    let dimensions = [
+        ("cuboid", capacity.cuboid),
+        ("mesh", capacity.mesh),
+        ("capsule", capacity.capsule),
+        ("cylinder", capacity.cylinder),
+        ("sphere", capacity.sphere),
+        ("voxel_grid", capacity.voxel_grid),
+        ("voxels_per_grid", capacity.voxels_per_grid),
+    ];
+    for (field, value) in dimensions {
+        if value > MAX_SCENE_SLOTS {
+            return Err(SceneError::CapacityTooLarge {
+                field,
+                value,
+                maximum: MAX_SCENE_SLOTS,
+            });
+        }
+    }
+    let mut total = 0usize;
+    for value in [
+        capacity.cuboid,
+        capacity.mesh,
+        capacity.capsule,
+        capacity.cylinder,
+        capacity.sphere,
+        capacity.voxel_grid,
+    ] {
+        total = total.saturating_add(value);
+    }
+    if total > MAX_SCENE_SLOTS {
+        return Err(SceneError::CapacityTooLarge {
+            field: "total",
+            value: total,
+            maximum: MAX_SCENE_SLOTS,
+        });
+    }
+    Ok(())
 }
 
 /// Collision world with per-category fixed capacity.
@@ -97,7 +147,57 @@ impl Default for Scene {
 
 impl Scene {
     /// Allocate empty storage for every category in `capacity`.
+    ///
+    /// This constructor stays infallible for capacity bookkeeping: a dimension
+    /// above [`MAX_SCENE_SLOTS`] is clamped to that limit, so every slot index
+    /// stays representable in an [`ObstacleHandle`]'s `u32` and slot insertion
+    /// never truncates one. A clamped request trips a `debug_assert!`, because
+    /// it is a construction mistake; call [`Scene::try_new`] when the request
+    /// must be rejected instead of silently repaired.
+    ///
+    /// A large, addressable capacity still allocates that many slot records; use
+    /// [`Scene::try_new`] on untrusted input so an impossible request is a
+    /// typed error rather than an allocator abort.
     pub fn new(capacity: SceneCapacity) -> Self {
+        let clamped = capacity.clamped();
+        debug_assert_eq!(
+            clamped, capacity,
+            "scene capacity {capacity:?} exceeds MAX_SCENE_SLOTS; Scene::new clamps \
+             dimensions to that limit, use Scene::try_new to report the request"
+        );
+        Self::allocate(clamped)
+    }
+
+    /// Allocate empty storage for every category in `capacity`, or report a
+    /// capacity that no handle could address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::CapacityTooLarge`] when a category or the total
+    /// number of obstacle slots across categories exceeds [`MAX_SCENE_SLOTS`].
+    /// The limit is the range of an [`ObstacleHandle`]'s `u32` slot index, so
+    /// rejecting the request keeps every inserted obstacle addressable instead
+    /// of truncating a handle. Returns [`SceneError::Allocation`] when the
+    /// capacity passes that check but the allocator refuses the slots, so a
+    /// huge-but-legal request is an error rather than an abort.
+    pub fn try_new(capacity: SceneCapacity) -> Result<Self, SceneError> {
+        validate_capacity(capacity)?;
+        Self::try_allocate(capacity)
+    }
+
+    fn try_allocate(capacity: SceneCapacity) -> Result<Self, SceneError> {
+        Ok(Self {
+            capacity,
+            cuboids: Storage::try_new(ObstacleType::Cuboid, capacity.cuboid)?,
+            capsules: Storage::try_new(ObstacleType::Capsule, capacity.capsule)?,
+            cylinders: Storage::try_new(ObstacleType::Cylinder, capacity.cylinder)?,
+            spheres: Storage::try_new(ObstacleType::Sphere, capacity.sphere)?,
+            voxels: Storage::try_new(ObstacleType::VoxelGrid, capacity.voxel_grid)?,
+            meshes: Storage::try_new(ObstacleType::Mesh, capacity.mesh)?,
+        })
+    }
+
+    fn allocate(capacity: SceneCapacity) -> Self {
         Self {
             capacity,
             cuboids: Storage::new(ObstacleType::Cuboid, capacity.cuboid),
@@ -114,7 +214,12 @@ impl Scene {
         self.capacity
     }
 
-    /// Number of live obstacles in one category.
+    /// Number of live obstacles in one category, including disabled ones.
+    ///
+    /// A disabled obstacle keeps its reserved capacity slot, so it is still
+    /// counted here (the Python `SceneCfg` reserved-slot semantics); the
+    /// collision and swept queries skip it. Storage counts reserved slots so
+    /// the count never exceeds the fixed category capacity.
     pub fn count(&self, kind: ObstacleType) -> usize {
         match kind {
             ObstacleType::Cuboid => self.cuboids.count(),
@@ -128,16 +233,14 @@ impl Scene {
 
     /// Add a cuboid, returning its scene-local handle.
     ///
-    /// The pose quaternion is validated with [`Scene::validate_obstacle_pose`]'s
-    /// threshold.
+    /// The pose passes the shared internal rotation guard on every
+    /// scene pose; a [`Se3`] built by a caller always satisfies it.
     ///
     /// # Errors
     ///
     /// Returns [`SceneError::Capacity`] when the cuboid slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's cuboids already hold
-    /// `cuboid.name`,
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`, and the [`Cuboid::validate`] errors for invalid geometry.
+    /// `cuboid.name`, and the [`Cuboid::validate`] errors for invalid geometry.
     pub fn add_cuboid(&mut self, cuboid: Cuboid) -> Result<ObstacleHandle, SceneError> {
         cuboid.validate()?;
         validate_pose(&cuboid.name, cuboid.pose)?;
@@ -150,9 +253,8 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the capsule slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's capsules already hold
-    /// `capsule.name`,
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`, and the [`Capsule::validate`] errors for invalid geometry.
+    /// `capsule.name`, and the [`Capsule::validate`] errors for invalid
+    /// geometry.
     pub fn add_capsule(&mut self, capsule: Capsule) -> Result<ObstacleHandle, SceneError> {
         capsule.validate()?;
         validate_pose(&capsule.name, capsule.pose)?;
@@ -165,9 +267,8 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the cylinder slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's cylinders already hold
-    /// `cylinder.name`,
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`, and the [`Cylinder::validate`] errors for invalid geometry.
+    /// `cylinder.name`, and the [`Cylinder::validate`] errors for invalid
+    /// geometry.
     pub fn add_cylinder(&mut self, cylinder: Cylinder) -> Result<ObstacleHandle, SceneError> {
         cylinder.validate()?;
         validate_pose(&cylinder.name, cylinder.pose)?;
@@ -180,9 +281,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the sphere slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's spheres already hold
-    /// `sphere.name`,
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`, and the [`Sphere::validate`] errors for invalid geometry.
+    /// `sphere.name`, and the [`Sphere::validate`] errors for invalid geometry.
     pub fn add_sphere(&mut self, sphere: Sphere) -> Result<ObstacleHandle, SceneError> {
         sphere.validate()?;
         validate_pose(&sphere.name, sphere.pose)?;
@@ -198,9 +297,8 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the mesh slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's meshes already hold
-    /// `mesh.name`, and
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`.
+    /// `mesh.name`, and the internal pose guard of every scene mutation, which a
+    /// validated [`Se3`] always satisfies.
     pub fn add_mesh(&mut self, mesh: MeshObstacle) -> Result<ObstacleHandle, SceneError> {
         validate_pose(&mesh.name, mesh.pose)?;
         self.meshes.insert(mesh)
@@ -212,10 +310,9 @@ impl Scene {
     ///
     /// Returns [`SceneError::Capacity`] when the grid slots are exhausted,
     /// [`SceneError::DuplicateName`] when this scene's grids already hold
-    /// `grid.name`, or the
-    /// grid has more voxels than [`SceneCapacity::voxels_per_grid`] and
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`.
+    /// `grid.name`, [`SceneError::Capacity`] when the grid has more voxels than
+    /// [`SceneCapacity::voxels_per_grid`], and the [`VoxelGrid::validate`]
+    /// errors.
     pub fn add_voxel_grid(&mut self, grid: VoxelGrid) -> Result<ObstacleHandle, SceneError> {
         grid.validate()?;
         validate_pose(&grid.name, grid.pose)?;
@@ -229,9 +326,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live cuboid already holds
-    /// `cuboid.name`, [`SceneError::DegeneratePose`] for a pose quaternion norm
-    /// at or below `1e-6`, and the [`Cuboid::validate`] errors for invalid
-    /// geometry.
+    /// `cuboid.name`, and the [`Cuboid::validate`] errors for invalid geometry.
     pub fn update_cuboid(
         &mut self,
         handle: ObstacleHandle,
@@ -248,8 +343,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live capsule already holds
-    /// `capsule.name`, [`SceneError::DegeneratePose`] for a pose quaternion norm
-    /// at or below `1e-6`, and the [`Capsule::validate`] errors for invalid
+    /// `capsule.name`, and the [`Capsule::validate`] errors for invalid
     /// geometry.
     pub fn update_capsule(
         &mut self,
@@ -267,8 +361,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live cylinder already holds
-    /// `cylinder.name`, [`SceneError::DegeneratePose`] for a pose quaternion norm
-    /// at or below `1e-6`, and the [`Cylinder::validate`] errors for invalid
+    /// `cylinder.name`, and the [`Cylinder::validate`] errors for invalid
     /// geometry.
     pub fn update_cylinder(
         &mut self,
@@ -286,9 +379,7 @@ impl Scene {
     ///
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live sphere already holds
-    /// `sphere.name`, [`SceneError::DegeneratePose`] for a pose quaternion norm
-    /// at or below `1e-6`, and the [`Sphere::validate`] errors for invalid
-    /// geometry.
+    /// `sphere.name`, and the [`Sphere::validate`] errors for invalid geometry.
     pub fn update_sphere(
         &mut self,
         handle: ObstacleHandle,
@@ -303,10 +394,9 @@ impl Scene {
     ///
     /// # Errors
     ///
-    /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
     /// [`SceneError::DuplicateName`] when another live mesh already holds
-    /// `mesh.name`, and [`SceneError::DegeneratePose`] for a pose quaternion norm
-    /// at or below `1e-6`.
+    /// `mesh.name`.
     pub fn update_mesh(
         &mut self,
         handle: ObstacleHandle,
@@ -323,8 +413,7 @@ impl Scene {
     /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
     /// [`SceneError::DuplicateName`] when another live grid already holds
     /// `grid.name`, [`SceneError::Capacity`] when the new grid exceeds
-    /// [`SceneCapacity::voxels_per_grid`], [`SceneError::DegeneratePose`] for a
-    /// pose quaternion norm at or below `1e-6`, and the [`VoxelGrid::validate`]
+    /// [`SceneCapacity::voxels_per_grid`], and the [`VoxelGrid::validate`]
     /// errors.
     pub fn update_voxel_grid(
         &mut self,
@@ -341,10 +430,8 @@ impl Scene {
     ///
     /// # Errors
     ///
-    /// Returns [`SceneError::UnknownObstacle`] for a stale handle,
-    /// [`SceneError::VoxelShape`] when `esdf` does not match the grid shape, and
-    /// [`SceneError::DegeneratePose`] when the grid's own pose fails the
-    /// obstacle-pose check.
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
+    /// [`SceneError::VoxelShape`] when `esdf` does not match the grid shape.
     pub fn update_voxel_esdf(
         &mut self,
         handle: ObstacleHandle,
@@ -476,14 +563,12 @@ impl Scene {
 
     /// Move a live obstacle, leaving its local geometry unchanged.
     ///
-    /// The new pose quaternion is validated with
-    /// [`Scene::validate_obstacle_pose`]'s threshold.
+    /// The new pose passes the shared internal rotation guard on every scene
+    /// pose; a [`Se3`] built by a caller always satisfies it.
     ///
     /// # Errors
     ///
-    /// Returns [`SceneError::UnknownObstacle`] for a stale handle and
-    /// [`SceneError::DegeneratePose`] for a pose quaternion norm at or below
-    /// `1e-6`.
+    /// Returns [`SceneError::UnknownObstacle`] for a stale handle.
     pub fn update_pose(&mut self, handle: ObstacleHandle, pose: Se3) -> Result<(), SceneError> {
         {
             let name = match handle.obstacle_type() {
@@ -584,6 +669,20 @@ impl Scene {
     /// another category.
     pub fn cuboid(&self, handle: ObstacleHandle) -> Result<&Cuboid, SceneError> {
         Ok(&self.cuboids.get(handle)?.data)
+    }
+
+    /// World pose of one live obstacle that can take part in an attachment.
+    ///
+    /// An attachment group is fitted in the current world pose of its first
+    /// obstacle, so this exposes the same pose for a cuboid or a mesh. Other
+    /// categories are [`SceneError::UnsupportedObstacle`]; a stale handle is
+    /// [`SceneError::UnknownObstacle`].
+    pub(crate) fn attachable_pose(&self, handle: ObstacleHandle) -> Result<Se3, SceneError> {
+        let entry = self.entry_query(handle)?;
+        match handle.obstacle_type() {
+            ObstacleType::Cuboid | ObstacleType::Mesh => Ok(entry.pose()),
+            kind => Err(SceneError::UnsupportedObstacle { kind }),
+        }
     }
 
     /// The mesh obstacle behind a live handle.
@@ -758,14 +857,19 @@ impl Scene {
 /// own obstacle slots, and `load_from_scene_cfg`, `update_obstacle_pose`,
 /// `enable_obstacle`, and `clear` all take an `env_idx`. Every mutating and
 /// querying method here takes that environment index explicitly and returns
-/// [`SceneError::EnvIndex`] when it is out of range, so one environment's
-/// obstacle state is never reachable through another environment's index.
+/// [`SceneError::EnvIndex`] when it is out of range, so a call always reads or
+/// writes exactly the environment it names.
 ///
 /// Each environment is a separate [`Scene`] with the same [`SceneCapacity`].
-/// Handles stay meaningful inside their own environment only; passing an
-/// environment's handle with another environment's index is an
-/// [`SceneError::UnknownObstacle`], exactly as it would be inside a single
-/// scene.
+/// A handle is environment-**local**: it encodes only kind, slot index, and
+/// generation, never an environment. It carries meaning only as the pair
+/// `(env, handle)` the caller obtained from that environment. Passing one
+/// environment's handle with another environment's index is not detected when
+/// that other environment happens to hold a live obstacle in the same slot with
+/// the same generation — the call then silently addresses *that* obstacle — and
+/// is [`SceneError::UnknownObstacle`] only when the slot is free or its
+/// generation differs. Keep each environment's handles with the group they came
+/// from; there is no global environment tag on a handle.
 pub struct MultiEnvScene {
     capacity: SceneCapacity,
     envs: Vec<Scene>,
@@ -777,15 +881,24 @@ impl MultiEnvScene {
     /// # Errors
     ///
     /// Returns [`SceneError::EnvCount`] when `num_envs` is zero; a fixed batch
-    /// row always has an allocated obstacle environment.
+    /// row always has an allocated obstacle environment. Returns
+    /// [`SceneError::CapacityTooLarge`] when `capacity` cannot be addressed by
+    /// [`ObstacleHandle`]; that check runs **once**, before any environment's
+    /// slot storage is allocated, so an out-of-range capacity allocates nothing.
+    ///
+    /// Each environment still reserves its own slots afterwards, so a capacity
+    /// that passes validation but the allocator refuses reports
+    /// [`SceneError::Allocation`] for that environment; the environments built
+    /// so far are dropped and no partially built scene is returned.
     pub fn new(capacity: SceneCapacity, num_envs: usize) -> Result<Self, SceneError> {
         if num_envs == 0 {
             return Err(SceneError::EnvCount { num_envs });
         }
-        Ok(Self {
-            capacity,
-            envs: (0..num_envs).map(|_| Scene::new(capacity)).collect(),
-        })
+        validate_capacity(capacity)?;
+        let envs = (0..num_envs)
+            .map(|_| Scene::try_allocate(capacity))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { capacity, envs })
     }
 
     /// Number of environments, the Python `SceneCollision.num_envs`.
@@ -820,6 +933,30 @@ impl MultiEnvScene {
         self.envs
             .get_mut(env)
             .ok_or(SceneError::EnvIndex { env, num_envs })
+    }
+
+    /// World pose of one environment's attachable obstacle.
+    ///
+    /// This is the pose an attachment fits its group in, so
+    /// [`crate::AttachmentManager::attach_from_scene_multi`] can place the same
+    /// fitted spheres in every environment.
+    ///
+    /// The argument pair is the contract: pass the `(env, handle)` you obtained
+    /// from that same environment. A handle is environment-local (kind, slot
+    /// index, and generation only), so a handle from env 0 used with env 1 is
+    /// **not** detectable here — if env 1 happens to hold a live obstacle in the
+    /// same slot with the same generation, this returns *that* obstacle's pose.
+    /// Keep the handles of each environment in the group they came from; there
+    /// is no cheaper guard, and none is added behind the API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::EnvIndex`] when `env` is out of range,
+    /// [`SceneError::UnknownObstacle`] when the pair's slot is free or holds
+    /// another generation in `env`, and [`SceneError::UnsupportedObstacle`] for
+    /// a category with no attachable pose.
+    pub fn obstacle_pose(&self, env: usize, handle: ObstacleHandle) -> Result<Se3, SceneError> {
+        self.env(env)?.attachable_pose(handle)
     }
 
     /// Add a cuboid to one environment.
@@ -1106,5 +1243,39 @@ impl MultiEnvScene {
         point: Vec3,
     ) -> Result<Option<(ObstacleHandle, f32)>, SceneError> {
         Ok(self.env(env)?.nearest(point))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scene, validate_pose};
+    use crate::primitive::Cuboid;
+    use crate::storage::SceneCapacity;
+    use curobo_types::{Quat, Se3, Vec3};
+
+    #[test]
+    fn band_quaternion_is_renormalized_and_registration_accepts_it() {
+        // The `1e-7 ..= 1e-6` quaternion band: `Se3` renormalizes a 5e-7 norm
+        // into a unit rotation, so the defensive `validate_pose` accepts the
+        // frame and registration succeeds. Only the raw seven-value entry checks
+        // the band, which is where `DegeneratePose` is reachable.
+        let band = Quat::from_array([5.0e-7, 0.0, 0.0, 0.0]).expect("finite quaternion");
+        let frame = Se3::from_position_quaternion(Vec3::ZERO, band)
+            .expect("Se3 renormalizes a 5e-7 quaternion into a rigid frame");
+
+        validate_pose("band", frame).expect("a validated Se3 always passes the shared pose guard");
+
+        let mut scene = Scene::new(SceneCapacity::default());
+        let cuboid = Cuboid::new("band", frame, [0.1, 0.1, 0.1]).expect("a valid cuboid");
+        scene
+            .add_cuboid(cuboid)
+            .expect("registration accepts the renormalized frame");
+
+        // Parity with upstream: the raw values that produced that frame are
+        // still rejected by the explicit obstacle-pose check.
+        assert!(matches!(
+            Scene::validate_obstacle_pose("band", [0.0, 0.0, 0.0, 5.0e-7, 0.0, 0.0, 0.0]),
+            Err(super::SceneError::DegeneratePose { ref obstacle, .. }) if obstacle == "band"
+        ));
     }
 }

@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use curobo_collision::{
-    Capsule, Cuboid, Cylinder, ObstacleHandle, ObstacleType, Scene, SceneCapacity, SceneError,
-    Sphere, VoxelGrid,
+    Capsule, Cuboid, Cylinder, MultiEnvScene, ObstacleHandle, ObstacleType, Scene, SceneCapacity,
+    SceneError, Sphere, VoxelGrid,
 };
 use curobo_types::{Quat, Se3, Vec3};
 use serde_json::Value;
@@ -661,4 +661,70 @@ fn scene_golden_capacity_defaults_match_the_python_dump() {
         "default max esdf distance {} against {max_distance}",
         VoxelGrid::DEFAULT_MAX_ESDF_DISTANCE
     );
+}
+
+#[test]
+fn scene_capacity_beyond_the_handle_range_is_rejected() {
+    // A handle stores its slot index in a `u32`, so a category with more slots
+    // could not name its last obstacle. Construction rejects the request
+    // instead of truncating the index on insert.
+    let over_limit = SceneCapacity {
+        cuboid: (u32::MAX as usize) + 1,
+        ..SceneCapacity::default()
+    };
+    match Scene::try_new(over_limit) {
+        Err(SceneError::CapacityTooLarge {
+            field,
+            value,
+            maximum,
+        }) => {
+            assert_eq!(field, "cuboid", "the error names the failing dimension");
+            assert_eq!(value, (u32::MAX as usize) + 1);
+            assert_eq!(maximum, u32::MAX as usize);
+        }
+        other => panic!(
+            "expected a capacity-too-large error, found {}",
+            other.err().map_or_else(
+                || "a successfully allocated scene".to_string(),
+                |error| format!("{error:?}")
+            )
+        ),
+    }
+
+    // The multi-environment constructor uses the fallible path, so an
+    // over-limit request never reaches the slot allocation either.
+    assert!(matches!(
+        MultiEnvScene::new(over_limit, 2),
+        Err(SceneError::CapacityTooLarge {
+            field: "cuboid",
+            ..
+        })
+    ));
+
+    // A modest capacity is accepted and reported unchanged, so the check only
+    // rejects what a handle could not address. No test allocates slots at the
+    // u32 limit: that would reserve hundreds of gigabytes.
+    let requested = SceneCapacity {
+        cuboid: 3,
+        mesh: 1,
+        ..SceneCapacity::default()
+    };
+    let mut scene = Scene::try_new(requested).expect("a modest capacity is addressable");
+    assert_eq!(
+        scene.capacity(),
+        requested,
+        "capacity is reported as requested"
+    );
+    let handle = scene
+        .add_cuboid(
+            Cuboid::new(
+                "first",
+                Se3::from_position_quaternion(Vec3::ZERO, Quat::IDENTITY)
+                    .expect("the identity pose is rigid"),
+                [0.1, 0.1, 0.1],
+            )
+            .expect("a valid cuboid"),
+        )
+        .expect("the first slot accepts the cuboid");
+    assert_eq!(handle.index(), 0, "the handle addresses the inserted slot");
 }

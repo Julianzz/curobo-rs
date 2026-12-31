@@ -15,7 +15,10 @@
 //!   `LinkSphereAttachment` contract;
 //! * [`AttachmentManager::attach_from_scene`] additionally fits the spheres from
 //!   scene obstacles in the first obstacle's frame and disables their world
-//!   copies, mirroring `attach_from_scene` in Python;
+//!   copies, mirroring `attach_from_scene` in Python, and
+//!   [`AttachmentManager::attach_from_scene_multi`] fits one group once in
+//!   environment 0 and installs the same spheres at each environment's own
+//!   world pose;
 //! * [`AttachmentManager::detach`] restores the nominal spheres, the nominal
 //!   inertial properties, and the world obstacles, and is a documented no-op
 //!   when nothing is attached;
@@ -36,7 +39,7 @@ use curobo_types::{Se3, Vec3};
 
 use crate::error::SceneError;
 use crate::mesh::TriangleMesh;
-use crate::scene::Scene;
+use crate::scene::{MultiEnvScene, Scene};
 use crate::sphere_fit::{SphereFitConfig, SphereFitError, SphereFitResult, fit_spheres_to_mesh};
 use crate::storage::{ObstacleHandle, ObstacleType};
 
@@ -64,7 +67,12 @@ pub struct LinkInertial {
 }
 
 /// Failure while attaching, detaching, or combining attachment inertials.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` and `PartialEq` let a caller keep an attachment failure as a value
+/// (the collision cost error stores it rather than rendering it); every wrapped
+/// error type supports them. `Eq` is absent because the sphere and inertial
+/// variants carry `f32` values.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum AttachmentError {
     /// The named link is not part of the robot model.
     #[error("link {link:?} is not part of the robot model")]
@@ -107,6 +115,50 @@ pub enum AttachmentError {
         /// Category of the rejected obstacle.
         kind: ObstacleType,
     },
+    /// The same obstacle appears more than once in one attachment group.
+    ///
+    /// A repeated obstacle would contribute its geometry twice and the world
+    /// copy could be disabled twice, so the request is rejected before any
+    /// state changes.
+    #[error("obstacle {handle:?} is listed more than once in the attachment group")]
+    DuplicateObstacle {
+        /// Handle the request repeated.
+        handle: ObstacleHandle,
+    },
+    /// A multi-environment attachment request does not cover every environment.
+    #[error(
+        "multi-environment attachment for link {link:?} received {given} group(s) for \
+         {num_envs} environment(s)"
+    )]
+    EnvironmentMismatch {
+        /// Link the attachment targets.
+        link: String,
+        /// Number of handle groups or offsets supplied.
+        given: usize,
+        /// Number of environments in the scene.
+        num_envs: usize,
+    },
+    /// An environment index is outside the attachment's per-environment sets.
+    #[error(
+        "attachment environment {env} is outside the {num_envs} environment(s) of link {link:?}"
+    )]
+    UnknownEnvironment {
+        /// Link whose environment sets were addressed.
+        link: String,
+        /// Environment index supplied by the caller.
+        env: usize,
+        /// Number of environments the attachment covers.
+        num_envs: usize,
+    },
+    /// A multi-environment attachment was released through the single-scene API.
+    #[error(
+        "link {link:?} carries a multi-environment attachment; release it with \
+         AttachmentManager::detach_multi"
+    )]
+    MultiEnvAttachment {
+        /// Link that carries the attachment.
+        link: String,
+    },
     /// The inertial payload is not physically valid.
     #[error("inertial field {field} is invalid: {value}")]
     InvalidInertial {
@@ -130,6 +182,20 @@ pub enum AttachmentError {
     /// The combined obstacle mesh could not be built.
     #[error(transparent)]
     Mesh(#[from] crate::error::MeshError),
+    /// The combined attachment mesh exceeds the `u32` vertex index range.
+    ///
+    /// [`TriangleMesh`] stores vertex indices as `u32`, so a combined group needs
+    /// at most 4,294,967,296 vertices (`u32::MAX` is the largest index), and one
+    /// obstacle needs at most 1,431,655,765 triangles because each triangle
+    /// consumes three indices. Beyond that the index arithmetic is reported here
+    /// instead of truncating.
+    #[error("attachment mesh vertex index {position} exceeds the {maximum}-vertex u32 index range")]
+    VertexIndexOverflow {
+        /// Index needed by the combined mesh.
+        position: usize,
+        /// Largest addressable index.
+        maximum: usize,
+    },
 }
 
 /// What one [`AttachmentManager::detach`] call restored.
@@ -167,13 +233,28 @@ struct LinkState {
     name: String,
     nominal_spheres: Vec<curobo_model::CollisionSphere>,
     current_spheres: Vec<curobo_model::CollisionSphere>,
+    /// Per-environment installed spheres after a multi-environment attachment;
+    /// `None` for a single-scene attachment, whose `current_spheres` serve every
+    /// query. Environment 0's set is kept in `current_spheres` as well.
+    env_spheres: Option<Vec<Vec<curobo_model::CollisionSphere>>>,
     nominal_inertial: LinkInertial,
 }
 
 #[derive(Default)]
 struct AttachmentRecord {
-    disabled_objects: Vec<ObstacleHandle>,
+    disabled_objects: Vec<DisabledObject>,
     attached_inertial: Option<LinkInertial>,
+}
+
+/// One world obstacle disabled by an attachment.
+///
+/// `env` is `None` for a single-scene attachment, and the environment index for
+/// a [`AttachmentManager::attach_from_scene_multi`] attachment, so a release
+/// path re-enables the handle in the sole scene that can resolve it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisabledObject {
+    env: Option<usize>,
+    handle: ObstacleHandle,
 }
 
 impl AttachmentManager {
@@ -202,6 +283,7 @@ impl AttachmentManager {
                 LinkState {
                     name: link.name.clone(),
                     current_spheres: nominal_spheres.clone(),
+                    env_spheres: None,
                     nominal_spheres,
                     nominal_inertial: LinkInertial {
                         mass: link.mass,
@@ -239,6 +321,16 @@ impl AttachmentManager {
     /// Before an attachment these are the model's nominal spheres; after one
     /// they are the installed payload spheres plus inactive padding.
     ///
+    /// **A multi-environment attachment makes this accessor environment-blind.**
+    /// It reports environment 0's set, which is also what
+    /// `link_spheres_multi(link, 0)` returns. Whenever the link may carry an
+    /// attachment created by [`AttachmentManager::attach_from_scene_multi`],
+    /// pass the environment index your query is serving to
+    /// [`AttachmentManager::link_spheres_multi`] instead, including when that
+    /// index is `0`; environment 0's world pose in one environment is not
+    /// another environment's. The accessor stays valid, and deliberately does
+    /// not assert, for single-scene use, where one set serves every query.
+    ///
     /// # Errors
     ///
     /// Returns [`AttachmentError::UnknownLink`] for a name that is not a model
@@ -248,6 +340,42 @@ impl AttachmentManager {
         link: &str,
     ) -> Result<&[curobo_model::CollisionSphere], AttachmentError> {
         Ok(&self.link(link)?.current_spheres)
+    }
+
+    /// The collision spheres one environment's query must use, in the link
+    /// frame.
+    ///
+    /// A multi-environment attachment installs a per-environment set, because
+    /// the same link at the same joint configuration still grasps an object that
+    /// sits at a different world pose in each environment. A single-scene
+    /// attachment has one set, which `env == 0` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AttachmentError::UnknownLink`] for a name that is not a model
+    /// link and [`AttachmentError::UnknownEnvironment`] for an environment index
+    /// outside the installed sets.
+    pub fn link_spheres_multi(
+        &self,
+        link: &str,
+        env: usize,
+    ) -> Result<&[curobo_model::CollisionSphere], AttachmentError> {
+        let state = self.link(link)?;
+        match &state.env_spheres {
+            Some(sets) => sets.get(env).map(Vec::as_slice).ok_or_else(|| {
+                AttachmentError::UnknownEnvironment {
+                    link: link.to_string(),
+                    env,
+                    num_envs: sets.len(),
+                }
+            }),
+            None if env == 0 => Ok(&state.current_spheres),
+            None => Err(AttachmentError::UnknownEnvironment {
+                link: link.to_string(),
+                env,
+                num_envs: 1,
+            }),
+        }
     }
 
     /// The model's original spheres for this link, in the link frame.
@@ -357,7 +485,9 @@ impl AttachmentManager {
     ///
     /// Returns the [`AttachmentManager::attach`] errors, the
     /// [`AttachmentError::UnsupportedObstacle`] error for a scene category with
-    /// no triangle mesh, and the [`SphereFitError`] of the fit.
+    /// no triangle mesh, the [`SceneError`] of a stale or missing obstacle, the
+    /// [`AttachmentError::DuplicateObstacle`] error for a repeated handle, and
+    /// the [`SphereFitError`] of the fit.
     pub fn attach_from_scene(
         &mut self,
         scene: &mut Scene,
@@ -388,9 +518,20 @@ impl AttachmentManager {
     /// [`AttachmentManager::attach_from_scene`] for the containment, disable, and
     /// detach contracts.
     ///
+    /// Every handle is validated before any state changes: each must be live in
+    /// `scene`, of a category with an attachable pose, and distinct. The fit and
+    /// the install slots are validated next, so the mutation phase — detaching
+    /// the previous attachment, disabling the world copies, and installing the
+    /// new spheres — only runs when the whole request is known to succeed. A
+    /// failed request therefore leaves both the manager and the scene unchanged.
+    ///
     /// # Errors
     ///
-    /// Returns the [`AttachmentManager::attach_from_scene`] errors, and the
+    /// Returns the [`AttachmentManager::attach_from_scene`] errors,
+    /// [`AttachmentError::DuplicateObstacle`] when `handles` repeats an obstacle,
+    /// [`AttachmentError::MultiEnvAttachment`] when the link carries an
+    /// attachment created by [`AttachmentManager::attach_from_scene_multi`]
+    /// (release it with [`AttachmentManager::detach_multi`] first), and the
     /// [`SceneError`] of reading the first obstacle's pose when
     /// `world_objects_pose_offset` is `None`.
     pub fn attach_from_scene_with_offset(
@@ -403,9 +544,7 @@ impl AttachmentManager {
         world_objects_pose_offset: Option<Se3>,
     ) -> Result<SphereFitResult, AttachmentError> {
         let position = self.position(link)?;
-        if handles.is_empty() {
-            return Err(AttachmentError::NoSpheres);
-        }
+        validate_obstacle_group(scene, handles)?;
         let first = handles.first().copied().ok_or(AttachmentError::NoSpheres)?;
         let reference_pose = match world_objects_pose_offset {
             Some(offset) => offset,
@@ -413,26 +552,152 @@ impl AttachmentManager {
         };
         let mesh = combined_mesh(scene, handles, reference_pose)?;
         let fitted = fit_spheres_to_mesh(&mesh, config)?;
-        let world_spheres: Vec<curobo_model::CollisionSphere> = fitted
-            .spheres
-            .iter()
-            .enumerate()
-            .map(|(index, sphere)| {
-                let local = Vec3::from_array(sphere.center)
-                    .map_err(|_| AttachmentError::NonFiniteSphere { index })?;
-                Ok(curobo_model::CollisionSphere {
-                    center: reference_pose.transform_point(local).to_array(),
-                    radius: sphere.radius,
-                })
-            })
-            .collect::<Result<_, AttachmentError>>()?;
+        let world_spheres = place_spheres(&fitted, reference_pose)?;
+        self.validate_install(position, &world_spheres)?;
+
+        // Mutation phase: every step below has been validated, so the request
+        // either completes or fails before touching any state.
         self.detach(scene, Some(link))?;
-        self.install(position, &world_spheres, object_in_link)?;
-        let record = self.attachments.entry(link.to_string()).or_default();
         for handle in handles {
             scene.set_obstacle_enabled(*handle, false)?;
-            record.disabled_objects.push(*handle);
         }
+        let record = self.attachments.entry(link.to_string()).or_default();
+        record
+            .disabled_objects
+            .extend(handles.iter().map(|handle| DisabledObject {
+                env: None,
+                handle: *handle,
+            }));
+        self.install(position, &world_spheres, object_in_link)?;
+        Ok(fitted)
+    }
+
+    /// Fit one obstacle group and install the same spheres in every environment.
+    ///
+    /// `handles` holds one group per environment of `scene` (index `0` is the
+    /// first environment), matched to environments by position. Handles are
+    /// environment-local, so a group passed out of order or swapped between
+    /// positions is not detectable; each entry must be the group the caller
+    /// collected from that environment. Each environment's group is fitted once: the
+    /// fit uses environment 0's geometry in environment 0's first obstacle frame,
+    /// exactly as [`AttachmentManager::attach_from_scene`]. Each environment's
+    /// world placement is then its own first obstacle's current pose, so the same
+    /// named obstacle at pose `A` in one environment and pose `B` in another
+    /// receives the fitted spheres at `A` and at `B`. A supplied
+    /// `world_objects_pose_offsets` entry wins over the obstacle pose for that
+    /// environment, one pose per environment, in the same way as
+    /// [`AttachmentManager::attach_from_scene_with_offset`].
+    ///
+    /// The returned [`SphereFitResult`] is in the fit frame (environment 0's
+    /// first obstacle frame). Every handle is validated before any mutation, and
+    /// an existing multi-environment attachment on `link` is released first with
+    /// [`AttachmentManager::detach_multi`]; release the installed state with that
+    /// method, since a single [`Scene`] cannot reach the other environments'
+    /// disabled obstacles.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`AttachmentManager::attach`] and
+    /// [`AttachmentManager::attach_from_scene`] errors,
+    /// [`AttachmentError::EnvironmentMismatch`] when `handles` or the offsets do
+    /// not cover every environment, [`AttachmentError::DuplicateObstacle`] when
+    /// one environment's group repeats an obstacle,
+    /// [`AttachmentError::MultiEnvAttachment`] when `link` carries a single-scene
+    /// attachment (release it with [`AttachmentManager::detach`] first), and the
+    /// [`SceneError`] of an out-of-range environment or of reading an
+    /// environment's first obstacle pose.
+    pub fn attach_from_scene_multi(
+        &mut self,
+        scene: &mut MultiEnvScene,
+        link: &str,
+        handles: &[&[ObstacleHandle]],
+        config: SphereFitConfig,
+        object_in_link: Se3,
+        world_objects_pose_offsets: Option<&[Se3]>,
+    ) -> Result<SphereFitResult, AttachmentError> {
+        let position = self.position(link)?;
+        let num_envs = scene.num_envs();
+        if handles.len() != num_envs {
+            return Err(AttachmentError::EnvironmentMismatch {
+                link: link.to_string(),
+                given: handles.len(),
+                num_envs,
+            });
+        }
+        if let Some(offsets) = world_objects_pose_offsets
+            && offsets.len() != num_envs
+        {
+            return Err(AttachmentError::EnvironmentMismatch {
+                link: link.to_string(),
+                given: offsets.len(),
+                num_envs,
+            });
+        }
+        for (env, group) in handles.iter().enumerate() {
+            validate_obstacle_group(scene.env(env)?, group)?;
+        }
+
+        // One fit, in environment 0's first obstacle frame.
+        let reference_group = handles.first().copied().ok_or(AttachmentError::NoSpheres)?;
+        let first = reference_group
+            .first()
+            .copied()
+            .ok_or(AttachmentError::NoSpheres)?;
+        let reference_pose = obstacle_pose(scene.env(0)?, first)?;
+        let mesh = combined_mesh(scene.env(0)?, reference_group, reference_pose)?;
+        let fitted = fit_spheres_to_mesh(&mesh, config)?;
+
+        // One world placement per environment: an explicit offset wins over the
+        // environment's own first obstacle pose.
+        let placements = match world_objects_pose_offsets {
+            Some(offsets) => offsets.to_vec(),
+            None => handles
+                .iter()
+                .enumerate()
+                .map(|(env, group)| {
+                    let first = group.first().copied().ok_or(AttachmentError::NoSpheres)?;
+                    obstacle_pose(scene.env(env)?, first)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let world_spheres = placements
+            .iter()
+            .map(|placement| place_spheres(&fitted, *placement))
+            .collect::<Result<Vec<_>, _>>()?;
+        for spheres in &world_spheres {
+            self.validate_install(position, spheres)?;
+        }
+        // A single-scene attachment cannot be re-enabled through a
+        // multi-environment scene, so it must be released explicitly first.
+        if let Some(record) = self.attachments.get(link)
+            && record
+                .disabled_objects
+                .iter()
+                .any(|object| object.env.is_none())
+        {
+            return Err(AttachmentError::MultiEnvAttachment {
+                link: link.to_string(),
+            });
+        }
+
+        // Mutation phase: validated above, so it completes without a partial
+        // attachment.
+        self.detach_multi(scene, Some(link))?;
+        for (env, group) in handles.iter().enumerate() {
+            for handle in group.iter() {
+                scene.env_mut(env)?.set_obstacle_enabled(*handle, false)?;
+            }
+        }
+        let record = self.attachments.entry(link.to_string()).or_default();
+        for (env, group) in handles.iter().enumerate() {
+            record
+                .disabled_objects
+                .extend(group.iter().map(|handle| DisabledObject {
+                    env: Some(env),
+                    handle: *handle,
+                }));
+        }
+        self.install_multi(position, &world_spheres, object_in_link)?;
         Ok(fitted)
     }
 
@@ -445,43 +710,124 @@ impl AttachmentManager {
     /// inertial unchanged, and never panics. An unknown explicit `link` name is
     /// still [`AttachmentError::UnknownLink`].
     ///
+    /// The restored obstacles are checked live before anything changes, so a
+    /// scene that no longer holds one of them fails the call without leaving a
+    /// half-restored attachment.
+    ///
     /// # Errors
     ///
-    /// Returns [`AttachmentError::UnknownLink`] for an unknown explicit link and
-    /// the [`SceneError`] of re-enabling a disabled obstacle.
+    /// Returns [`AttachmentError::UnknownLink`] for an unknown explicit link,
+    /// [`AttachmentError::MultiEnvAttachment`] when the link carries an
+    /// attachment created by [`AttachmentManager::attach_from_scene_multi`]
+    /// (release it with [`AttachmentManager::detach_multi`]), and the
+    /// [`SceneError`] of re-enabling a disabled obstacle.
     pub fn detach(
         &mut self,
         scene: &mut Scene,
         link: Option<&str>,
     ) -> Result<DetachOutcome, AttachmentError> {
-        let position = match link {
-            Some(name) => Some(self.position(name)?),
-            None => self
-                .last_attached
-                .as_deref()
-                .and_then(|name| self.index.get(name).copied()),
-        };
-        let Some(position) = position else {
+        let Some(position) = self.attachment_position(link)? else {
             return Ok(DetachOutcome::default());
         };
         let name = self.links[position].name.clone();
-        if !self.attachments.contains_key(&name) {
+        let Some(record) = self.attachments.get(&name) else {
             return Ok(DetachOutcome::default());
+        };
+        if record
+            .disabled_objects
+            .iter()
+            .any(|object| object.env.is_some())
+        {
+            return Err(AttachmentError::MultiEnvAttachment { link: name });
         }
-        let nominal = self.links[position].nominal_spheres.clone();
-        self.links[position].current_spheres = nominal;
+        for object in &record.disabled_objects {
+            scene.is_obstacle_enabled(object.handle)?;
+        }
+        let record = self.restore_link(position);
         let mut restored_objects = Vec::new();
-        if let Some(record) = self.attachments.remove(&name) {
-            for handle in record.disabled_objects {
-                scene.set_obstacle_enabled(handle, true)?;
-                restored_objects.push(handle);
-            }
+        for object in record.disabled_objects {
+            scene.set_obstacle_enabled(object.handle, true)?;
+            restored_objects.push(object.handle);
         }
-        self.last_attached = None;
         Ok(DetachOutcome {
             link: Some(name),
             restored_objects,
         })
+    }
+
+    /// [`AttachmentManager::detach`] for a multi-environment attachment.
+    ///
+    /// Restores the link's nominal spheres and inertial and re-enables each
+    /// disabled world obstacle in the environment that owns its handle, which is
+    /// recorded at attach time. A link with a single-scene attachment cannot be
+    /// released here: one environment index cannot name the scene that holds the
+    /// obstacle, so those calls return
+    /// [`AttachmentError::MultiEnvAttachment`] and must use
+    /// [`AttachmentManager::detach`]. The restored obstacles are checked live
+    /// before anything changes, matching [`AttachmentManager::detach`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AttachmentError::UnknownLink`] for an unknown explicit link,
+    /// [`AttachmentError::MultiEnvAttachment`] when the link carries a
+    /// single-scene attachment, [`SceneError::EnvIndex`] for a recorded
+    /// environment that the scene no longer has, and the [`SceneError`] of
+    /// re-enabling a disabled obstacle.
+    pub fn detach_multi(
+        &mut self,
+        scene: &mut MultiEnvScene,
+        link: Option<&str>,
+    ) -> Result<DetachOutcome, AttachmentError> {
+        let Some(position) = self.attachment_position(link)? else {
+            return Ok(DetachOutcome::default());
+        };
+        let name = self.links[position].name.clone();
+        let Some(record) = self.attachments.get(&name) else {
+            return Ok(DetachOutcome::default());
+        };
+        if record
+            .disabled_objects
+            .iter()
+            .any(|object| object.env.is_none())
+        {
+            return Err(AttachmentError::MultiEnvAttachment { link: name });
+        }
+        for object in &record.disabled_objects {
+            let env = object.env.unwrap_or(0);
+            scene.is_obstacle_enabled(env, object.handle)?;
+        }
+        let record = self.restore_link(position);
+        let mut restored_objects = Vec::new();
+        for object in record.disabled_objects {
+            let env = object.env.unwrap_or(0);
+            scene.set_obstacle_enabled(env, object.handle, true)?;
+            restored_objects.push(object.handle);
+        }
+        Ok(DetachOutcome {
+            link: Some(name),
+            restored_objects,
+        })
+    }
+
+    /// The link position an explicit or defaulted detach targets.
+    fn attachment_position(&self, link: Option<&str>) -> Result<Option<usize>, AttachmentError> {
+        match link {
+            Some(name) => Ok(Some(self.position(name)?)),
+            None => Ok(self
+                .last_attached
+                .as_deref()
+                .and_then(|name| self.index.get(name).copied())),
+        }
+    }
+
+    /// Restore a link's nominal spheres and drop its attachment record.
+    fn restore_link(&mut self, position: usize) -> AttachmentRecord {
+        let nominal = self.links[position].nominal_spheres.clone();
+        self.links[position].current_spheres = nominal;
+        self.links[position].env_spheres = None;
+        self.last_attached = None;
+        let name = self.links[position].name.clone();
+        self.attachments.remove(&name).unwrap_or_default()
     }
 
     /// Combine the link's nominal inertial properties with a payload's and store
@@ -541,6 +887,49 @@ impl AttachmentManager {
         spheres: &[curobo_model::CollisionSphere],
         object_in_link: Se3,
     ) -> Result<usize, AttachmentError> {
+        self.validate_install(position, spheres)?;
+        let current = self.link_frame_spheres(position, spheres, object_in_link)?;
+        self.links[position].current_spheres = current;
+        self.links[position].env_spheres = None;
+        let name = self.links[position].name.clone();
+        self.attachments.entry(name.clone()).or_default();
+        self.last_attached = Some(name);
+        Ok(spheres.len())
+    }
+
+    /// Install one link-frame sphere set per environment, and keep environment
+    /// 0's set as the link's current spheres.
+    fn install_multi(
+        &mut self,
+        position: usize,
+        world_spheres: &[Vec<curobo_model::CollisionSphere>],
+        object_in_link: Se3,
+    ) -> Result<usize, AttachmentError> {
+        let installee = world_spheres
+            .first()
+            .map(Vec::as_slice)
+            .ok_or(AttachmentError::NoSpheres)?;
+        let mut sets = Vec::with_capacity(world_spheres.len());
+        for spheres in world_spheres {
+            self.validate_install(position, spheres)?;
+            sets.push(self.link_frame_spheres(position, spheres, object_in_link)?);
+        }
+        let state = &mut self.links[position];
+        let current = sets.first().cloned().ok_or(AttachmentError::NoSpheres)?;
+        state.current_spheres = current;
+        state.env_spheres = Some(sets);
+        let name = state.name.clone();
+        self.attachments.entry(name.clone()).or_default();
+        self.last_attached = Some(name);
+        Ok(installee.len())
+    }
+
+    /// Check a sphere set against the link's slots without changing state.
+    fn validate_install(
+        &self,
+        position: usize,
+        spheres: &[curobo_model::CollisionSphere],
+    ) -> Result<(), AttachmentError> {
         if spheres.is_empty() {
             return Err(AttachmentError::NoSpheres);
         }
@@ -557,7 +946,7 @@ impl AttachmentManager {
                 });
             }
         }
-        let state = &mut self.links[position];
+        let state = &self.links[position];
         let capacity = state.nominal_spheres.len();
         if spheres.len() > capacity {
             return Err(AttachmentError::InsufficientSlots {
@@ -566,6 +955,18 @@ impl AttachmentManager {
                 requested: spheres.len(),
             });
         }
+        Ok(())
+    }
+
+    /// Map one sphere set from the object frame into the link frame, padding the
+    /// unused slots with inactive spheres.
+    fn link_frame_spheres(
+        &self,
+        position: usize,
+        spheres: &[curobo_model::CollisionSphere],
+        object_in_link: Se3,
+    ) -> Result<Vec<curobo_model::CollisionSphere>, AttachmentError> {
+        let capacity = self.links[position].nominal_spheres.len();
         let mut current: Vec<curobo_model::CollisionSphere> = spheres
             .iter()
             .map(|sphere| curobo_model::CollisionSphere {
@@ -584,11 +985,7 @@ impl AttachmentManager {
                 radius: INACTIVE_SPHERE_RADIUS,
             },
         );
-        state.current_spheres = current;
-        let name = state.name.clone();
-        self.attachments.entry(name.clone()).or_default();
-        self.last_attached = Some(name);
-        Ok(spheres.len())
+        Ok(current)
     }
 }
 
@@ -707,12 +1104,59 @@ fn add_parallel_axis(inertia: &mut [f32; 6], mass: f32, offset: Vec3) {
 }
 
 /// Current world pose of one attachable obstacle.
+///
+/// The pose comes from the scene's shared attachable-pose helper, the one
+/// [`MultiEnvScene::obstacle_pose`] also uses; only the attachment-owned error
+/// type is mapped here.
 fn obstacle_pose(scene: &Scene, handle: ObstacleHandle) -> Result<Se3, AttachmentError> {
-    match handle.obstacle_type() {
-        ObstacleType::Cuboid => Ok(scene.cuboid(handle)?.pose),
-        ObstacleType::Mesh => Ok(scene.mesh(handle)?.pose),
-        kind => Err(AttachmentError::UnsupportedObstacle { kind }),
+    match scene.attachable_pose(handle) {
+        Ok(pose) => Ok(pose),
+        Err(SceneError::UnsupportedObstacle { kind }) => {
+            Err(AttachmentError::UnsupportedObstacle { kind })
+        }
+        Err(error) => Err(error.into()),
     }
+}
+
+/// Validate one environment's attachment group before any state changes.
+///
+/// Every handle must be live in `scene`, of a category with an attachable pose,
+/// and distinct: a repeated obstacle would contribute its geometry twice and
+/// could be disabled twice.
+fn validate_obstacle_group(
+    scene: &Scene,
+    handles: &[ObstacleHandle],
+) -> Result<(), AttachmentError> {
+    if handles.is_empty() {
+        return Err(AttachmentError::NoSpheres);
+    }
+    for (index, handle) in handles.iter().enumerate() {
+        scene.attachable_pose(*handle)?;
+        if handles[..index].contains(handle) {
+            return Err(AttachmentError::DuplicateObstacle { handle: *handle });
+        }
+    }
+    Ok(())
+}
+
+/// Place the fitted sphere set at `placement`, in the object frame.
+fn place_spheres(
+    fitted: &SphereFitResult,
+    placement: Se3,
+) -> Result<Vec<curobo_model::CollisionSphere>, AttachmentError> {
+    fitted
+        .spheres
+        .iter()
+        .enumerate()
+        .map(|(index, sphere)| {
+            let local = Vec3::from_array(sphere.center)
+                .map_err(|_| AttachmentError::NonFiniteSphere { index })?;
+            Ok(curobo_model::CollisionSphere {
+                center: placement.transform_point(local).to_array(),
+                radius: sphere.radius,
+            })
+        })
+        .collect()
 }
 
 /// Combine the selected scene obstacles into one mesh in `reference_pose`'s
@@ -724,6 +1168,11 @@ fn obstacle_pose(scene: &Scene, handle: ObstacleHandle) -> Result<Se3, Attachmen
 /// own pose as reference that transform is the identity for the first obstacle
 /// and `first_pose.inverse().compose(handle_pose)` for every later one, matching
 /// Python `_obstacles_to_trimesh`.
+///
+/// The combined vertex set is bounded by `TriangleMesh`'s `u32` indices: at most
+/// 4,294,967,296 vertices, which is far beyond any graspable scene group. Every
+/// index conversion is checked, so an over-limit group is
+/// [`AttachmentError::VertexIndexOverflow`] rather than a truncated index.
 fn combined_mesh(
     scene: &Scene,
     handles: &[ObstacleHandle],
@@ -740,27 +1189,54 @@ fn combined_mesh(
             }
             ObstacleType::Mesh => {
                 let obstacle = scene.mesh(*handle)?;
-                let (vertices, triangles) = local_mesh(&obstacle.mesh);
+                let (vertices, triangles) = local_mesh(&obstacle.mesh)?;
                 (vertices, triangles, obstacle.pose)
             }
             kind => return Err(AttachmentError::UnsupportedObstacle { kind }),
         };
         let relative = reference_pose.inverse().compose(pose);
-        let offset = vertices.len() as u32;
+        let offset = vertex_index(vertices.len())?;
         vertices.extend(
             local_vertices
                 .into_iter()
                 .map(|vertex| relative.transform_point(vertex)),
         );
         for triangle in local_triangles {
-            triangles.push([
-                triangle[0] + offset,
-                triangle[1] + offset,
-                triangle[2] + offset,
-            ]);
+            let mut shifted = [0u32; 3];
+            for (slot, index) in shifted.iter_mut().zip(triangle) {
+                *slot = index
+                    .checked_add(offset)
+                    .ok_or(AttachmentError::VertexIndexOverflow {
+                        position: (index as usize).saturating_add(offset as usize),
+                        maximum: MAX_VERTEX_INDEX,
+                    })?;
+            }
+            triangles.push(shifted);
         }
     }
     Ok(TriangleMesh::from_triangles(vertices, triangles)?)
+}
+
+/// Largest vertex index a `TriangleMesh` `u32` index can hold.
+const MAX_VERTEX_INDEX: usize = u32::MAX as usize;
+
+/// Convert a vertex position to a `u32` index, or report the overflow.
+fn vertex_index(position: usize) -> Result<u32, AttachmentError> {
+    u32::try_from(position).map_err(|_| AttachmentError::VertexIndexOverflow {
+        position,
+        maximum: MAX_VERTEX_INDEX,
+    })
+}
+
+/// Convert `base + delta` to a `u32` index, or report the overflow.
+fn shifted_index(base: usize, delta: usize) -> Result<u32, AttachmentError> {
+    let position = base
+        .checked_add(delta)
+        .ok_or(AttachmentError::VertexIndexOverflow {
+            position: usize::MAX,
+            maximum: MAX_VERTEX_INDEX,
+        })?;
+    vertex_index(position)
 }
 
 /// Corners and triangles of a cuboid in its own frame.
@@ -809,15 +1285,68 @@ fn cuboid_local_mesh(cuboid: &crate::primitive::Cuboid) -> (Vec<Vec3>, Vec<[u32;
 }
 
 /// Copies of a mesh obstacle's triangles in the mesh frame.
-fn local_mesh(mesh: &TriangleMesh) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+fn local_mesh(mesh: &TriangleMesh) -> Result<(Vec<Vec3>, Vec<[u32; 3]>), AttachmentError> {
     let count = mesh.triangle_count();
     let mut vertices = Vec::with_capacity(count * 3);
     let mut triangles = Vec::with_capacity(count);
     for index in 0..count {
         let corners = mesh.triangle(index).expect("a triangle index is in range");
         vertices.extend(corners);
-        let base = (index * 3) as u32;
-        triangles.push([base, base + 1, base + 2]);
+        // `TriangleMesh` indices are `u32`; a mesh above 4.3 billion vertices
+        // cannot be re-indexed, so the conversion is checked rather than cast.
+        let base = index
+            .checked_mul(3)
+            .ok_or(AttachmentError::VertexIndexOverflow {
+                position: usize::MAX,
+                maximum: MAX_VERTEX_INDEX,
+            })?;
+        triangles.push([
+            vertex_index(base)?,
+            shifted_index(base, 1)?,
+            shifted_index(base, 2)?,
+        ]);
     }
-    (vertices, triangles)
+    Ok((vertices, triangles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentError, MAX_VERTEX_INDEX, shifted_index, vertex_index};
+
+    #[test]
+    fn vertex_index_overflow_is_a_typed_error() {
+        // The last addressable index converts, one past it does not: building a
+        // combined mesh above 2^32 vertices is impossible in a test, so the
+        // checked helpers are exercised directly.
+        assert_eq!(vertex_index(0).expect("index 0 converts"), 0);
+        assert_eq!(
+            vertex_index(MAX_VERTEX_INDEX).expect("the last index converts"),
+            u32::MAX
+        );
+
+        // A 32-bit `usize` cannot express a value past `u32::MAX`, so this
+        // half only runs where the counterexample exists.
+        if let Some(past) = MAX_VERTEX_INDEX.checked_add(1) {
+            match vertex_index(past) {
+                Err(AttachmentError::VertexIndexOverflow {
+                    position, maximum, ..
+                }) => {
+                    assert_eq!(position, past);
+                    assert_eq!(maximum, MAX_VERTEX_INDEX);
+                }
+                other => panic!("expected a vertex-index overflow, found {other:?}"),
+            }
+        }
+
+        // `base + delta` past the limit is caught before the conversion, and a
+        // representable shift still converts.
+        match shifted_index(MAX_VERTEX_INDEX, 1) {
+            Err(AttachmentError::VertexIndexOverflow { .. }) => {}
+            other => panic!("expected a shifted-index overflow, found {other:?}"),
+        }
+        assert_eq!(
+            shifted_index(MAX_VERTEX_INDEX - 2, 2).expect("a representable shift converts"),
+            u32::MAX
+        );
+    }
 }

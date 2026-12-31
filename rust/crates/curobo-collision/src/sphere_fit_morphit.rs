@@ -281,7 +281,7 @@ pub fn morphit_loss_and_gradient(
         }
         parameters
             .centers
-            .push(Vec3::from_array(*center).expect("the center is finite"));
+            .push(Vec3::from_array(*center).map_err(|_| MorphItError::NonFiniteSphere { index })?);
     }
     let samples = Samples::new(mesh, cfg);
     Ok(objective(mesh, &parameters, &samples, cfg))
@@ -296,8 +296,9 @@ pub fn morphit_loss_and_gradient(
 /// # Errors
 ///
 /// Returns [`MorphItError::NumSpheres`] for a zero sphere count, the
-/// [`MorphItConfig`] validation errors, and [`MorphItError::Seed`] when the
-/// voxel seed fit finds no interior centers.
+/// [`MorphItConfig`] validation errors, [`MorphItError::Seed`] when the voxel
+/// seed fit fails, and [`MorphItError::NonFiniteSphere`] when an extreme-but-finite
+/// mesh coordinate overflows during the seed transform or an Adam step.
 pub fn morphit_sphere_fit(
     mesh: &TriangleMesh,
     cfg: &MorphItConfig,
@@ -314,8 +315,11 @@ pub fn morphit_sphere_fit(
         centers: seed
             .spheres
             .iter()
-            .map(|sphere| Vec3::from_array(sphere.center).expect("a fitted center is finite"))
-            .collect(),
+            .enumerate()
+            .map(|(index, sphere)| {
+                Vec3::from_array(sphere.center).map_err(|_| MorphItError::NonFiniteSphere { index })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
         radii: seed.spheres.iter().map(|sphere| sphere.radius).collect(),
     };
 
@@ -335,7 +339,7 @@ pub fn morphit_sphere_fit(
     for iteration in 0..cfg.iterations {
         let step = objective(mesh, &parameters, &samples, cfg);
         losses.push(step.losses);
-        adam.step(&mut parameters, &step, cfg);
+        adam.step(&mut parameters, &step, cfg)?;
         for radius in &mut parameters.radii {
             *radius = radius.max(MIN_RADIUS);
         }
@@ -372,7 +376,7 @@ pub fn morphit_sphere_fit(
             radius: *radius,
         })
         .collect();
-    let metrics = compute_sphere_fit_metrics(mesh, &spheres, cfg.metrics);
+    let metrics = compute_sphere_fit_metrics(mesh, &spheres, cfg.metrics)?;
     Ok(MorphItResult {
         spheres,
         metrics,
@@ -733,7 +737,7 @@ impl AdamState {
         parameters: &mut Parameters,
         objective: &MorphItObjective,
         cfg: &MorphItConfig,
-    ) {
+    ) -> Result<(), MorphItError> {
         self.step += 1;
         let correction1 = 1.0 - BETA1.powi(self.step as i32);
         let correction2_sqrt = (1.0 - BETA2.powi(self.step as i32)).sqrt();
@@ -762,8 +766,8 @@ impl AdamState {
                     correction2_sqrt,
                 );
             }
-            parameters.centers[sphere] =
-                Vec3::from_array(updated).expect("an Adam step on finite values is finite");
+            parameters.centers[sphere] = Vec3::from_array(updated)
+                .map_err(|_| MorphItError::NonFiniteSphere { index: sphere })?;
         }
         for sphere in 0..parameters.radii.len() {
             parameters.radii[sphere] = adam_update(
@@ -775,6 +779,7 @@ impl AdamState {
                 correction2_sqrt,
             );
         }
+        Ok(())
     }
 }
 

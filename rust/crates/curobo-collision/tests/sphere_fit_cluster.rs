@@ -521,3 +521,22 @@ fn degenerate_mesh_bounds_are_typed_errors() {
         Err(ClusterFitError::MeshVolume { volume: 0.0 })
     ));
 }
+
+#[test]
+fn oversized_mesh_grid_is_rejected_before_any_allocation() {
+    // A pitch that implies billions of cells must be refused by the declared
+    // grid limit, not attempted: the check runs on the computed cell count, so
+    // an oversized request never reaches the workspace allocations.
+    let mesh = box_mesh();
+    let mut config = ClusterMeshFitConfig::new(4).expect("a valid mesh configuration");
+    config.voxel_size = Some(1.0e-4);
+    match cluster_fit_mesh(&mesh, config) {
+        Err(ClusterFitError::MeshGridTooLarge { cells }) => {
+            assert!(
+                cells > 50_000_000,
+                "the rejected grid exceeds MAX_GRID_POINTS, found {cells}"
+            );
+        }
+        other => panic!("expected a grid-too-large error, found {other:?}"),
+    }
+}

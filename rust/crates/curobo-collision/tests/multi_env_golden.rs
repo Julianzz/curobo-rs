@@ -19,10 +19,10 @@
 use std::path::{Path, PathBuf};
 
 use curobo_collision::{
-    Cuboid, MeshError, MorphItConfig, MorphItError, MorphItLossWeights, MorphItWarning,
-    MultiEnvScene, ObstacleType, SceneCapacity, SceneCollision, SceneCollisionCfg, SceneError,
-    SphereFitMetricCfg, TriangleMesh, estimate_sphere_count, morphit_loss_and_gradient,
-    morphit_sphere_fit,
+    AttachmentManager, Cuboid, MeshError, MorphItConfig, MorphItError, MorphItLossWeights,
+    MorphItWarning, MultiEnvScene, ObstacleType, SceneCapacity, SceneCollision, SceneCollisionCfg,
+    SceneError, SphereFitConfig, SphereFitMetricCfg, TriangleMesh, estimate_sphere_count,
+    morphit_loss_and_gradient, morphit_sphere_fit,
 };
 use curobo_types::{Quat, Se3, Tensor, Vec3};
 use serde_json::Value;
@@ -819,5 +819,186 @@ fn multi_env_golden_morphit_is_deterministic() {
     assert_eq!(
         first.losses, second.losses,
         "the loss trace is deterministic"
+    );
+}
+
+fn franka_model() -> curobo_model::KinematicsModel {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    curobo_model::KinematicsModel::from_robot_file(
+        root.join("curobo/content/configs/robot/franka.yml"),
+        root.join("curobo/content/assets"),
+    )
+    .expect("the Franka model builds")
+}
+
+fn attachment_translation(values: [f32; 3]) -> Se3 {
+    Se3::from_position_quaternion(
+        Vec3::from_array(values).expect("a translation is finite"),
+        Quat::IDENTITY,
+    )
+    .expect("a translation is rigid")
+}
+
+/// Live (non-padding) installed spheres of one environment's attachment set.
+fn live_spheres(manager: &AttachmentManager, env: usize) -> Vec<[f32; 3]> {
+    manager
+        .link_spheres_multi("attached_object", env)
+        .expect("the attachment link and environment resolve")
+        .iter()
+        .filter(|sphere| sphere.radius > 0.0)
+        .map(|sphere| sphere.center)
+        .collect()
+}
+
+#[test]
+fn multi_env_attachment_places_spheres_at_each_environment_pose() {
+    // The same named obstacle sits at pose A in env 0 and pose B in env 1. One
+    // fit in env 0's frame must still land at A in env 0 and at B in env 1, and
+    // an explicit per-environment offset must override both.
+    let model = franka_model();
+    let mut manager = AttachmentManager::from_model(&model);
+    let capacity = SceneCapacity {
+        cuboid: 2,
+        ..SceneCapacity::default()
+    };
+    let mut scenes = MultiEnvScene::new(capacity, 2).expect("two environments exist");
+    let dims = [0.2f32, 0.2f32, 0.2f32];
+    let pose_a = attachment_translation([0.4, 0.0, 0.2]);
+    let pose_b = attachment_translation([-0.2, 0.3, 0.6]);
+    let handle_a = scenes
+        .add_cuboid(
+            0,
+            Cuboid::new("grasp_box", pose_a, dims).expect("the box is valid"),
+        )
+        .expect("env 0 accepts the box");
+    let handle_b = scenes
+        .add_cuboid(
+            1,
+            Cuboid::new("grasp_box", pose_b, dims).expect("the box is valid"),
+        )
+        .expect("env 1 accepts the same name");
+    assert_eq!(
+        scenes
+            .obstacle_pose(0, handle_a)
+            .expect("env 0 obstacle pose"),
+        pose_a
+    );
+    assert_eq!(
+        scenes
+            .obstacle_pose(1, handle_b)
+            .expect("env 1 obstacle pose"),
+        pose_b
+    );
+
+    let config = SphereFitConfig {
+        num_spheres: 4,
+        minimum_radius: 0.0,
+    };
+    let fitted = manager
+        .attach_from_scene_multi(
+            &mut scenes,
+            "attached_object",
+            &[&[handle_a], &[handle_b]],
+            config,
+            Se3::IDENTITY,
+            None,
+        )
+        .expect("the group attaches in both environments");
+    assert!(!fitted.spheres.is_empty(), "the fit finds interior spheres");
+
+    // Both world copies are disabled in their own environment only.
+    assert!(
+        !scenes
+            .is_obstacle_enabled(0, handle_a)
+            .expect("env 0 handle")
+    );
+    assert!(
+        !scenes
+            .is_obstacle_enabled(1, handle_b)
+            .expect("env 1 handle")
+    );
+
+    // The installed sets follow each environment's own obstacle pose, while the
+    // fit frame itself is env 0's.
+    let env0 = live_spheres(&manager, 0);
+    let env1 = live_spheres(&manager, 1);
+    assert_eq!(env0.len(), fitted.spheres.len());
+    assert_eq!(env1.len(), fitted.spheres.len());
+    assert_eq!(
+        env0,
+        manager
+            .link_spheres("attached_object")
+            .expect("the link resolves")
+            .iter()
+            .filter(|sphere| sphere.radius > 0.0)
+            .map(|sphere| sphere.center)
+            .collect::<Vec<_>>(),
+        "the single-set accessor reports env 0 after a multi attachment"
+    );
+    for (index, sphere) in fitted.spheres.iter().enumerate() {
+        let local = Vec3::from_array(sphere.center).expect("the fitted center is finite");
+        let expected0 = pose_a.transform_point(local).to_array();
+        let expected1 = pose_b.transform_point(local).to_array();
+        for axis in 0..3 {
+            assert!(
+                (env0[index][axis] - expected0[axis]).abs() <= 1e-5,
+                "env 0 sphere {index} axis {axis} at {:?}, expected {expected0:?}",
+                env0[index]
+            );
+            assert!(
+                (env1[index][axis] - expected1[axis]).abs() <= 1e-5,
+                "env 1 sphere {index} axis {axis} at {:?}, expected {expected1:?}",
+                env1[index]
+            );
+        }
+    }
+
+    // Explicit offsets win over both obstacle poses, one per environment.
+    let offset_a = attachment_translation([0.1, -0.4, 0.7]);
+    let offset_b = attachment_translation([0.5, 0.2, -0.3]);
+    let refitted = manager
+        .attach_from_scene_multi(
+            &mut scenes,
+            "attached_object",
+            &[&[handle_a], &[handle_b]],
+            config,
+            Se3::IDENTITY,
+            Some(&[offset_a, offset_b]),
+        )
+        .expect("explicit offsets attach in both environments");
+    let env0 = live_spheres(&manager, 0);
+    let env1 = live_spheres(&manager, 1);
+    for (index, sphere) in refitted.spheres.iter().enumerate() {
+        let local = Vec3::from_array(sphere.center).expect("the fitted center is finite");
+        let expected0 = offset_a.transform_point(local).to_array();
+        let expected1 = offset_b.transform_point(local).to_array();
+        for axis in 0..3 {
+            assert!(
+                (env0[index][axis] - expected0[axis]).abs() <= 1e-5,
+                "offset env 0 sphere {index} axis {axis} at {:?}, expected {expected0:?}",
+                env0[index]
+            );
+            assert!(
+                (env1[index][axis] - expected1[axis]).abs() <= 1e-5,
+                "offset env 1 sphere {index} axis {axis} at {:?}, expected {expected1:?}",
+                env1[index]
+            );
+        }
+    }
+
+    // A multi attachment is released in every environment at once.
+    let outcome = manager
+        .detach_multi(&mut scenes, Some("attached_object"))
+        .expect("the multi attachment releases");
+    assert_eq!(outcome.restored_objects, vec![handle_a, handle_b]);
+    assert!(
+        scenes
+            .is_obstacle_enabled(0, handle_a)
+            .expect("env 0 handle")
+    );
+    assert!(
+        scenes
+            .is_obstacle_enabled(1, handle_b)
+            .expect("env 1 handle")
     );
 }
