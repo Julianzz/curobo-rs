@@ -61,6 +61,11 @@ jobs:
       - name: Documentation build
         run: cargo doc --workspace --no-deps
 
+      # tools/check_bench_gates.sh owns the gate-set policy: exit 0 passes; exit
+      # 2 passes only when every non-passing gate is `Blocked` and the blocked
+      # set is exactly {baseline_present, cuda_1_5x, portable_2x_cpu,
+      # metal_first_1_2x} with `failures_visible` passing. Any `Fail` gate, any
+      # unexpected gate name, or any missing gate fails the job.
       - name: Benchmark smoke
         shell: bash
         run: |
@@ -71,17 +76,14 @@ jobs:
           code=$?
           set -e
           cat artifacts/bench-smoke.log
-          if [ "$code" -eq 0 ]; then
+          if ! ./tools/check_bench_gates.sh "$code" artifacts/bench-smoke.log; then
+            echo "benchmark smoke failed: cargo exit $code and an unacceptable gate set" >&2
+            exit 1
+          elif [ "$code" -eq 0 ]; then
             echo 'benchmark_smoke=pass' >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$code" -eq 2 ] \
-            && grep -q 'Testing ' artifacts/bench-smoke.log \
-            && grep -q 'baseline_present: Blocked' artifacts/bench-smoke.log \
-            && grep -q 'cuda_1_5x: Blocked' artifacts/bench-smoke.log; then
+          else
             echo 'BENCHMARK_HARDWARE_GATES_BLOCKED' | tee -a "$GITHUB_STEP_SUMMARY"
             printf '%s\n' '{"status":"blocked","token":"BENCHMARK_HARDWARE_GATES_BLOCKED"}' > artifacts/bench-blocked.json
-          else
-            echo "benchmark smoke failed with exit $code" >&2
-            exit "$code"
           fi
 
       - name: Upload benchmark evidence
