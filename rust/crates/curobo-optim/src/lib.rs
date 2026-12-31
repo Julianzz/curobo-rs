@@ -73,6 +73,7 @@ mod evolution_strategies;
 mod goal;
 mod gradient_descent;
 mod lbfgs;
+mod lbfgs_b;
 mod line_search;
 mod lm;
 mod mppi;
@@ -105,6 +106,7 @@ pub use gradient_descent::{GradientDescent, GradientDescentConfig, GradientDesce
 pub use lbfgs::{
     Lbfgs, LbfgsConfig, LbfgsHistory, LbfgsResult, LbfgsStep, LbfgsWorkspace, MAX_HISTORY,
 };
+pub use lbfgs_b::{LBFGSB_ARMIJO, LBFGSB_BACKTRACKS, LbfgsB, LbfgsBResult, LbfgsBWorkspace};
 pub use line_search::{
     BacktrackingTestDouble, LineSearch, LineSearchConfig, LineSearchContext, LineSearchOutcome,
     LineSearchStatus, LineSearchStep, LineSearchStrategy, LineSearchType, LineSearchWorkspace,

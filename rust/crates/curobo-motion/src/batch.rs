@@ -246,7 +246,9 @@ impl BatchMotionPlanner {
                     BatchProblemOutcome::Planned(result)
                 }
                 Ok(_) => BatchProblemOutcome::Failed(PlannerError::Solver(
-                    "non-finite trajectory".to_owned(),
+                    curobo_solver::TrajOptError::Trajectory(
+                        "the solved trajectory is not finite".to_owned(),
+                    ),
                 )),
                 Err(error) => BatchProblemOutcome::Failed(error),
             };

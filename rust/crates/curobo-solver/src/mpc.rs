@@ -722,7 +722,7 @@ impl MpcController {
         let result = self
             .trajopt
             .solve_pose(current, goal)
-            .map_err(|error| MpcError::CartesianGoal(format!("{error:?}")))?;
+            .map_err(|error| MpcError::CartesianGoal(error.to_string()))?;
         if !result.is_success() {
             return Err(MpcError::CartesianGoal(
                 "the trajectory optimizer found no pose solution".to_owned(),

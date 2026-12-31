@@ -38,6 +38,7 @@ mod objective;
 mod residual;
 mod result;
 mod solver;
+mod trajectory_objective;
 mod trajopt;
 
 #[cfg(test)]
@@ -50,8 +51,10 @@ pub use mpc::{
 };
 pub use result::IkResult;
 pub use solver::IkSolver;
+pub use trajectory_objective::{TrajectoryObjective, TrajectoryObjectiveValue};
 pub use trajopt::{
-    SeedEvaluation, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
+    MAX_TRAJECTORY_STEPS, MIN_MAX_DT, NoSolutionFailure, SeedEvaluation, TrajOptConfig,
+    TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
 };
 
 pub use curobo_optim::{SeedInput, SeedWindow};

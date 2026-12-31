@@ -8,10 +8,11 @@
 //! planner's own graph search uses, so a sample marked feasible receives the
 //! same acceptance as a planned start.
 
+use curobo_graph::GraphError;
 use curobo_kinematics::Kinematics;
 use curobo_model::{KinematicsCfg, KinematicsModel, SphereBuffer, UrdfModel};
 use curobo_motion::{MotionPlanner, MotionPlannerConfig, MotionPlannerError, MotionPlannerStatus};
-use curobo_types::{JointState, Tensor};
+use curobo_types::{GoalToolPose, JointState, Pose, Tensor};
 
 const TWO_LINK_URDF: &str = r#"<?xml version="1.0"?>
 <robot name="two_link">
@@ -77,6 +78,25 @@ fn joint_state(values: &[f32]) -> JointState {
         Tensor::new(&[1, values.len()], values.to_vec()).expect("the state layout is valid");
     JointState::from_position(tensor, Some(vec!["j1".to_owned(), "j2".to_owned()]))
         .expect("the joint state is valid")
+}
+
+fn tool_pose(kinematics: &Kinematics, values: &[f32]) -> Pose {
+    let state = kinematics
+        .forward(&joint_state(values))
+        .expect("forward kinematics evaluates the model");
+    let tool = state.tool_poses();
+    Pose::new(
+        Tensor::new(&[1, 3], tool.position().data().to_vec())
+            .expect("the position layout is valid"),
+        Tensor::new(&[1, 4], tool.quaternion().data().to_vec())
+            .expect("the quaternion layout is valid"),
+    )
+    .expect("the tool pose is valid")
+}
+
+fn goal_from(kinematics: &Kinematics, values: &[f32]) -> GoalToolPose {
+    GoalToolPose::from_poses(&[("tool".to_owned(), tool_pose(kinematics, values))], 1)
+        .expect("the tool goal builds")
 }
 
 fn graph_only_config() -> MotionPlannerConfig {
@@ -173,26 +193,20 @@ fn feasibility_empty_batch_is_empty_and_env_indices_are_checked() {
         planner
             .check_samples_feasibility_with_env(&one, Some(&[1]))
             .err(),
-        Some(MotionPlannerError::Graph(format!(
-            "{:?}",
-            curobo_graph::GraphError::EnvIndexOutOfRange {
-                requested: 1,
-                limit: 1,
-            }
-        )))
+        Some(MotionPlannerError::Graph(GraphError::EnvIndexOutOfRange {
+            requested: 1,
+            limit: 1,
+        }))
     );
     assert_eq!(
         planner
             .check_samples_feasibility_with_env(&one, Some(&[]))
             .err(),
-        Some(MotionPlannerError::Graph(format!(
-            "{:?}",
-            curobo_graph::GraphError::InvalidDimension {
-                what: "env_query_idx",
-                expected: 1,
-                found: 0,
-            }
-        )))
+        Some(MotionPlannerError::Graph(GraphError::InvalidDimension {
+            what: "env_query_idx",
+            expected: 1,
+            found: 0,
+        }))
     );
 
     let mut destroyed = MotionPlanner::new(two_link_kinematics(), MotionPlannerConfig::default())
@@ -202,4 +216,47 @@ fn feasibility_empty_batch_is_empty_and_env_indices_are_checked() {
         destroyed.check_samples_feasibility(&one).err(),
         Some(MotionPlannerError::Destroyed)
     );
+}
+
+#[test]
+fn feasibility_mask_is_goal_independent() {
+    // Why: the Rust port deliberately has no `goal_query_idx`. Its feasibility
+    // contract is a single-goal one: the mask reports state acceptance against
+    // the world and joint limits, never against a plan goal. If planning to
+    // different goals could change the mask, an index would be needed and this
+    // contract would be wrong.
+    let kinematics = two_link_kinematics();
+    let mut planner = MotionPlanner::new(kinematics.clone(), MotionPlannerConfig::default())
+        .expect("the planner builds");
+    let samples =
+        Tensor::new(&[2, 2], vec![0.1, 0.2, 3.5, 0.0]).expect("the sample layout is valid");
+    let before = planner
+        .check_samples_feasibility(&samples)
+        .expect("valid feasibility request");
+    assert_eq!(before, vec![true, false]);
+
+    let start = joint_state(&[0.2, 0.1]);
+    for target in [[0.4, -0.5], [-1.0, 0.9]] {
+        let goal = goal_from(&kinematics, &target);
+        let _ = planner
+            .plan_pose(&goal, &start, 2)
+            .expect("the pose plan runs");
+        assert_eq!(
+            planner
+                .check_samples_feasibility(&samples)
+                .expect("valid feasibility request"),
+            before,
+            "a plan goal {target:?} must not change state feasibility"
+        );
+        planner
+            .plan_cspace(&start, &joint_state(&target), 1)
+            .expect("a joint-space plan returns a result");
+        assert_eq!(
+            planner
+                .check_samples_feasibility(&samples)
+                .expect("valid feasibility request"),
+            before,
+            "a c-space goal {target:?} must not change state feasibility"
+        );
+    }
 }

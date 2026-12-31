@@ -431,3 +431,75 @@ fn planner_golden_reuse_and_state_updates() {
         Some(MotionPlannerError::Destroyed)
     );
 }
+
+#[test]
+fn planner_golden_malformed_state_is_a_typed_error() {
+    // A non-finite goal must surface as the typed solver failure the trajectory
+    // optimizer reported. Reporting `NoSolution` would make a malformed request
+    // indistinguishable from an exhausted optimizer.
+    use curobo_solver::TrajOptError;
+
+    let mut planner =
+        MotionPlanner::new(two_link_kinematics(false), MotionPlannerConfig::default())
+            .expect("the planner builds");
+    let start = joint_state(&[0.0, 0.0], true);
+    let mut goal = joint_state(&[0.5, 0.3], true);
+    goal.position_mut().data_mut()[0] = f32::NAN;
+    assert_eq!(
+        planner.plan_cspace(&start, &goal, 1).err(),
+        Some(MotionPlannerError::Solver(TrajOptError::InvalidInput(
+            "joint states must be finite"
+        )))
+    );
+
+    // The same request without the malformed value is a result, not an error,
+    // so the typed failure above is caused by the input and not by the path.
+    let goal = joint_state(&[0.5, 0.3], true);
+    planner
+        .plan_cspace(&start, &goal, 1)
+        .expect("a feasible request returns a result");
+}
+
+#[test]
+fn planner_golden_tiny_max_dt_is_a_typed_config_error() {
+    // Why: `max_dt` is the divisor of the dense horizon. Without a lower bound,
+    // a tiny value asks for an unbounded sample count, and the result slots
+    // allocated at construction would attempt a massive allocation. The bound
+    // must reject the configuration before anything is allocated.
+    use curobo_solver::TrajOptConfig;
+
+    let cfg = MotionPlannerConfig {
+        trajopt: TrajOptConfig {
+            max_dt: 1.0e-6,
+            ..TrajOptConfig::default()
+        },
+        ..MotionPlannerConfig::default()
+    };
+    assert_eq!(
+        cfg.validate().err(),
+        Some(MotionPlannerError::InvalidConfig(
+            "max_dt must be at least 1e-4 seconds"
+        ))
+    );
+    assert_eq!(
+        MotionPlanner::new(two_link_kinematics(false), cfg).err(),
+        Some(MotionPlannerError::InvalidConfig(
+            "max_dt must be at least 1e-4 seconds"
+        ))
+    );
+
+    // An enormous knot spacing has the same effect through the sample count.
+    let cfg = MotionPlannerConfig {
+        trajopt: TrajOptConfig {
+            knot_dt: 1_000.0,
+            ..TrajOptConfig::default()
+        },
+        ..MotionPlannerConfig::default()
+    };
+    assert_eq!(
+        MotionPlanner::new(two_link_kinematics(false), cfg).err(),
+        Some(MotionPlannerError::InvalidConfig(
+            "the configured horizon exceeds MAX_TRAJECTORY_STEPS"
+        ))
+    );
+}

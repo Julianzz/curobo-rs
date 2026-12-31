@@ -177,7 +177,13 @@ pub struct GraphPlannerConfig {
     pub max_iterations: usize,
     /// Maximum nodes in each RRT tree.
     pub max_nodes_per_tree: usize,
-    /// Maximum simultaneous queries.
+    /// Maximum simultaneous feasibility queries.
+    ///
+    /// This is a query-concurrency bound, not an environment bound: lanes do
+    /// not map to simulation environments. `MotionPlanner` pins it to 1 (one
+    /// environment, one query at a time); batched planning runs each problem
+    /// through its own planner. A multi-environment graph search would need a
+    /// separate environment bound so the two limits cannot be confused.
     pub max_batched_lanes: usize,
     /// Configuration-space resolution used to derive the extension distance.
     pub cspace_resolution: f32,
@@ -894,6 +900,20 @@ impl BidirectionalRrt {
     /// sample, matching the Python `(batch_size,)` shape rule. Indices are
     /// resolved through [`EdgeValidator::state_valid_with_env`]. Without it,
     /// samples are tested with [`EdgeValidator::state_valid`].
+    ///
+    /// # Single-goal contract
+    ///
+    /// `goal_query_idx` is deliberately absent, and upstream `e170ad6` is not
+    /// a counter-argument: that commit only added a delegation layer. In
+    /// Python the index selects from the planner's goal table and its
+    /// rollout metric; this port owns neither, because one request names its
+    /// single goal explicitly (for example through a `MotionPlanner::plan_pose`
+    /// argument) and [`EdgeValidator`] has no goal-aware cost to evaluate.
+    /// An index here would therefore select nothing and would falsely imply
+    /// that state feasibility depends on a goal. It depends on the state, the
+    /// collision world, and the joint limits only, which is why the mask is
+    /// goal-independent. A `goal_query_idx` belongs here only once a goal
+    /// table and rollout metric exist to be indexed.
     ///
     /// # Errors
     ///

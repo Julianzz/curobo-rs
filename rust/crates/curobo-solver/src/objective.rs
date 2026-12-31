@@ -8,7 +8,6 @@ use curobo_core::{Mat3, Quat, Vec3};
 use curobo_cost::{SceneCollisionCost, SelfCollisionCost};
 use curobo_model::{CuroboJointType, KinematicsModel};
 use curobo_optim::{Objective, OptimError};
-use curobo_types::Tensor;
 
 use crate::geometry::angular_gradient;
 use crate::residual::PoseContext;
@@ -62,6 +61,7 @@ impl Objective for CollisionAwareObjective<'_, '_> {
                 state.link_poses(),
                 model.links().len(),
                 &mut self.workspace.frames,
+                0,
             )?;
             let frames = &self.workspace.frames;
             let spheres = state.robot_spheres();
@@ -78,8 +78,8 @@ impl Objective for CollisionAwareObjective<'_, '_> {
                 if let Some(spheres_gradient) = output.gradient.spheres.as_ref() {
                     chain_spheres(
                         gradient,
-                        spheres,
-                        spheres_gradient,
+                        spheres.data(),
+                        spheres_gradient.data(),
                         frames,
                         model,
                         self.sphere_columns,
@@ -97,8 +97,8 @@ impl Objective for CollisionAwareObjective<'_, '_> {
                 if let Some(spheres_gradient) = output.gradient.spheres.as_ref() {
                     chain_spheres(
                         gradient,
-                        spheres,
-                        spheres_gradient,
+                        spheres.data(),
+                        spheres_gradient.data(),
                         frames,
                         model,
                         self.sphere_columns,
@@ -193,17 +193,24 @@ impl CollisionAwareObjective<'_, '_> {
     }
 }
 
-fn link_frames_into(
+/// Copy the link frames of one sample of `poses` into `frames`.
+///
+/// `poses` holds `[batch, horizon, links]` positions and quaternions; `sample`
+/// selects the horizon row. The IK objective uses sample `0` of a single-state
+/// pose, and the trajectory objective walks every dense sample.
+pub(crate) fn link_frames_into(
     poses: &curobo_types::Pose,
     links: usize,
     frames: &mut [Frame],
+    sample: usize,
 ) -> Result<(), OptimError> {
     let position = poses.position().data();
     let quaternion = poses.quaternion().data();
-    if position.len() < links * 3 || quaternion.len() < links * 4 {
+    let base = sample * links;
+    if position.len() < (base + links) * 3 || quaternion.len() < (base + links) * 4 {
         return Err(OptimError::Shape {
             what: "ik link poses",
-            expected: links * 3,
+            expected: (base + links) * 3,
             found: position.len(),
         });
     }
@@ -216,19 +223,19 @@ fn link_frames_into(
     }
     for link in 0..links {
         let rotation = Quat::from_array([
-            quaternion[link * 4],
-            quaternion[link * 4 + 1],
-            quaternion[link * 4 + 2],
-            quaternion[link * 4 + 3],
+            quaternion[(base + link) * 4],
+            quaternion[(base + link) * 4 + 1],
+            quaternion[(base + link) * 4 + 2],
+            quaternion[(base + link) * 4 + 3],
         ])
         .and_then(Quat::to_mat3)
         .map_err(|_| OptimError::Numerical {
             what: "ik link pose is not a rotation",
         })?;
         let translation = Vec3::from_array([
-            position[link * 3],
-            position[link * 3 + 1],
-            position[link * 3 + 2],
+            position[(base + link) * 3],
+            position[(base + link) * 3 + 1],
+            position[(base + link) * 3 + 2],
         ])
         .map_err(|_| OptimError::Numerical {
             what: "ik link translation is not finite",
@@ -241,16 +248,18 @@ fn link_frames_into(
     Ok(())
 }
 
-fn chain_spheres(
+/// Chain one state's sphere-center cotangents back to joint coordinates.
+///
+/// `points` and `cotangent` are the `[spheres * 4]` slices of one state, so the
+/// IK objective and the per-sample trajectory objective share the same chain.
+pub(crate) fn chain_spheres(
     gradient: &mut [f32],
-    spheres: &Tensor,
-    sphere_gradient: &Tensor,
+    points: &[f32],
+    cotangent: &[f32],
     frames: &[Frame],
     model: &KinematicsModel,
     sphere_columns: &[Vec<(usize, usize)>],
 ) -> Result<(), OptimError> {
-    let points = spheres.data();
-    let cotangent = sphere_gradient.data();
     for (sphere, columns) in sphere_columns.iter().enumerate() {
         let offset = sphere * 4;
         let force = [

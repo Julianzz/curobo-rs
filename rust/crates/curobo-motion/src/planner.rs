@@ -11,9 +11,9 @@
 
 use curobo_collision::{LinkInertial, Scene};
 use curobo_cost::ToolPoseCriteria;
-use curobo_graph::{BidirectionalRrt, EdgeValidator, GraphPlannerConfig};
-use curobo_solver::{TrajOptConfig, TrajOptResult, TrajOptScratch, TrajOptSolver};
-use curobo_types::{GoalToolPose, JointState, Tensor, Vec3};
+use curobo_graph::{BidirectionalRrt, EdgeValidator, GraphError, GraphPlannerConfig};
+use curobo_solver::{TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver};
+use curobo_types::{GoalToolPose, JointState, ShapeError, Tensor, TypeError, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -27,18 +27,36 @@ pub enum MotionPlannerError {
     /// A request argument is malformed.
     #[error("invalid planner input: {0}")]
     InvalidInput(&'static str),
-    /// The shared solver rejected a value.
+    /// The shared trajectory optimizer rejected a value.
     #[error("solver failure: {0}")]
-    Solver(String),
+    Solver(#[from] TrajOptError),
     /// The graph planner rejected a request.
     #[error("graph failure: {0}")]
-    Graph(String),
+    Graph(#[from] GraphError),
     /// A batch request exceeds the planner's fixed capacity.
     #[error("batch capacity exceeded")]
     Capacity,
     /// The planner was destroyed and cannot be reused.
     #[error("motion planner has been destroyed")]
     Destroyed,
+}
+
+impl From<ShapeError> for MotionPlannerError {
+    fn from(error: ShapeError) -> Self {
+        Self::Solver(TrajOptError::from(error))
+    }
+}
+
+impl From<TypeError> for MotionPlannerError {
+    fn from(error: TypeError) -> Self {
+        Self::Solver(TrajOptError::from(error))
+    }
+}
+
+impl From<curobo_solver::IkError> for MotionPlannerError {
+    fn from(error: curobo_solver::IkError) -> Self {
+        Self::Solver(TrajOptError::from(error))
+    }
 }
 
 /// Alias used by batch callers that name the typed planner error `PlannerError`.
@@ -53,6 +71,11 @@ pub enum AttemptKind {
     Graph,
 }
 
+/// Result slots allocated once and reused across calls.
+///
+/// Each slot holds `[1, max_steps, dof]` positions, where `max_steps` is the
+/// validated dense horizon capped by `curobo_solver::MAX_TRAJECTORY_STEPS`; the
+/// slot count and the horizon together bound the eager allocation.
 const REUSABLE_RESULT_SLOTS: usize = 1024;
 
 /// Final status of one planning request.
@@ -123,13 +146,20 @@ impl Default for MotionPlannerConfig {
 }
 
 impl MotionPlannerConfig {
-    /// Validate positive budgets and finite resolutions.
+    /// Validate positive budgets, finite resolutions, and the optimize horizon.
     ///
     /// # Errors
     ///
-    /// Returns [`MotionPlannerError::InvalidConfig`] for zero budgets or
-    /// non-finite, non-positive resolutions.
+    /// Returns [`MotionPlannerError::InvalidConfig`] for zero budgets,
+    /// non-finite or non-positive resolutions, and for a trajectory-optimizer
+    /// configuration whose `max_dt` is below `1e-4` or whose dense sample
+    /// count would exceed `MAX_TRAJECTORY_STEPS`. The horizon check runs here,
+    /// before any buffer is allocated, so a tiny `max_dt` is a typed
+    /// configuration error rather than an allocation failure or panic.
     pub fn validate(&self) -> Result<(), MotionPlannerError> {
+        self.trajopt
+            .validate()
+            .map_err(MotionPlannerError::InvalidConfig)?;
         if self.max_attempts == 0 {
             return Err(MotionPlannerError::InvalidConfig("max_attempts"));
         }
@@ -210,8 +240,7 @@ impl ResultSlot {
         max_attempts: usize,
     ) -> Result<Self, MotionPlannerError> {
         Ok(Self {
-            positions: Tensor::zeros(&[1, max_steps, dof])
-                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?,
+            positions: Tensor::zeros(&[1, max_steps, dof])?,
             joint_names: joint_names.to_vec(),
             success: vec![false],
             status: MotionPlannerStatus::NoSolution,
@@ -264,9 +293,7 @@ impl MotionPlannerResult {
             .and_then(|positions| positions.shape().get(1).copied())
             .unwrap_or(1);
         let mut slot = ResultSlot::new(dof, result.joint_names(), steps, attempts.len())?;
-        slot.positions
-            .resize(&[1, steps, dof], 0.0)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        slot.positions.resize(&[1, steps, dof], 0.0)?;
         if let Some(positions) = result.positions() {
             slot.positions.data_mut().copy_from_slice(positions.data());
         }
@@ -523,6 +550,7 @@ impl MotionPlanner {
             samples_per_iteration: cfg.graph_samples_per_iteration,
             max_iterations: cfg.graph_max_iterations,
             max_nodes_per_tree: cfg.graph_max_nodes_per_tree,
+            // One environment, one query: lanes are query concurrency, not envs.
             max_batched_lanes: 1,
             cspace_resolution: cfg.graph_cspace_resolution,
             fixed_steer_steps: cfg.graph_fixed_steer_steps,
@@ -537,13 +565,9 @@ impl MotionPlanner {
             prm_connection_radius: cfg.graph_cspace_resolution * 4.0,
             prm_max_neighbors: 12,
         };
-        graph_cfg
-            .validate()
-            .map_err(|error| MotionPlannerError::Graph(format!("{error:?}")))?;
-        let graph = BidirectionalRrt::new(graph_cfg)
-            .map_err(|error| MotionPlannerError::Graph(format!("{error:?}")))?;
-        let trajopt = TrajOptSolver::new(kinematics, cfg.trajopt.clone())
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        graph_cfg.validate()?;
+        let graph = BidirectionalRrt::new(graph_cfg)?;
+        let trajopt = TrajOptSolver::new(kinematics, cfg.trajopt.clone())?;
         let model = trajopt.kinematics().model();
         let links = model.links();
         let enabled_links = links
@@ -556,13 +580,20 @@ impl MotionPlanner {
             .map(|sphere| links[sphere.link].name.clone())
             .collect::<Vec<_>>();
         let names = trajopt.joint_names().to_vec();
-        let controls = cfg.trajopt.trajectory_steps + 1;
-        let spans = controls.saturating_sub(3);
-        let duration = cfg.trajopt.knot_dt * spans as f32;
-        let max_steps = (duration / cfg.trajopt.max_dt).ceil() as usize + 1;
+        // The dense horizon was validated against `MAX_TRAJECTORY_STEPS` when
+        // the solver was built, so every slot below is bounded.
+        let max_steps = trajopt
+            .cfg()
+            .max_samples()
+            .map_err(MotionPlannerError::InvalidConfig)?;
+        let scratch_len = max_steps
+            .checked_mul(dof)
+            .ok_or(MotionPlannerError::InvalidConfig(
+                "max_steps * dof overflows usize",
+            ))?;
         let scratch = PlannerScratch {
             endpoint_values: vec![0.0; dof],
-            positions: vec![0.0; max_steps * dof],
+            positions: vec![0.0; scratch_len],
         };
         let mut result_slots = Vec::with_capacity(REUSABLE_RESULT_SLOTS);
         for _ in 0..REUSABLE_RESULT_SLOTS {
@@ -645,16 +676,15 @@ impl MotionPlanner {
     ///
     /// Returns a typed error for malformed state or missing names.
     pub fn reorder_state(&self, state: &JointState) -> Result<JointState, MotionPlannerError> {
-        state
-            .reorder(self.joint_names())
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))
+        Ok(state.reorder(self.joint_names())?)
     }
 
     fn joint_state(&self, values: &[f32]) -> Result<JointState, MotionPlannerError> {
-        let position = Tensor::new(&[1, values.len()], values.to_vec())
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
-        JointState::from_position(position, Some(self.joint_names().to_vec()))
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))
+        let position = Tensor::new(&[1, values.len()], values.to_vec())?;
+        Ok(JointState::from_position(
+            position,
+            Some(self.joint_names().to_vec()),
+        )?)
     }
 
     fn endpoint_config(
@@ -662,11 +692,10 @@ impl MotionPlanner {
         goal: &GoalToolPose,
         current: &JointState,
     ) -> Result<Option<Vec<f32>>, MotionPlannerError> {
-        let ik = self
-            .trajopt
-            .ik_mut()
-            .solve_pose(goal, Some(current), None, self.cfg.return_seeds)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let ik =
+            self.trajopt
+                .ik_mut()
+                .solve_pose(goal, Some(current), None, self.cfg.return_seeds)?;
         let Some(index) = ik.success().iter().position(|flag| *flag) else {
             return Ok(None);
         };
@@ -680,12 +709,20 @@ impl MotionPlanner {
         Ok(Some(solution.data()[base..base + dof].to_vec()))
     }
 
-    fn direct_attempt(&mut self, start: &JointState, goal: &JointState) -> TrajOptResult {
-        self.trajopt
-            .solve_cspace(start, goal)
-            .unwrap_or_else(|error| {
-                TrajOptResult::no_solution(format!("direct trajectory solve failed: {error:?}"))
-            })
+    /// Run one direct optimization attempt.
+    ///
+    /// # Errors
+    ///
+    /// A malformed start or goal is a typed solver failure and propagates;
+    /// it must not be reported as [`MotionPlannerStatus::NoSolution`]. Only an
+    /// optimizer outcome (`TrajOptResult` with `success == false`) is a
+    /// no-solution result.
+    fn direct_attempt(
+        &mut self,
+        start: &JointState,
+        goal: &JointState,
+    ) -> Result<TrajOptResult, MotionPlannerError> {
+        Ok(self.trajopt.solve_cspace(start, goal)?)
     }
 
     /// Validator used by every graph search and sample-feasibility query.
@@ -717,8 +754,7 @@ impl MotionPlanner {
             let validator = self.edge_validator();
             self.graph
                 .find_path(&start_values, &goal_values, &validator)
-        }
-        .map_err(|error| MotionPlannerError::Graph(format!("{error:?}")))?;
+        }?;
         if !query.success() {
             return Ok(None);
         }
@@ -741,14 +777,7 @@ impl MotionPlanner {
         for pair in waypoints.windows(2) {
             let start = self.joint_state(&pair[0])?;
             let goal = self.joint_state(&pair[1])?;
-            let result = self
-                .trajopt
-                .solve_cspace(&start, &goal)
-                .unwrap_or_else(|error| {
-                    TrajOptResult::no_solution(format!(
-                        "waypoint trajectory solve failed: {error:?}"
-                    ))
-                });
+            let result = self.trajopt.solve_cspace(&start, &goal)?;
             if !result.is_success() {
                 success = false;
                 break;
@@ -771,8 +800,7 @@ impl MotionPlanner {
         }
         let dof = self.joint_names().len();
         let steps = positions.len() / dof;
-        let tensor = Tensor::new(&[1, steps, dof], positions)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let tensor = Tensor::new(&[1, steps, dof], positions)?;
         let mut slot = ResultSlot::new(dof, self.joint_names(), steps, 1)?;
         slot.positions.data_mut().copy_from_slice(tensor.data());
         slot.success[0] = true;
@@ -827,8 +855,7 @@ impl MotionPlanner {
             } = &mut self.scratch;
             self.trajopt
                 .ik_mut()
-                .solve_pose_values(goal, Some(start), endpoint_values)
-                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?
+                .solve_pose_values(goal, Some(start), endpoint_values)?
         };
         let mut dt = 0.0;
         let mut cost = f32::INFINITY;
@@ -845,9 +872,13 @@ impl MotionPlanner {
                 endpoint_values,
                 positions,
             } = &mut self.scratch;
-            self.trajopt
-                .solve_cspace_values(start_values, endpoint_values, positions, &mut output)
-                .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?
+            self.trajopt.solve_cspace_values(
+                start_values,
+                endpoint_values,
+                goal,
+                positions,
+                &mut output,
+            )?
         } else {
             false
         };
@@ -883,10 +914,7 @@ impl MotionPlanner {
             self.cfg.max_attempts,
         );
         let result = Arc::get_mut(slot).expect("a free result slot is unique");
-        result
-            .positions
-            .resize(&[1, steps, dof], 0.0)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        result.positions.resize(&[1, steps, dof], 0.0)?;
         if success {
             result
                 .positions
@@ -922,7 +950,7 @@ impl MotionPlanner {
             let candidate = match kind {
                 AttemptKind::Direct => {
                     self.telemetry.direct_attempts += 1;
-                    let result = self.direct_attempt(&start, &goal);
+                    let result = self.direct_attempt(&start, &goal)?;
                     MotionPlannerResult::from_trajopt(&result, attempts.clone())?
                 }
                 AttemptKind::Graph => {
@@ -998,6 +1026,25 @@ impl MotionPlanner {
     /// The Python `clone_output` flag has no analogue: the returned mask is
     /// owned, so there is no borrowed internal buffer to clone or lend.
     ///
+    /// # Single-goal contract
+    ///
+    /// `goal_query_idx` is deliberately absent, and there is no parameter that
+    /// could select a goal. Upstream `e170ad6` only added a delegation layer:
+    /// Python's `check_samples_feasibility` can carry a goal index because the
+    /// planner owns a goal table and a rollout metric that the index selects
+    /// from. This port has neither — its one goal is the argument of
+    /// [`MotionPlanner::plan_pose`], and the graph validator has no goal-aware
+    /// cost — so an index would select nothing. Accepting one would silently
+    /// suggest that feasibility depends on a goal, when it depends only on the
+    /// measured state, the world, and the joint limits.
+    ///
+    /// The mask is therefore goal-independent: `samples` is tested with
+    /// [`EdgeValidator::state_valid`], which is the same acceptance a planned
+    /// start receives. The `feasibility_mask_matches_graph_start_acceptance`
+    /// and `feasibility_mask_is_goal_independent` goldens pin that contract.
+    /// When a goal table and rollout metric exist, a `goal_query_idx` parameter
+    /// can be added together with the state that makes it meaningful.
+    ///
     /// # Errors
     ///
     /// Returns [`MotionPlannerError::Destroyed`] after [`MotionPlanner::destroy`],
@@ -1019,6 +1066,11 @@ impl MotionPlanner {
     /// a single environment lane; an index other than `0` is rejected. The
     /// validator's default [`EdgeValidator::state_valid_with_env`] ignores the
     /// index, so every sample is tested against that same world.
+    ///
+    /// There is no `goal_query_idx`: see the single-goal contract on
+    /// [`MotionPlanner::check_samples_feasibility`]. An environment index
+    /// selects a collision world, which this port does model; a goal index
+    /// would select from a goal table, which it does not.
     ///
     /// # Errors
     ///
@@ -1052,9 +1104,9 @@ impl MotionPlanner {
             .map(<[f32]>::to_vec)
             .collect::<Vec<_>>();
         let validator = self.edge_validator();
-        self.graph
-            .check_samples_feasibility(&rows, &validator, env_query_idx)
-            .map_err(|error| MotionPlannerError::Graph(format!("{error:?}")))
+        Ok(self
+            .graph
+            .check_samples_feasibility(&rows, &validator, env_query_idx)?)
     }
 
     /// Plan a tool-pose path using the planner's single owned IK solver.
@@ -1135,8 +1187,7 @@ impl MotionPlanner {
             current = self.joint_state(region)?;
         }
         let steps = combined.len() / dof;
-        let tensor = Tensor::new(&[1, steps, dof], combined)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))?;
+        let tensor = Tensor::new(&[1, steps, dof], combined)?;
         let mut slot = ResultSlot::new(dof, &names, steps, attempts.len())?;
         slot.positions.data_mut().copy_from_slice(tensor.data());
         slot.success[0] = true;
@@ -1267,9 +1318,7 @@ impl MotionPlanner {
         criteria: Vec<ToolPoseCriteria>,
     ) -> Result<(), MotionPlannerError> {
         self.ensure_active()?;
-        self.trajopt
-            .update_tool_criteria(criteria)
-            .map_err(|error| MotionPlannerError::Solver(format!("{error:?}")))
+        Ok(self.trajopt.update_tool_criteria(criteria)?)
     }
 
     /// Release solver-owned state and mark the planner unusable.

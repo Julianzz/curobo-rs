@@ -6,7 +6,10 @@
 use curobo_types::TypeError;
 
 /// Failure while validating a cost configuration or one of its inputs.
-#[derive(Debug, thiserror::Error)]
+///
+/// `CostError` is `Clone` and `PartialEq` so it can be carried inside the typed
+/// trajectory-optimizer and motion-planner errors instead of a rendered string.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum CostError {
     /// A weight entry is negative or not finite.
     #[error("{cost}: weight {value} must be finite and nonnegative")]
@@ -107,7 +110,7 @@ pub enum CostError {
     #[error(transparent)]
     Type(#[from] TypeError),
     /// A collision query rejected its scene or spheres.
-    #[error(transparent)]
+    #[error("collision query: {0}")]
     Collision(#[from] curobo_collision::SceneError),
 }
 
