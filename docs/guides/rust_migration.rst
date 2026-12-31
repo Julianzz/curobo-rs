@@ -10,6 +10,10 @@ and tensor shapes before use.
 This guide describes the public surface that is present today. Tasks that are
 still open are listed under `Known gaps`_ and are not part of this contract.
 
+For the Python-facing ``curobo_py`` package, including per-module API alignment
+status, known differences, and migration steps from ``curobo`` or the C++
+runtime, see :doc:`rust_python_api`.
+
 Python to Rust mapping
 ----------------------
 

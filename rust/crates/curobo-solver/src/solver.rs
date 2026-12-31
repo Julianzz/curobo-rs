@@ -3,15 +3,17 @@
 
 //! Construct-once inverse-kinematics solver.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use curobo_collision::Scene;
+use curobo_collision::{LinkInertial, Scene};
 use curobo_core::{Mat3, Vec3};
 use curobo_cost::{
     CostOutput, SceneCollisionCost, SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg,
-    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput,
+    ToolPoseCost, ToolPoseCostCfg, ToolPoseCriteria, ToolPoseOutput, ToolRelativeTransformCriteria,
+    ToolVelocityLimitCriteria,
 };
-use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace, append_joints_to_state};
+use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_model::{CuroboJointType, KinematicsModel};
 use curobo_optim::{
     Lbfgs, LbfgsConfig, LbfgsWorkspace, LevenbergMarquardt, LineSearchConfig, LineSearchStrategy,
@@ -28,6 +30,9 @@ use crate::result::IkResult;
 
 const RANK_PENALTY: f32 = 1.0e16;
 const POSE_TOLERANCE_DEADBAND: f32 = 1.0e-8;
+
+/// Partial or complete link-inertial replacement: `(link, mass, com, inertia)`.
+pub type LinkInertialUpdate = (String, Option<f32>, Option<[f32; 3]>, Option<[f32; 6]>);
 
 pub(crate) struct CandidateMetrics {
     position_error: f32,
@@ -97,6 +102,7 @@ struct SolveContext<'a, 'b> {
     current: Option<&'a [f32]>,
     scene: Option<&'a Scene>,
     sphere_columns: &'a [Vec<(usize, usize)>],
+    joint_position_tracking: bool,
     scene_collision: &'b mut SceneCollisionCost,
     self_collision: Option<&'b mut SelfCollisionCost>,
 }
@@ -125,6 +131,12 @@ pub struct IkSolver {
     scene_collision: SceneCollisionCost,
     self_collision: Option<SelfCollisionCost>,
     sphere_columns: Vec<Vec<(usize, usize)>>,
+    tool_criteria: Vec<ToolPoseCriteria>,
+    relative_criteria: BTreeMap<String, ToolRelativeTransformCriteria>,
+    velocity_limit_criteria: BTreeMap<String, ToolVelocityLimitCriteria>,
+    link_inertials: BTreeMap<String, LinkInertial>,
+    joint_position_tracking: bool,
+    sample_offset: usize,
     last_result: Option<IkResult>,
     workspace: IkWorkspace,
     lm_workspace: LmWorkspace,
@@ -193,7 +205,7 @@ impl IkSolver {
         let seed_pose_cost = ToolPoseCost::new(ToolPoseCostCfg::new(
             &cfg.seed_pose_weight,
             tool_frames,
-            criteria,
+            criteria.clone(),
         )?)?;
         let scene_collision = SceneCollisionCost::new(SceneCollisionCostCfg::new(
             &[cfg.scene_collision_weight],
@@ -225,6 +237,21 @@ impl IkSolver {
             ..LineSearchConfig::default()
         })?;
         let sphere_columns = sphere_joint_columns(model);
+        let link_inertials: BTreeMap<String, LinkInertial> = kinematics
+            .model()
+            .links()
+            .iter()
+            .map(|link| {
+                (
+                    link.name.clone(),
+                    LinkInertial {
+                        mass: link.mass,
+                        center_of_mass: link.com,
+                        inertia: link.inertia,
+                    },
+                )
+            })
+            .collect();
         let probe_budget = line_search.probe_budget();
         let workspace = IkWorkspace {
             pose: PoseWorkspace {
@@ -277,6 +304,12 @@ impl IkSolver {
             scene_collision,
             self_collision,
             sphere_columns,
+            tool_criteria: criteria,
+            relative_criteria: BTreeMap::new(),
+            velocity_limit_criteria: BTreeMap::new(),
+            link_inertials,
+            joint_position_tracking: true,
+            sample_offset: 0,
             last_result: None,
             workspace,
             lm_workspace: LmWorkspace::new(dof, 6 * link_count + dof)?,
@@ -338,6 +371,28 @@ impl IkSolver {
     pub fn reset_seed(&mut self) {
         self.seed_manager.reset_seed();
         self.attempt = 0;
+        self.sample_offset = 0;
+    }
+
+    /// Clear cached shape state; this CPU backend keeps no per-shape cache.
+    pub fn reset_shape(&mut self) {
+        self.last_result = None;
+    }
+
+    /// Reset graph replay state; the CPU reference path has no CUDA graph to reset.
+    pub fn reset_cuda_graph(&mut self) {}
+
+    /// Release cached solve state held by the wrapper-backed solver.
+    pub fn destroy(&mut self) {
+        self.scene = None;
+        self.last_result = None;
+    }
+
+    /// Number of optimization problems (`batch * num_seeds`) in the last solve.
+    pub fn problem_batch_size(&self) -> usize {
+        self.last_result
+            .as_ref()
+            .map_or(0, |result| result.batch_size() * result.num_seeds())
     }
 
     /// Solve tool-pose goals, returning the best `return_seeds` rows per problem.
@@ -362,6 +417,44 @@ impl IkSolver {
         current_state: Option<&JointState>,
         seed_config: Option<&SeedInput>,
         return_seeds: usize,
+    ) -> Result<IkResult, IkError> {
+        self.solve_pose_impl(
+            goal_tool_poses,
+            current_state,
+            seed_config,
+            return_seeds,
+            true,
+        )
+    }
+
+    /// Solve tool-pose goals with control over the collision-aware stage.
+    ///
+    /// `run_optimizer = false` returns after the Levenberg-Marquardt seed stage,
+    /// matching the Python `IKSolver.solve_pose(run_optimizer=False)` path.
+    pub fn solve_pose_with_optimizer(
+        &mut self,
+        goal_tool_poses: &GoalToolPose,
+        current_state: Option<&JointState>,
+        seed_config: Option<&SeedInput>,
+        return_seeds: usize,
+        run_optimizer: bool,
+    ) -> Result<IkResult, IkError> {
+        self.solve_pose_impl(
+            goal_tool_poses,
+            current_state,
+            seed_config,
+            return_seeds,
+            run_optimizer,
+        )
+    }
+
+    fn solve_pose_impl(
+        &mut self,
+        goal_tool_poses: &GoalToolPose,
+        current_state: Option<&JointState>,
+        seed_config: Option<&SeedInput>,
+        return_seeds: usize,
+        run_optimizer: bool,
     ) -> Result<IkResult, IkError> {
         if return_seeds == 0 {
             return Err(IkError::input("return_seeds", "must be at least 1"));
@@ -414,6 +507,7 @@ impl IkSolver {
                 current: current.as_deref(),
                 scene: self.scene.as_ref(),
                 sphere_columns: &self.sphere_columns,
+                joint_position_tracking: self.joint_position_tracking,
                 scene_collision: &mut self.scene_collision,
                 self_collision: self.self_collision.as_mut(),
             };
@@ -437,8 +531,9 @@ impl IkSolver {
                     (0..num_seeds).any(|seed| metrics[problem * num_seeds + seed].success)
                 })
                 .count();
-            let exit_early = self.cfg.exit_early
-                && solved as f32 / batch as f32 >= self.cfg.exit_early_batch_success_threshold;
+            let exit_early = !run_optimizer
+                || (self.cfg.exit_early
+                    && solved as f32 / batch as f32 >= self.cfg.exit_early_batch_success_threshold);
             if !exit_early {
                 lbfgs_candidates = context.run_collision_stage(
                     &mut self.workspace.pose,
@@ -553,6 +648,7 @@ impl IkSolver {
                 current: current_slice,
                 scene: self.scene.as_ref(),
                 sphere_columns: &self.sphere_columns,
+                joint_position_tracking: self.joint_position_tracking,
                 scene_collision: &mut self.scene_collision,
                 self_collision: self.self_collision.as_mut(),
             };
@@ -633,6 +729,372 @@ impl IkSolver {
         self.solve_pose(goal_tool_poses, current_state, seed_config, return_seeds)
     }
 
+    /// Goal-set entry point with control over the collision-aware stage.
+    pub fn solve_goalset_with_optimizer(
+        &mut self,
+        goal_tool_poses: &GoalToolPose,
+        current_state: Option<&JointState>,
+        seed_config: Option<&SeedInput>,
+        return_seeds: usize,
+        run_optimizer: bool,
+    ) -> Result<IkResult, IkError> {
+        self.solve_pose_impl(
+            goal_tool_poses,
+            current_state,
+            seed_config,
+            return_seeds,
+            run_optimizer,
+        )
+    }
+
+    /// Replace tool-pose criteria for named frames without rebuilding the solver.
+    ///
+    /// The update is applied atomically: all frames and criteria are validated
+    /// before the pose and seed-pose costs are rebuilt.
+    pub fn update_tool_pose_criteria(
+        &mut self,
+        updates: &[(String, ToolPoseCriteria)],
+    ) -> Result<(), IkError> {
+        let mut criteria = self.tool_criteria.clone();
+        for (frame, update) in updates {
+            let index = self
+                .kinematics
+                .tool_frames()
+                .iter()
+                .position(|candidate| candidate == frame)
+                .ok_or_else(|| {
+                    IkError::input(
+                        "tool_pose_criteria",
+                        format!("unknown tool frame `{frame}`"),
+                    )
+                })?;
+            update.validate()?;
+            criteria[index] = update.clone();
+        }
+        self.rebuild_pose_costs(&criteria)
+    }
+
+    /// Enable or disable pose tracking on the named frames; `None` selects all.
+    pub fn set_tool_pose_tracking(
+        &mut self,
+        frames: Option<&[String]>,
+        enabled: bool,
+    ) -> Result<(), IkError> {
+        let enabled_criteria = ToolPoseCriteria::default()
+            .with_tolerance([POSE_TOLERANCE_DEADBAND; 2], [POSE_TOLERANCE_DEADBAND; 2]);
+        let disabled_criteria = ToolPoseCriteria::disabled();
+        let mut criteria = self.tool_criteria.clone();
+        let indices: Vec<usize> = match frames {
+            None => (0..criteria.len()).collect(),
+            Some(names) => {
+                let mut indices = Vec::with_capacity(names.len());
+                for name in names {
+                    let index = self
+                        .kinematics
+                        .tool_frames()
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .ok_or_else(|| {
+                            IkError::input(
+                                "tool_pose_tracking",
+                                format!("unknown tool frame `{name}`"),
+                            )
+                        })?;
+                    indices.push(index);
+                }
+                indices
+            }
+        };
+        for index in indices {
+            criteria[index] = if enabled {
+                enabled_criteria.clone()
+            } else {
+                disabled_criteria.clone()
+            };
+        }
+        self.rebuild_pose_costs(&criteria)
+    }
+
+    /// Whether the c-space distance-to-start ranking term is active.
+    pub fn joint_position_tracking(&self) -> bool {
+        self.joint_position_tracking
+    }
+
+    /// Enable joint-position tracking in seeding and ranking.
+    pub fn enable_joint_position_tracking(&mut self) {
+        self.joint_position_tracking = true;
+    }
+
+    /// Disable joint-position tracking in seeding and ranking.
+    pub fn disable_joint_position_tracking(&mut self) {
+        self.joint_position_tracking = false;
+    }
+
+    /// Replace relative-transform criteria for named tool frames.
+    ///
+    /// Criteria are validated and retained for rollout consumers; the static IK
+    /// objective does not evaluate a relative-transform target.
+    pub fn update_tool_relative_transform_criteria(
+        &mut self,
+        updates: &[(String, ToolRelativeTransformCriteria)],
+    ) -> Result<(), IkError> {
+        for (frame, criteria) in updates {
+            if !self
+                .kinematics
+                .tool_frames()
+                .iter()
+                .any(|candidate| candidate == frame)
+            {
+                return Err(IkError::input(
+                    "tool_relative_transform_criteria",
+                    format!("unknown tool frame `{frame}`"),
+                ));
+            }
+            criteria.validate()?;
+        }
+        for (frame, criteria) in updates {
+            self.relative_criteria
+                .insert(frame.clone(), criteria.clone());
+        }
+        Ok(())
+    }
+
+    /// Stored relative-transform criteria of a tool frame, when set.
+    pub fn relative_criteria(&self, frame: &str) -> Option<&ToolRelativeTransformCriteria> {
+        self.relative_criteria.get(frame)
+    }
+
+    /// Replace tool velocity-limit criteria for named tool frames.
+    ///
+    /// Criteria are validated and retained for rollout consumers; the static IK
+    /// objective does not evaluate tool speed limits.
+    pub fn update_tool_velocity_limit_criteria(
+        &mut self,
+        updates: &[(String, ToolVelocityLimitCriteria)],
+    ) -> Result<(), IkError> {
+        for (frame, criteria) in updates {
+            if !self
+                .kinematics
+                .tool_frames()
+                .iter()
+                .any(|candidate| candidate == frame)
+            {
+                return Err(IkError::input(
+                    "tool_velocity_limit_criteria",
+                    format!("unknown tool frame `{frame}`"),
+                ));
+            }
+            criteria.validate()?;
+        }
+        for (frame, criteria) in updates {
+            self.velocity_limit_criteria
+                .insert(frame.clone(), criteria.clone());
+        }
+        Ok(())
+    }
+
+    /// Stored tool velocity-limit criteria of a tool frame, when set.
+    pub fn velocity_limit_criteria(&self, frame: &str) -> Option<&ToolVelocityLimitCriteria> {
+        self.velocity_limit_criteria.get(frame)
+    }
+
+    /// Prepare action seeds `[batch * num_seeds, 1, dof]` from the seed manager.
+    ///
+    /// `current_state` is accepted for signature compatibility and ignored,
+    /// matching the Python `SeedManager.prepare_action_seeds` behavior.
+    pub fn prepare_action_seeds(
+        &mut self,
+        batch_size: usize,
+        num_seeds: usize,
+        seed_config: Option<&SeedInput>,
+    ) -> Result<Tensor, IkError> {
+        let seeds = self
+            .seed_manager
+            .prepare_action_seeds(batch_size, num_seeds, seed_config)?;
+        Ok(Tensor::new(
+            &[seeds.batch() * seeds.seeds(), 1, seeds.dim()],
+            seeds.data().to_vec(),
+        )?)
+    }
+
+    /// Sample feasible joint configurations `[n <= num_samples, dof]`.
+    ///
+    /// Candidates are drawn deterministically from the configured bounds and
+    /// rejected when a joint is outside limits or a collision is active. The
+    /// sample offset advances per call and rewinds with [`IkSolver::reset_seed`].
+    pub fn sample_configs(
+        &mut self,
+        num_samples: usize,
+        rejection_ratio: usize,
+    ) -> Result<Tensor, IkError> {
+        let dof = self.kinematics.dof();
+        if num_samples == 0 {
+            return Ok(Tensor::zeros(&[1, dof])?);
+        }
+        if rejection_ratio == 0 {
+            return Err(IkError::input("rejection_ratio", "must be at least 1"));
+        }
+        let total = num_samples
+            .checked_mul(rejection_ratio)
+            .ok_or_else(|| IkError::input("num_samples", "requested sample count overflows"))?;
+        let sampler = self.seed_manager.sampler().clone();
+        let mut selected = Vec::with_capacity(num_samples * dof);
+        let mut sample = vec![0.0f32; dof];
+        let mut consumed = 0usize;
+        for step in 0..total {
+            consumed = step + 1;
+            sampler.uniform_into(self.sample_offset.wrapping_add(step), &mut sample);
+            for (joint, value) in sample.iter_mut().enumerate() {
+                *value = self.lower[joint] + *value * (self.upper[joint] - self.lower[joint]);
+            }
+            if self.is_feasible_sample(&sample)? {
+                selected.extend_from_slice(&sample);
+                if selected.len() == num_samples * dof {
+                    break;
+                }
+            }
+        }
+        self.sample_offset = self.sample_offset.wrapping_add(consumed);
+        let rows = selected.len() / dof;
+        Ok(Tensor::new(&[rows, dof], selected)?)
+    }
+
+    /// Registered link inertial of the model.
+    pub fn link_inertial(&self, link: &str) -> Option<&LinkInertial> {
+        self.link_inertials.get(link)
+    }
+
+    /// Replace one link's mass, center of mass, and inertia selectively.
+    pub fn update_link_inertial(
+        &mut self,
+        link: &str,
+        mass: Option<f32>,
+        com: Option<[f32; 3]>,
+        inertia: Option<[f32; 6]>,
+    ) -> Result<(), IkError> {
+        if self.kinematics.model().link_index(link).is_none() {
+            return Err(IkError::input(
+                "update_link_inertial",
+                format!("unknown link `{link}`"),
+            ));
+        }
+        if mass.is_none() && com.is_none() && inertia.is_none() {
+            return Err(IkError::input(
+                "update_link_inertial",
+                "at least one of mass, com, or inertia is required",
+            ));
+        }
+        let current = self.link_inertials.get(link).copied().ok_or_else(|| {
+            IkError::input(
+                "update_link_inertial",
+                format!("no inertial state for link `{link}`"),
+            )
+        })?;
+        let updated = apply_inertial_update(current, mass, com, inertia)?;
+        self.link_inertials.insert(link.to_owned(), updated);
+        Ok(())
+    }
+
+    /// Replace several link inertials atomically.
+    pub fn update_links_inertial(&mut self, updates: &[LinkInertialUpdate]) -> Result<(), IkError> {
+        if updates.is_empty() {
+            return Err(IkError::input(
+                "update_links_inertial",
+                "link_properties cannot be empty",
+            ));
+        }
+        let mut pending = Vec::with_capacity(updates.len());
+        for (link, mass, com, inertia) in updates {
+            if self.kinematics.model().link_index(link).is_none() {
+                return Err(IkError::input(
+                    "update_links_inertial",
+                    format!("unknown link `{link}`"),
+                ));
+            }
+            if mass.is_none() && com.is_none() && inertia.is_none() {
+                return Err(IkError::input(
+                    "update_links_inertial",
+                    format!("no properties specified for link `{link}`"),
+                ));
+            }
+            let current = self.link_inertials.get(link).copied().ok_or_else(|| {
+                IkError::input(
+                    "update_links_inertial",
+                    format!("no inertial state for link `{link}`"),
+                )
+            })?;
+            let updated = apply_inertial_update(current, *mass, *com, *inertia)?;
+            pending.push((link.clone(), updated));
+        }
+        for (link, inertial) in pending {
+            self.link_inertials.insert(link, inertial);
+        }
+        Ok(())
+    }
+
+    fn rebuild_pose_costs(&mut self, criteria: &[ToolPoseCriteria]) -> Result<(), IkError> {
+        let current = self.pose_cost.cfg();
+        let pose_cfg = ToolPoseCostCfg {
+            base: current.base.clone(),
+            tool_frames: current.tool_frames.clone(),
+            criteria: criteria.to_vec(),
+        };
+        let next_pose = ToolPoseCost::new(pose_cfg)?;
+        let seed_current = self.seed_pose_cost.cfg();
+        let seed_cfg = ToolPoseCostCfg {
+            base: seed_current.base.clone(),
+            tool_frames: seed_current.tool_frames.clone(),
+            criteria: criteria.to_vec(),
+        };
+        let next_seed = ToolPoseCost::new(seed_cfg)?;
+        self.pose_cost = next_pose;
+        self.seed_pose_cost = next_seed;
+        self.tool_criteria = criteria.to_vec();
+        Ok(())
+    }
+
+    fn is_feasible_sample(&mut self, position: &[f32]) -> Result<bool, IkError> {
+        if position
+            .iter()
+            .enumerate()
+            .any(|(joint, value)| *value < self.lower[joint] || *value > self.upper[joint])
+        {
+            return Ok(false);
+        }
+        let Self {
+            kinematics,
+            scene,
+            scene_collision,
+            self_collision,
+            workspace,
+            ..
+        } = self;
+        let pose = &mut workspace.pose;
+        pose.joint_state
+            .position_mut()
+            .data_mut()
+            .copy_from_slice(position);
+        kinematics.forward_into(&mut pose.state, &mut pose.kinematics, &pose.joint_state)?;
+        if let Some(scene) = scene.as_ref() {
+            scene_collision.forward_into(
+                &mut pose.scene_output,
+                scene,
+                pose.state.robot_spheres(),
+                None,
+            )?;
+            if pose.scene_output.value.data()[0] > 0.0 {
+                return Ok(false);
+            }
+        }
+        if let Some(collision) = self_collision.as_mut() {
+            collision.forward_into(&mut pose.self_output, pose.state.robot_spheres())?;
+            if pose.self_output.value.data()[0] > 0.0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Distinct configurations of the last result after rounding each joint.
     ///
     /// # Errors
@@ -662,11 +1124,30 @@ impl IkSolver {
         if locked.is_empty() {
             return Ok(solution);
         }
-        let values: Vec<f32> = locked.iter().map(|joint| joint.value).collect();
-        let names: Vec<String> = locked.iter().map(|joint| joint.name.clone()).collect();
-        let locked_state =
-            JointState::from_position(Tensor::new(&[1, locked.len()], values)?, Some(names))?;
-        Ok(append_joints_to_state(&solution, &locked_state)?)
+        let shape = solution.position().shape().to_vec();
+        let dof = *shape.last().ok_or_else(|| {
+            IkError::input("full_joint_solution", "solution has no joint dimension")
+        })?;
+        let rows = solution.position().data().len() / dof;
+        let source = solution.position().data();
+        let mut values = Vec::with_capacity(rows * (dof + locked.len()));
+        for row in 0..rows {
+            values.extend_from_slice(&source[row * dof..(row + 1) * dof]);
+            values.extend(locked.iter().map(|joint| joint.value));
+        }
+        let mut full_shape = shape;
+        *full_shape
+            .last_mut()
+            .expect("a solution tensor has at least one axis") += locked.len();
+        let mut names = solution
+            .joint_names()
+            .map(|names| names.to_vec())
+            .unwrap_or_default();
+        names.extend(locked.iter().map(|joint| joint.name.clone()));
+        Ok(JointState::from_position(
+            Tensor::new(&full_shape, values)?,
+            Some(names),
+        )?)
     }
 
     fn reordered_goals(&self, goal_tool_poses: &GoalToolPose) -> Result<GoalToolPose, IkError> {
@@ -993,7 +1474,9 @@ impl<'a, 'b> SolveContext<'a, 'b> {
         };
         let mut rank = self.cfg.position_rank_weight * position_error
             + self.cfg.orientation_rank_weight * rotation_error;
-        if let Some(current) = self.current {
+        if self.joint_position_tracking
+            && let Some(current) = self.current
+        {
             let mut distance = 0.0f32;
             for (joint, value) in position.iter().enumerate() {
                 let delta = value - current[problem * position.len() + joint];
@@ -1036,6 +1519,43 @@ pub(crate) fn sphere_joint_columns(model: &KinematicsModel) -> Vec<Vec<(usize, u
             columns
         })
         .collect()
+}
+
+fn apply_inertial_update(
+    mut inertial: LinkInertial,
+    mass: Option<f32>,
+    com: Option<[f32; 3]>,
+    inertia: Option<[f32; 6]>,
+) -> Result<LinkInertial, IkError> {
+    if let Some(mass) = mass {
+        if !mass.is_finite() || mass < 0.0 {
+            return Err(IkError::input(
+                "link inertial mass",
+                format!("must be finite and nonnegative, found {mass}"),
+            ));
+        }
+        inertial.mass = mass;
+    }
+    if let Some(com) = com {
+        if com.iter().any(|value| !value.is_finite()) {
+            return Err(IkError::input(
+                "link inertial center of mass",
+                "must contain finite values",
+            ));
+        }
+        inertial.center_of_mass = Vec3::from_array(com)
+            .map_err(|_| IkError::input("link inertial center of mass", "is not finite"))?;
+    }
+    if let Some(inertia) = inertia {
+        if inertia.iter().any(|value| !value.is_finite()) {
+            return Err(IkError::input(
+                "link inertial inertia",
+                "must contain finite values",
+            ));
+        }
+        inertial.inertia = inertia;
+    }
+    Ok(inertial)
 }
 
 fn select_rows(
@@ -1114,4 +1634,245 @@ fn build_result(
         seed_window: layout.seed_window,
         lbfgs_candidates: layout.lbfgs_candidates,
     })
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use crate::test_support::{goal, two_link_kinematics};
+    use curobo_types::Pose;
+
+    fn two_link_cfg() -> IkSolverCfg {
+        IkSolverCfg {
+            max_batch_size: 4,
+            max_goalset: 2,
+            num_seeds: 8,
+            self_collision_check: false,
+            lm_iterations: 4,
+            lbfgs_iterations: 4,
+            ..IkSolverCfg::default()
+        }
+    }
+
+    fn unreachable_goal() -> GoalToolPose {
+        let pose = Pose::new(
+            Tensor::new(&[1, 3], vec![5.0, 0.0, 0.0]).expect("position shape"),
+            Tensor::new(&[1, 4], vec![1.0, 0.0, 0.0, 0.0]).expect("quaternion shape"),
+        )
+        .expect("pose");
+        GoalToolPose::from_poses(&[("tool".to_owned(), pose)], 1).expect("goal")
+    }
+
+    #[test]
+    fn sample_configs_respects_bounds_and_reset_seed() {
+        let kinematics = two_link_kinematics(false);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        let first = solver.sample_configs(5, 4).expect("samples");
+        assert!(first.shape()[0] <= 5);
+        assert_eq!(first.shape()[1], 2);
+        assert!(first.data().iter().all(|value| value.is_finite()));
+        for (index, value) in first.data().iter().enumerate() {
+            let joint = index % 2;
+            assert!(*value >= solver.lower[joint] && *value <= solver.upper[joint]);
+        }
+        solver.reset_seed();
+        let replay = solver.sample_configs(5, 4).expect("samples");
+        assert_eq!(first.shape(), replay.shape());
+        assert_eq!(first.data(), replay.data());
+        assert!(solver.sample_configs(2, 0).is_err());
+        let zero = solver.sample_configs(0, 4).expect("zero samples");
+        assert_eq!(zero.shape(), [1, 2]);
+        assert!(zero.data().iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn tracking_toggles_change_tool_pose_and_cspace_ranking() {
+        let kinematics = two_link_kinematics(false);
+        let goal = goal(&kinematics, &[&[0.3f32, -0.7]]);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        assert!(solver.joint_position_tracking());
+        solver.disable_joint_position_tracking();
+        assert!(!solver.joint_position_tracking());
+        solver.enable_joint_position_tracking();
+        assert!(solver.joint_position_tracking());
+
+        let unreachable = unreachable_goal();
+        let failed = solver
+            .solve_pose(&unreachable, None, None, 1)
+            .expect("unreachable solve runs");
+        assert!(!failed.success()[0]);
+        solver
+            .set_tool_pose_tracking(None, false)
+            .expect("disable tracking");
+        let disabled = solver
+            .solve_pose(&unreachable, None, None, 1)
+            .expect("disabled solve");
+        assert!(disabled.success()[0]);
+        assert_eq!(disabled.position_error().data()[0], 0.0);
+        assert_eq!(disabled.rotation_error().data()[0], 0.0);
+        solver
+            .set_tool_pose_tracking(None, true)
+            .expect("enable tracking");
+        let restored = solver
+            .solve_pose(&unreachable, None, None, 1)
+            .expect("restored solve");
+        assert!(!restored.success()[0]);
+        let unknown = vec!["missing".to_owned()];
+        assert!(solver.set_tool_pose_tracking(Some(&unknown), true).is_err());
+        assert!(solver.solve_pose(&goal, None, None, 1).is_ok());
+    }
+
+    #[test]
+    fn criteria_updates_validate_and_store_state() {
+        let kinematics = two_link_kinematics(false);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        solver
+            .update_tool_pose_criteria(&[(
+                "tool".to_owned(),
+                ToolPoseCriteria::default().with_tolerance([1.0e-8; 2], [1.0e-8; 2]),
+            )])
+            .expect("criteria update");
+        let unknown = vec![("missing".to_owned(), ToolPoseCriteria::default())];
+        assert!(solver.update_tool_pose_criteria(&unknown).is_err());
+
+        solver
+            .update_tool_relative_transform_criteria(&[(
+                "tool".to_owned(),
+                ToolRelativeTransformCriteria::rigid(),
+            )])
+            .expect("relative criteria");
+        assert!(solver.relative_criteria("tool").is_some());
+        let unknown_relative = vec![("missing".to_owned(), ToolRelativeTransformCriteria::rigid())];
+        assert!(
+            solver
+                .update_tool_relative_transform_criteria(&unknown_relative)
+                .is_err()
+        );
+
+        solver
+            .update_tool_velocity_limit_criteria(&[(
+                "tool".to_owned(),
+                ToolVelocityLimitCriteria::limit(1.0, 2.0),
+            )])
+            .expect("velocity criteria");
+        let limits = solver.velocity_limit_criteria("tool").expect("stored");
+        assert_eq!(limits.max_linear_speed, 1.0);
+        assert_eq!(limits.max_angular_speed, 2.0);
+        let unknown_velocity = vec![("missing".to_owned(), ToolVelocityLimitCriteria::disabled())];
+        assert!(
+            solver
+                .update_tool_velocity_limit_criteria(&unknown_velocity)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn link_inertials_update_individually_and_atomically() {
+        let kinematics = two_link_kinematics(false);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        let before = *solver.link_inertial("link1").expect("link1 inertial");
+        solver
+            .update_link_inertial("link1", Some(2.0), Some([0.1, 0.2, 0.3]), None)
+            .expect("update mass/com");
+        let updated = *solver.link_inertial("link1").expect("updated inertial");
+        assert_eq!(updated.mass, 2.0);
+        assert_eq!(updated.center_of_mass.to_array(), [0.1, 0.2, 0.3]);
+        assert_eq!(updated.inertia, before.inertia);
+        assert!(
+            solver
+                .update_link_inertial("missing", Some(1.0), None, None)
+                .is_err()
+        );
+        assert!(
+            solver
+                .update_link_inertial("link1", Some(-1.0), None, None)
+                .is_err()
+        );
+        assert!(
+            solver
+                .update_link_inertial("link1", None, None, None)
+                .is_err()
+        );
+
+        let snapshot = *solver.link_inertial("link2").expect("link2 inertial");
+        let bulk = vec![
+            (
+                "link1".to_owned(),
+                Some(3.0),
+                None,
+                Some([1.0, 2.0, 3.0, 0.0, 0.0, 0.0]),
+            ),
+            ("link2".to_owned(), Some(4.0), None, None),
+        ];
+        solver.update_links_inertial(&bulk).expect("bulk update");
+        assert_eq!(solver.link_inertial("link1").expect("link1").mass, 3.0);
+        assert_eq!(solver.link_inertial("link2").expect("link2").mass, 4.0);
+        let partial_failure = vec![
+            ("link1".to_owned(), Some(9.0), None, None),
+            ("missing".to_owned(), Some(1.0), None, None),
+        ];
+        assert!(solver.update_links_inertial(&partial_failure).is_err());
+        assert_eq!(solver.link_inertial("link1").expect("link1").mass, 3.0);
+        assert_eq!(solver.link_inertial("link2").expect("link2").mass, 4.0);
+        assert_eq!(
+            solver.link_inertial("link2").expect("link2").inertia,
+            snapshot.inertia
+        );
+        assert!(solver.update_links_inertial(&[]).is_err());
+    }
+
+    #[test]
+    fn prepare_action_seeds_shape_bounds_and_provided_columns() {
+        let kinematics = two_link_kinematics(false);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        let generated = solver
+            .prepare_action_seeds(2, 3, None)
+            .expect("generated seeds");
+        assert_eq!(generated.shape(), [6, 1, 2]);
+        assert!(generated.data().iter().all(|value| value.is_finite()));
+        let provided =
+            SeedInput::batch_major(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], 2, 2, 2)
+                .expect("provided seeds");
+        solver.reset_seed();
+        let mixed = solver
+            .prepare_action_seeds(2, 3, Some(&provided))
+            .expect("mixed seeds");
+        assert_eq!(mixed.shape(), [6, 1, 2]);
+        let data = mixed.data();
+        assert_eq!(&data[0..2], &[0.1, 0.2]);
+        assert_eq!(&data[2..4], &[0.3, 0.4]);
+        assert_eq!(&data[6..8], &[0.5, 0.6]);
+        assert_eq!(&data[8..10], &[0.7, 0.8]);
+    }
+
+    #[test]
+    fn reset_shape_graph_and_destroy_clear_wrapper_state() {
+        let kinematics = two_link_kinematics(false);
+        let goal = goal(&kinematics, &[&[0.3f32, -0.7]]);
+        let mut solver = IkSolver::new(kinematics, two_link_cfg()).expect("solver");
+        assert_eq!(solver.problem_batch_size(), 0);
+        let result = solver.solve_pose(&goal, None, None, 1).expect("solve");
+        assert_eq!(
+            solver.problem_batch_size(),
+            result.batch_size() * result.num_seeds()
+        );
+        assert!(solver.get_unique_solution(2).is_ok());
+        solver.reset_shape();
+        assert!(solver.get_unique_solution(2).is_err());
+        solver.reset_cuda_graph();
+        assert!(solver.solve_pose(&goal, None, None, 1).is_ok());
+        assert!(solver.get_unique_solution(2).is_ok());
+        solver.destroy();
+        assert!(solver.get_unique_solution(2).is_err());
+        assert!(solver.scene().is_none());
+        assert!(
+            solver
+                .update_link_inertial("link1", Some(1.0), None, None)
+                .is_ok()
+        );
+        let skipped = solver
+            .solve_pose_with_optimizer(&goal, None, None, 1, false)
+            .expect("seed-only solve");
+        assert_eq!(skipped.lbfgs_candidates(), 0);
+    }
 }

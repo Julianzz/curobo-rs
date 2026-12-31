@@ -449,6 +449,12 @@ impl MotionRetargeter {
         &self.config
     }
 
+    /// Clear warm-start or previous-solution state.
+    ///
+    /// The single-axis mapping implementation is stateless, so this is an
+    /// explicit no-op that matches the Python `MotionRetargeter.reset` contract.
+    pub fn reset(&mut self) {}
+
     /// Robot joint names in output order.
     pub fn joint_names(&self) -> &[String] {
         &self.config.joint_names
@@ -791,6 +797,27 @@ mod retarget_golden {
         assert_eq!(
             bad_mapping.solve_sequence(&wrong_envs).err(),
             Some(RetargetError::UnknownFrame("missing".into()))
+        );
+    }
+
+    #[test]
+    fn retarget_reset_is_callable_and_preserves_axis_mapping() {
+        let mut retargeter = MotionRetargeter::new(config()).expect("retargeter");
+        let sequence = build_sequence(&[[[0.30, 0.25, -0.10], [-0.20, 0.45, 0.15]]]);
+        let before = retargeter
+            .solve_sequence(&sequence)
+            .expect("solve before reset");
+        retargeter.reset();
+        let after = retargeter
+            .solve_sequence(&sequence)
+            .expect("solve after reset");
+        assert_eq!(
+            before.joint_state.position().shape(),
+            after.joint_state.position().shape()
+        );
+        assert_eq!(
+            before.joint_state.position().data(),
+            after.joint_state.position().data()
         );
     }
 }

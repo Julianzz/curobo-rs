@@ -15,6 +15,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+curobo-kinematics.workspace = true
 curobo-model.workspace = true
 curobo-types.workspace = true
 nalgebra.workspace = true

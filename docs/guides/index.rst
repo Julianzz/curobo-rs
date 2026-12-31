@@ -30,4 +30,5 @@ Rust Migration
    :maxdepth: 1
 
    rust_migration
+   rust_python_api
 

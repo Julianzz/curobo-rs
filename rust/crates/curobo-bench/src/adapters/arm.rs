@@ -132,6 +132,8 @@ impl ArmRuntime {
                     velocity_weight: 0.02,
                     acceleration_weight: 0.001,
                     cost_limit: f32::INFINITY,
+                    scene_collision_weight: 10_000.0,
+                    self_collision_weight: 100_000.0,
                 };
                 Runtime::Mpc(Box::new(
                     MpcController::setup(Kinematics::new(env.model().clone()), cfg)

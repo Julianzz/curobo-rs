@@ -9,13 +9,16 @@
 //! value exists. Python/CUDA parity is a G3-blocked gate; the tests here are
 //! deterministic self-consistency and analytical fixtures only.
 
-use curobo_collision::{LinkInertial, Scene};
-use curobo_cost::ToolPoseCriteria;
+use curobo_collision::{AttachmentManager, LinkInertial, Scene, SceneCapacity};
+use curobo_cost::{ToolPoseCriteria, ToolRelativeTransformCriteria, ToolVelocityLimitCriteria};
 use curobo_graph::{BidirectionalRrt, EdgeValidator, GraphError, GraphPlannerConfig};
-use curobo_solver::{TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver};
+use curobo_solver::{
+    LinkInertialUpdate, TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSolver,
+};
 use curobo_types::{GoalToolPose, JointState, ShapeError, Tensor, TypeError, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 
 /// Typed failures of motion-planner configuration and requests.
@@ -90,6 +93,75 @@ pub enum AttemptKind {
 /// slot count and the horizon together bound the eager allocation.
 const REUSABLE_RESULT_SLOTS: usize = 1024;
 
+/// Tolerances and orientation policy of one waypoint request.
+///
+/// Tolerances are `[position_m, orientation_rad]`; the orientation angle must
+/// stay in `(0, pi]`. `final_tolerance` applies to the last waypoint and
+/// `path_tolerance` to intermediate waypoints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaypointPlanOptions {
+    /// Intermediate waypoint `[position_m, orientation_rad]` tolerance.
+    pub path_tolerance: [f32; 2],
+    /// Final waypoint `[position_m, orientation_rad]` tolerance.
+    pub final_tolerance: [f32; 2],
+    /// Track orientation targets; `false` ignores waypoint rotations.
+    pub track_orientation: bool,
+}
+
+impl Default for WaypointPlanOptions {
+    fn default() -> Self {
+        Self {
+            path_tolerance: [0.02, 10.0_f32.to_radians()],
+            final_tolerance: [0.005, 0.05],
+            track_orientation: true,
+        }
+    }
+}
+
+impl WaypointPlanOptions {
+    /// Validate both `[position_m, orientation_rad]` tolerance pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MotionPlannerError::InvalidInput`] for non-finite or
+    /// out-of-range tolerances.
+    pub fn validate(&self) -> Result<(), MotionPlannerError> {
+        for tolerance in [self.path_tolerance, self.final_tolerance] {
+            if !tolerance[0].is_finite() || tolerance[0] <= 0.0 {
+                return Err(MotionPlannerError::InvalidInput(
+                    "position tolerance must be finite and positive",
+                ));
+            }
+            if !tolerance[1].is_finite()
+                || tolerance[1] <= 0.0
+                || tolerance[1] > std::f32::consts::PI
+            {
+                return Err(MotionPlannerError::InvalidInput(
+                    "orientation tolerance must be finite and in (0, pi]",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sanitized scalar telemetry of one graph-planner invocation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphCallTelemetry {
+    /// Wall time spent in the graph search, in seconds.
+    pub solve_time: f32,
+    /// Whether the search returned a path.
+    pub success: bool,
+    /// Optional wall time reported by the host timer.
+    pub wall_time: Option<f32>,
+    /// Optional graph growth iterations used by the search.
+    pub growth_steps: Option<usize>,
+    /// Whether the search exhausted its growth budget without a path.
+    pub budget_exhausted: Option<bool>,
+    /// Whether a failure-extension phase produced the recorded path.
+    pub used_failure_extension: Option<bool>,
+}
+
 /// Final status of one planning request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MotionPlannerStatus {
@@ -134,6 +206,10 @@ pub struct MotionPlannerConfig {
     pub collision_margin: f32,
     /// Number of IK solutions returned per endpoint problem.
     pub return_seeds: usize,
+    /// Number of native states in the configured reference grid.
+    pub native_horizon: usize,
+    /// Stationary boundary samples reserved at each end of the native grid.
+    pub waypoint_padding: usize,
 }
 
 impl Default for MotionPlannerConfig {
@@ -153,6 +229,8 @@ impl Default for MotionPlannerConfig {
             edge_validation_steps: 8,
             collision_margin: 0.01,
             return_seeds: 1,
+            native_horizon: 81,
+            waypoint_padding: 4,
         }
     }
 }
@@ -206,12 +284,20 @@ impl MotionPlannerConfig {
         if !self.collision_margin.is_finite() || self.collision_margin < 0.0 {
             return Err(MotionPlannerError::InvalidConfig("collision_margin"));
         }
+        if self.waypoint_padding == 0
+            || self
+                .native_horizon
+                .checked_sub(2 * self.waypoint_padding + 1)
+                .is_none()
+        {
+            return Err(MotionPlannerError::InvalidConfig("native_horizon"));
+        }
         Ok(())
     }
 }
 
 /// Cumulative counters of one planner instance.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlannerTelemetry {
     /// Number of planning calls after construction.
     pub calls: usize,
@@ -231,6 +317,16 @@ pub struct PlannerTelemetry {
     pub constructed_solvers: usize,
     /// Number of calls served by the already-constructed solver.
     pub reused_calls: usize,
+    /// Outer planning attempts executed by the last planning call.
+    pub last_planning_attempts: usize,
+    /// Graph-plan time accumulated during the last planning call, in seconds.
+    pub last_graph_time: f32,
+    /// Graph-plan invocations made during the last planning call.
+    pub last_graph_calls: usize,
+    /// Whether any graph invocation in the last planning call found a path.
+    pub last_graph_success: bool,
+    /// One record per graph invocation in the last planning call.
+    pub last_graph_call_telemetry: Vec<GraphCallTelemetry>,
 }
 
 #[derive(Debug)]
@@ -241,6 +337,7 @@ struct ResultSlot {
     status: MotionPlannerStatus,
     cost: f32,
     duration: f32,
+    dt: f32,
     attempts: Vec<AttemptKind>,
 }
 
@@ -258,6 +355,7 @@ impl ResultSlot {
             status: MotionPlannerStatus::NoSolution,
             cost: f32::INFINITY,
             duration: 0.0,
+            dt: 0.0,
             attempts: Vec::with_capacity(max_attempts.max(1)),
         })
     }
@@ -313,6 +411,7 @@ impl MotionPlannerResult {
         slot.status = status;
         slot.cost = result.cost();
         slot.duration = result.duration();
+        slot.dt = result.dt();
         slot.attempts = attempts;
         Ok(Self {
             slot: Arc::new(slot),
@@ -360,6 +459,11 @@ impl MotionPlannerResult {
     /// Selected trajectory duration in seconds.
     pub fn duration(&self) -> f32 {
         self.slot.duration
+    }
+
+    /// Uniform dense time step between trajectory samples, in seconds.
+    pub fn dt(&self) -> f32 {
+        self.slot.dt
     }
 
     /// Attempts run in request order.
@@ -537,6 +641,8 @@ pub struct MotionPlanner {
     result_slots: Vec<Arc<ResultSlot>>,
     scratch: PlannerScratch,
     max_steps: usize,
+    attachment_manager: AttachmentManager,
+    scene_capacity: SceneCapacity,
 }
 
 impl MotionPlanner {
@@ -603,6 +709,7 @@ impl MotionPlanner {
             .ok_or(MotionPlannerError::InvalidConfig(
                 "max_steps * dof overflows usize",
             ))?;
+        let attachment_manager = AttachmentManager::from_model(trajopt.kinematics().model());
         let scratch = PlannerScratch {
             endpoint_values: vec![0.0; dof],
             positions: vec![0.0; scratch_len],
@@ -634,6 +741,8 @@ impl MotionPlanner {
             result_slots,
             scratch,
             max_steps,
+            attachment_manager,
+            scene_capacity: SceneCapacity::default(),
         })
     }
 
@@ -643,6 +752,14 @@ impl MotionPlanner {
         } else {
             Ok(())
         }
+    }
+
+    fn begin_planning_telemetry(&mut self) {
+        self.telemetry.last_planning_attempts = 0;
+        self.telemetry.last_graph_time = 0.0;
+        self.telemetry.last_graph_calls = 0;
+        self.telemetry.last_graph_success = false;
+        self.telemetry.last_graph_call_telemetry.clear();
     }
 
     fn prepare_result_slot<'a>(
@@ -675,6 +792,11 @@ impl MotionPlanner {
     /// The single IK solver owned by this planner's trajectory optimizer.
     pub fn ik_solver(&self) -> &curobo_solver::IkSolver {
         self.trajopt.ik()
+    }
+
+    /// Forward kinematics shared by this planner's solvers.
+    pub fn kinematics(&self) -> &curobo_kinematics::Kinematics {
+        self.trajopt.kinematics()
     }
 
     /// Mutable access to the single owned IK solver.
@@ -762,11 +884,28 @@ impl MotionPlanner {
     ) -> Result<Option<MotionPlannerResult>, MotionPlannerError> {
         let start_values = start.position().data().to_vec();
         let goal_values = goal.position().data().to_vec();
+        let started = Instant::now();
         let query = {
             let validator = self.edge_validator();
             self.graph
                 .find_path(&start_values, &goal_values, &validator)
-        }?;
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        let success = query.as_ref().is_ok_and(|result| result.success());
+        self.telemetry.last_graph_time += elapsed;
+        self.telemetry.last_graph_calls += 1;
+        self.telemetry.last_graph_success |= success;
+        self.telemetry
+            .last_graph_call_telemetry
+            .push(GraphCallTelemetry {
+                solve_time: elapsed,
+                success,
+                wall_time: None,
+                growth_steps: None,
+                budget_exhausted: Some(!success),
+                used_failure_extension: None,
+            });
+        let query = query?;
         if !query.success() {
             return Ok(None);
         }
@@ -785,6 +924,7 @@ impl MotionPlanner {
         let mut positions = Vec::new();
         let mut cost = 0.0_f32;
         let mut duration = 0.0_f32;
+        let mut dt = 0.0_f32;
         let mut success = true;
         for pair in waypoints.windows(2) {
             let start = self.joint_state(&pair[0])?;
@@ -806,6 +946,7 @@ impl MotionPlanner {
             }
             cost += result.cost();
             duration += result.duration();
+            dt = result.dt();
         }
         if !success || positions.is_empty() {
             return Ok(None);
@@ -819,14 +960,19 @@ impl MotionPlanner {
         slot.status = MotionPlannerStatus::Success;
         slot.cost = cost;
         slot.duration = duration;
+        slot.dt = if steps > 1 {
+            duration / (steps - 1) as f32
+        } else {
+            dt
+        };
         slot.attempts.push(AttemptKind::Graph);
         Ok(Some(MotionPlannerResult {
             slot: Arc::new(slot),
         }))
     }
 
-    fn attempt_kind(&self, attempt: usize) -> AttemptKind {
-        if attempt < self.cfg.graph_attempt_after {
+    fn attempt_kind(&self, attempt: usize, enable_graph_attempt: usize) -> AttemptKind {
+        if attempt < enable_graph_attempt {
             AttemptKind::Direct
         } else {
             AttemptKind::Graph
@@ -838,10 +984,11 @@ impl MotionPlanner {
         goal: &GoalToolPose,
         start: &JointState,
         max_attempts: usize,
+        enable_graph_attempt: usize,
     ) -> bool {
         let shape = goal.position().shape();
         max_attempts.max(1) == 1
-            && self.attempt_kind(0) == AttemptKind::Direct
+            && self.attempt_kind(0, enable_graph_attempt) == AttemptKind::Direct
             && goal.tool_frames() == self.trajopt.kinematics().tool_frames()
             && shape.len() == 5
             && shape[0] == 1
@@ -894,7 +1041,7 @@ impl MotionPlanner {
         } else {
             false
         };
-        let _ = (dt, iterations);
+        let _ = iterations;
         let success = endpoint && solved;
         let status = if success {
             MotionPlannerStatus::Success
@@ -907,6 +1054,7 @@ impl MotionPlanner {
         let attempts: &[AttemptKind] = if endpoint { &direct } else { &[] };
         self.telemetry.calls += 1;
         self.telemetry.reused_calls += 1;
+        self.telemetry.last_planning_attempts = 1;
         if success {
             self.telemetry.successes += 1;
         } else {
@@ -937,6 +1085,7 @@ impl MotionPlanner {
         result.status = status;
         result.cost = if success { cost } else { f32::INFINITY };
         result.duration = if success { duration } else { 0.0 };
+        result.dt = if success { dt } else { 0.0 };
         result.attempts.clear();
         result.attempts.extend_from_slice(attempts);
         Ok(MotionPlannerResult { slot: slot.clone() })
@@ -948,6 +1097,7 @@ impl MotionPlanner {
         goal: &JointState,
         max_attempts: usize,
         count_call: bool,
+        enable_graph_attempt: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
         self.ensure_active()?;
         let start = self.reorder_state(start)?;
@@ -956,7 +1106,7 @@ impl MotionPlanner {
         let mut attempts = Vec::new();
         let mut best: Option<MotionPlannerResult> = None;
         for attempt in 0..attempts_limit {
-            let kind = self.attempt_kind(attempt);
+            let kind = self.attempt_kind(attempt, enable_graph_attempt);
             attempts.push(kind);
             self.telemetry.attempts += 1;
             let candidate = match kind {
@@ -989,6 +1139,7 @@ impl MotionPlanner {
                 }
             }
         }
+        self.telemetry.last_planning_attempts = attempts.len();
         if count_call {
             self.telemetry.calls += 1;
             self.telemetry.reused_calls += 1;
@@ -1022,7 +1173,21 @@ impl MotionPlanner {
         goal: &JointState,
         max_attempts: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
-        self.plan_joint_goal(start, goal, max_attempts, true)
+        let threshold = self.cfg.graph_attempt_after;
+        self.plan_cspace_with_graph_attempt(start, goal, max_attempts, threshold)
+    }
+
+    /// Plan a joint-space path with a per-request graph activation attempt.
+    pub fn plan_cspace_with_graph_attempt(
+        &mut self,
+        start: &JointState,
+        goal: &JointState,
+        max_attempts: usize,
+        enable_graph_attempt: usize,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        self.ensure_active()?;
+        self.begin_planning_telemetry();
+        self.plan_joint_goal(start, goal, max_attempts, true, enable_graph_attempt)
     }
 
     /// Evaluate exact per-sample state feasibility through the graph validator.
@@ -1128,8 +1293,31 @@ impl MotionPlanner {
         start: &JointState,
         max_attempts: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        let threshold = self.cfg.graph_attempt_after;
+        self.plan_pose_with_graph_attempt(goal, start, max_attempts, threshold)
+    }
+
+    /// Plan a tool-pose path with a per-request graph activation attempt.
+    pub fn plan_pose_with_graph_attempt(
+        &mut self,
+        goal: &GoalToolPose,
+        start: &JointState,
+        max_attempts: usize,
+        enable_graph_attempt: usize,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
         self.ensure_active()?;
-        if self.can_use_scratch(goal, start, max_attempts) {
+        self.begin_planning_telemetry();
+        self.plan_pose_inner(goal, start, max_attempts, enable_graph_attempt)
+    }
+
+    fn plan_pose_inner(
+        &mut self,
+        goal: &GoalToolPose,
+        start: &JointState,
+        max_attempts: usize,
+        enable_graph_attempt: usize,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        if self.can_use_scratch(goal, start, max_attempts, enable_graph_attempt) {
             return self.plan_pose_scratch(goal, start);
         }
         let start = self.reorder_state(start)?;
@@ -1138,6 +1326,7 @@ impl MotionPlanner {
         let Some(values) = self.endpoint_config(goal, &start)? else {
             self.telemetry.calls += 1;
             self.telemetry.failures += 1;
+            self.telemetry.last_planning_attempts = 1;
             return MotionPlannerResult::no_solution(
                 dof,
                 names,
@@ -1146,7 +1335,13 @@ impl MotionPlanner {
             );
         };
         let goal_state = self.joint_state(&values)?;
-        let mut result = self.plan_joint_goal(&start, &goal_state, max_attempts, true)?;
+        let mut result = self.plan_joint_goal(
+            &start,
+            &goal_state,
+            max_attempts,
+            true,
+            enable_graph_attempt,
+        )?;
         if result.status() == MotionPlannerStatus::Unreachable {
             result = MotionPlannerResult::no_solution(
                 dof,
@@ -1158,6 +1353,193 @@ impl MotionPlanner {
         Ok(result)
     }
 
+    /// Resample ordered tool-pose targets onto the configured native grid.
+    ///
+    /// Positions interpolate linearly and quaternions use sign-consistent
+    /// SLERP, retaining every requested target on a native sample and copying
+    /// the start/last poses into the stationary boundary padding, matching
+    /// `interpolate_pose_waypoints` in the Python reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MotionPlannerError::InvalidInput`] for malformed targets or
+    /// mismatched tool frames, and [`MotionPlannerError::InvalidConfig`] for
+    /// an unusable native grid.
+    pub fn prepare_pose_waypoints(
+        &self,
+        waypoints: &GoalToolPose,
+        current: &JointState,
+    ) -> Result<GoalToolPose, MotionPlannerError> {
+        self.ensure_active()?;
+        let shape = waypoints.position().shape();
+        if shape.len() != 5 || waypoints.quaternion().shape().len() != 5 {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoints must be a 5D goal pose",
+            ));
+        }
+        if shape[0] != 1 {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoints require batch size 1",
+            ));
+        }
+        let horizon = shape[1];
+        if !(1..=256).contains(&horizon) {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoints require 1 to 256 targets",
+            ));
+        }
+        if shape[3] != 1 {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoints require goalset size one",
+            ));
+        }
+        let links = waypoints.num_links();
+        let padding = self.cfg.waypoint_padding;
+        let native_horizon = self.cfg.native_horizon;
+        if padding < 1 || native_horizon <= 2 * padding + 1 {
+            return Err(MotionPlannerError::InvalidConfig("native_horizon"));
+        }
+        let intervals = native_horizon - 2 * padding - 1;
+        if horizon > intervals {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoints exceed the native reference grid",
+            ));
+        }
+        let start = self.reorder_state(current)?;
+        let state = self
+            .trajopt
+            .kinematics()
+            .forward(&start)
+            .map_err(MotionPlannerError::from)?;
+        let start_tool = state.tool_poses();
+        if start_tool.tool_frames() != waypoints.tool_frames() {
+            return Err(MotionPlannerError::InvalidInput(
+                "waypoint frames must match the model tool frames",
+            ));
+        }
+        if start_tool.batch_size() != 1 || start_tool.horizon() != 1 {
+            return Err(MotionPlannerError::InvalidInput(
+                "current_state must be one configuration",
+            ));
+        }
+        let points = horizon + 1;
+        let mut seq_pos = vec![0.0f32; points * links * 3];
+        let mut seq_quat = vec![0.0f32; points * links * 4];
+        let start_position = start_tool.position().data();
+        let start_quaternion = start_tool.quaternion().data();
+        for link in 0..links {
+            let position = &start_position[link * 3..link * 3 + 3];
+            if !position.iter().all(|value| value.is_finite()) {
+                return Err(MotionPlannerError::InvalidInput(
+                    "current tool pose must be finite",
+                ));
+            }
+            seq_pos[link * 3..link * 3 + 3].copy_from_slice(position);
+            let quaternion = &start_quaternion[link * 4..link * 4 + 4];
+            let normalized = normalize_quaternion(quaternion)?;
+            seq_quat[link * 4..link * 4 + 4].copy_from_slice(&normalized);
+        }
+        let waypoint_position = waypoints.position().data();
+        let waypoint_quaternion = waypoints.quaternion().data();
+        for step in 0..horizon {
+            for link in 0..links {
+                let waypoint_index = step * links + link;
+                let position = &waypoint_position[waypoint_index * 3..waypoint_index * 3 + 3];
+                if !position.iter().all(|value| value.is_finite()) {
+                    return Err(MotionPlannerError::InvalidInput(
+                        "waypoint positions must be finite",
+                    ));
+                }
+                let point = step + 1;
+                let position_base = (point * links + link) * 3;
+                seq_pos[position_base..position_base + 3].copy_from_slice(position);
+                let quaternion = &waypoint_quaternion[waypoint_index * 4..waypoint_index * 4 + 4];
+                let mut normalized = normalize_quaternion(quaternion)?;
+                let previous_base = ((point - 1) * links + link) * 4;
+                let dot = seq_quat[previous_base..previous_base + 4]
+                    .iter()
+                    .zip(normalized.iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>();
+                if dot < 0.0 {
+                    for value in &mut normalized {
+                        *value = -*value;
+                    }
+                }
+                let base = (point * links + link) * 4;
+                seq_quat[base..base + 4].copy_from_slice(&normalized);
+            }
+        }
+        let mut grid = vec![0usize; points];
+        for (index, slot) in grid.iter_mut().enumerate().skip(1) {
+            *slot = round_div_half_even(intervals * index, horizon);
+        }
+        let active = native_horizon - 2 * padding;
+        let mut out_pos = vec![0.0f32; native_horizon * links * 3];
+        let mut out_quat = vec![0.0f32; native_horizon * links * 4];
+        for out_step in 0..native_horizon {
+            let (point_or_segment, interpolate, t) = if out_step < padding {
+                (Some(0usize), false, 0.0f32)
+            } else if out_step >= padding + active {
+                (Some(horizon), false, 0.0f32)
+            } else {
+                let query = out_step - padding;
+                if let Some(point) = grid.iter().position(|value| *value == query) {
+                    (Some(point), false, 0.0f32)
+                } else {
+                    let mut segment = 0usize;
+                    while segment + 1 < grid.len() && grid[segment + 1] <= query {
+                        segment += 1;
+                    }
+                    if segment + 1 >= grid.len() {
+                        segment = grid.len() - 2;
+                    }
+                    let x0 = grid[segment];
+                    let x1 = grid[segment + 1];
+                    let t = if x1 > x0 {
+                        (query - x0) as f32 / (x1 - x0) as f32
+                    } else {
+                        0.0
+                    };
+                    (Some(segment), true, t)
+                }
+            };
+            let point_or_segment = point_or_segment.expect("every output step has a source");
+            for link in 0..links {
+                let base = (out_step * links + link) * 3;
+                let quat_base = (out_step * links + link) * 4;
+                if !interpolate {
+                    let source = (point_or_segment * links + link) * 3;
+                    out_pos[base..base + 3].copy_from_slice(&seq_pos[source..source + 3]);
+                    let source = (point_or_segment * links + link) * 4;
+                    out_quat[quat_base..quat_base + 4]
+                        .copy_from_slice(&seq_quat[source..source + 4]);
+                    continue;
+                }
+                let next = (point_or_segment + 1).min(points - 1);
+                let p0 = &seq_pos[(point_or_segment * links + link) * 3..][..3];
+                let p1 = &seq_pos[(next * links + link) * 3..][..3];
+                for axis in 0..3 {
+                    out_pos[base + axis] = p0[axis] + (p1[axis] - p0[axis]) * t;
+                }
+                let q0: [f32; 4] = seq_quat[(point_or_segment * links + link) * 4..][..4]
+                    .try_into()
+                    .expect("four quaternion entries");
+                let q1: [f32; 4] = seq_quat[(next * links + link) * 4..][..4]
+                    .try_into()
+                    .expect("four quaternion entries");
+                let slerped = slerp(&q0, &q1, t);
+                out_quat[quat_base..quat_base + 4].copy_from_slice(&slerped);
+            }
+        }
+        let position = Tensor::new(&[1, native_horizon, links, 1, 3], out_pos)
+            .map_err(MotionPlannerError::from)?;
+        let quaternion = Tensor::new(&[1, native_horizon, links, 1, 4], out_quat)
+            .map_err(MotionPlannerError::from)?;
+        GoalToolPose::new(waypoints.tool_frames().to_vec(), position, quaternion)
+            .map_err(MotionPlannerError::from)
+    }
+
     /// Plan through an ordered sequence of tool-pose waypoints.
     pub fn plan_pose_waypoints(
         &mut self,
@@ -1165,7 +1547,30 @@ impl MotionPlanner {
         start: &JointState,
         max_attempts: usize,
     ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        self.plan_pose_waypoints_impl(goals, start, max_attempts, None)
+    }
+
+    /// Plan through ordered tool-pose waypoints with explicit tolerances.
+    pub fn plan_pose_waypoints_with_options(
+        &mut self,
+        goals: &[GoalToolPose],
+        start: &JointState,
+        max_attempts: usize,
+        options: WaypointPlanOptions,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
+        options.validate()?;
+        self.plan_pose_waypoints_impl(goals, start, max_attempts, Some(options))
+    }
+
+    fn plan_pose_waypoints_impl(
+        &mut self,
+        goals: &[GoalToolPose],
+        start: &JointState,
+        max_attempts: usize,
+        options: Option<WaypointPlanOptions>,
+    ) -> Result<MotionPlannerResult, MotionPlannerError> {
         self.ensure_active()?;
+        self.begin_planning_telemetry();
         if goals.is_empty() {
             return Err(MotionPlannerError::InvalidInput("goals must not be empty"));
         }
@@ -1175,9 +1580,29 @@ impl MotionPlanner {
         let mut combined: Vec<f32> = Vec::new();
         let mut cost = 0.0_f32;
         let mut duration = 0.0_f32;
+        let mut last_dt = 0.0_f32;
         let mut attempts = Vec::new();
-        for goal in goals {
-            let segment = self.plan_pose(goal, &current, max_attempts)?;
+        for (goal_index, goal) in goals.iter().enumerate() {
+            if goal.position().shape().len() != 5
+                || goal.position().shape()[0] != 1
+                || goal.position().shape()[1] != 1
+            {
+                return Err(MotionPlannerError::InvalidInput(
+                    "waypoint goals require batch size 1 and horizon 1",
+                ));
+            }
+            let plan_goal = match options {
+                Some(option) if !option.track_orientation => {
+                    self.goal_with_current_orientation(goal, &current)?
+                }
+                _ => goal.clone(),
+            };
+            let segment = self.plan_pose_inner(
+                &plan_goal,
+                &current,
+                max_attempts,
+                self.cfg.graph_attempt_after,
+            )?;
             attempts.extend_from_slice(segment.attempts());
             if !segment.any_success() {
                 return MotionPlannerResult::no_solution(dof, names, segment.status(), attempts);
@@ -1190,13 +1615,34 @@ impl MotionPlanner {
             }
             cost += segment.cost();
             duration += segment.duration();
+            last_dt = segment.dt();
             let shape = positions.shape();
             let steps = shape.get(1).copied().unwrap_or(0);
             if steps == 0 {
                 return MotionPlannerResult::no_solution(dof, names, segment.status(), attempts);
             }
             let region = &positions.data()[(steps - 1) * dof..steps * dof];
-            current = self.joint_state(region)?;
+            let end_state = self.joint_state(region)?;
+            if let Some(option) = options {
+                let is_final = goal_index + 1 == goals.len();
+                let tolerance = if is_final {
+                    option.final_tolerance
+                } else {
+                    option.path_tolerance
+                };
+                let [position_error, rotation_error] = self.pose_error(&end_state, goal)?;
+                if position_error > tolerance[0]
+                    || (option.track_orientation && rotation_error > tolerance[1])
+                {
+                    return MotionPlannerResult::no_solution(
+                        dof,
+                        names,
+                        segment.status(),
+                        attempts,
+                    );
+                }
+            }
+            current = end_state;
         }
         let steps = combined.len() / dof;
         let tensor = Tensor::new(&[1, steps, dof], combined)?;
@@ -1206,10 +1652,150 @@ impl MotionPlanner {
         slot.status = MotionPlannerStatus::Success;
         slot.cost = cost;
         slot.duration = duration;
+        slot.dt = if steps > 1 {
+            duration / (steps - 1) as f32
+        } else {
+            last_dt
+        };
         slot.attempts = attempts;
         Ok(MotionPlannerResult {
             slot: Arc::new(slot),
         })
+    }
+
+    /// Pick the first reachable goal-set entry with the planner's owned IK.
+    pub fn select_grasp_goalset(
+        &mut self,
+        goal: &GoalToolPose,
+        current: &JointState,
+    ) -> Result<GoalsetSelection, MotionPlannerError> {
+        self.ensure_active()?;
+        let start = self.reorder_state(current)?;
+        let result = self
+            .trajopt
+            .ik_mut()
+            .solve_pose(goal, Some(&start), None, 1)
+            .map_err(MotionPlannerError::from)?;
+        let success = result.success().iter().any(|flag| *flag);
+        let dof = self.lower.len();
+        let solution_tensor = result.solution();
+        let mut solution = vec![0.0f32; dof];
+        if success && solution_tensor.data().len() >= dof {
+            solution.copy_from_slice(&solution_tensor.data()[..dof]);
+        }
+        let goalset_index = result.goalset_index().first().copied().unwrap_or(0).max(0) as usize;
+        Ok(GoalsetSelection {
+            success,
+            goalset_index,
+            solution,
+        })
+    }
+
+    fn goal_with_current_orientation(
+        &self,
+        goal: &GoalToolPose,
+        current: &JointState,
+    ) -> Result<GoalToolPose, MotionPlannerError> {
+        let frames = self.trajopt.kinematics().tool_frames().to_vec();
+        let ordered = if goal.tool_frames() == frames.as_slice() {
+            goal.clone()
+        } else {
+            goal.reorder_links(&frames)
+                .map_err(MotionPlannerError::from)?
+        };
+        let state = self
+            .trajopt
+            .kinematics()
+            .forward(current)
+            .map_err(MotionPlannerError::from)?;
+        let tool = state.tool_poses();
+        if tool.batch_size() != 1 || tool.horizon() != 1 {
+            return Err(MotionPlannerError::InvalidInput(
+                "current_state must be one configuration",
+            ));
+        }
+        let links = ordered.num_links();
+        let goalset = ordered.num_goalset();
+        let current_quaternion = tool.quaternion().data();
+        let position_tensor = Tensor::new(
+            ordered.position().shape(),
+            ordered.position().data().to_vec(),
+        )
+        .map_err(MotionPlannerError::from)?;
+        let mut out = Vec::with_capacity(links * goalset * 4);
+        for link in 0..links {
+            let q = &current_quaternion[link * 4..link * 4 + 4];
+            for _ in 0..goalset {
+                out.extend_from_slice(q);
+            }
+        }
+        let quaternion =
+            Tensor::new(&[1, 1, links, goalset, 4], out).map_err(MotionPlannerError::from)?;
+        GoalToolPose::new(ordered.tool_frames().to_vec(), position_tensor, quaternion)
+            .map_err(MotionPlannerError::from)
+    }
+
+    fn pose_error(
+        &self,
+        state: &JointState,
+        goal: &GoalToolPose,
+    ) -> Result<[f32; 2], MotionPlannerError> {
+        let frames = self.trajopt.kinematics().tool_frames().to_vec();
+        let ordered = if goal.tool_frames() == frames.as_slice() {
+            goal.clone()
+        } else {
+            goal.reorder_links(&frames)
+                .map_err(MotionPlannerError::from)?
+        };
+        let forward = self
+            .trajopt
+            .kinematics()
+            .forward(state)
+            .map_err(MotionPlannerError::from)?;
+        let tool = forward.tool_poses();
+        if tool.batch_size() != 1 || tool.horizon() != 1 {
+            return Err(MotionPlannerError::InvalidInput(
+                "endpoint must be one configuration",
+            ));
+        }
+        let links = frames.len();
+        let goalset = ordered.num_goalset();
+        let current_position = tool.position().data();
+        let current_quaternion = tool.quaternion().data();
+        let goal_position = ordered.position().data();
+        let goal_quaternion = ordered.quaternion().data();
+        let mut max_position = 0.0f32;
+        let mut max_rotation = 0.0f32;
+        for link in 0..links {
+            let cp = &current_position[link * 3..link * 3 + 3];
+            let cq = normalize_quaternion(&current_quaternion[link * 4..link * 4 + 4])?;
+            let mut best_position = f32::INFINITY;
+            let mut best_rotation = 0.0f32;
+            for entry in 0..goalset {
+                let base = (link * goalset + entry) * 3;
+                let gp = &goal_position[base..base + 3];
+                let distance =
+                    ((cp[0] - gp[0]).powi(2) + (cp[1] - gp[1]).powi(2) + (cp[2] - gp[2]).powi(2))
+                        .sqrt();
+                let q_base = (link * goalset + entry) * 4;
+                let gq = normalize_quaternion(&goal_quaternion[q_base..q_base + 4])?;
+                let dot = cq
+                    .iter()
+                    .zip(gq.iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    .abs()
+                    .clamp(0.0, 1.0);
+                let angle = 2.0 * dot.acos();
+                if distance < best_position {
+                    best_position = distance;
+                    best_rotation = angle;
+                }
+            }
+            max_position = max_position.max(best_position);
+            max_rotation = max_rotation.max(best_rotation);
+        }
+        Ok([max_position, max_rotation])
     }
 
     /// Plan an approach-to-grasp sequence.
@@ -1240,6 +1826,10 @@ impl MotionPlanner {
             };
             let _ = self.plan_pose(goal, start, attempts)?;
         }
+        self.telemetry.last_graph_time = 0.0;
+        self.telemetry.last_graph_calls = 0;
+        self.telemetry.last_graph_success = false;
+        self.telemetry.last_graph_call_telemetry.clear();
         self.reset_seed();
         Ok(())
     }
@@ -1249,8 +1839,13 @@ impl MotionPlanner {
         self.trajopt.reset_seed();
     }
 
-    /// Clear cached shape state; this backend keeps no per-shape cache.
-    pub fn reset_shape(&mut self) {}
+    /// Clear cached shape state on the owned solver.
+    ///
+    /// The planner itself holds no per-shape cache; it delegates to the
+    /// trajectory optimizer, whose CPU backend keeps only the last result.
+    pub fn reset_shape(&mut self) {
+        self.trajopt.reset_shape();
+    }
 
     /// Reset graph replay state; the CPU backend has no CUDA graph to replay.
     pub fn reset_cuda_graph(&mut self) {
@@ -1260,8 +1855,21 @@ impl MotionPlanner {
 
     /// Replace the collision world on both the solver and graph validator.
     pub fn update_world(&mut self, scene: Scene) {
+        self.scene_capacity = scene.capacity();
         self.trajopt.update_world(scene);
         self.reset_seed();
+        self.reset_cuda_graph();
+    }
+
+    /// Clear the collision world and graph nodes while retaining buffer capacities.
+    pub fn clear_scene_cache(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        let empty = Scene::new(self.scene_capacity);
+        self.trajopt.update_world(empty);
+        self.reset_seed();
+        self.reset_cuda_graph();
     }
 
     /// Enable or disable one link's contribution to graph collision checks.
@@ -1294,11 +1902,37 @@ impl MotionPlanner {
         link: &str,
         inertial: LinkInertial,
     ) -> Result<(), MotionPlannerError> {
+        self.update_link_inertial_parts(
+            link,
+            Some(inertial.mass),
+            Some(inertial.center_of_mass.to_array()),
+            Some(inertial.inertia),
+        )
+    }
+
+    /// Replace selected fields of one link-local inertial.
+    pub fn update_link_inertial_parts(
+        &mut self,
+        link: &str,
+        mass: Option<f32>,
+        com: Option<[f32; 3]>,
+        inertia: Option<[f32; 6]>,
+    ) -> Result<(), MotionPlannerError> {
         self.ensure_active()?;
         if !self.known_links.contains(link) {
             return Err(MotionPlannerError::InvalidInput("unknown link"));
         }
-        self.link_inertials.insert(link.to_owned(), inertial);
+        if mass.is_none() && com.is_none() && inertia.is_none() {
+            return Err(MotionPlannerError::InvalidInput(
+                "at least one of mass, com, or inertia is required",
+            ));
+        }
+        self.trajopt
+            .update_link_inertial(link, mass, com, inertia)
+            .map_err(MotionPlannerError::from)?;
+        if let Some(updated) = self.trajopt.ik().link_inertial(link).copied() {
+            self.link_inertials.insert(link.to_owned(), updated);
+        }
         Ok(())
     }
 
@@ -1307,14 +1941,48 @@ impl MotionPlanner {
         &mut self,
         inertials: &[(String, LinkInertial)],
     ) -> Result<(), MotionPlannerError> {
+        let updates = inertials
+            .iter()
+            .map(|(link, inertial)| {
+                (
+                    link.clone(),
+                    Some(inertial.mass),
+                    Some(inertial.center_of_mass.to_array()),
+                    Some(inertial.inertia),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.update_links_inertial_parts(&updates)
+    }
+
+    /// Replace selected fields of several link-local inertials atomically.
+    pub fn update_links_inertial_parts(
+        &mut self,
+        updates: &[LinkInertialUpdate],
+    ) -> Result<(), MotionPlannerError> {
         self.ensure_active()?;
-        for (link, _) in inertials {
+        if updates.is_empty() {
+            return Err(MotionPlannerError::InvalidInput(
+                "inertials must not be empty",
+            ));
+        }
+        for (link, mass, com, inertia) in updates {
             if !self.known_links.contains(link.as_str()) {
                 return Err(MotionPlannerError::InvalidInput("unknown link"));
             }
+            if mass.is_none() && com.is_none() && inertia.is_none() {
+                return Err(MotionPlannerError::InvalidInput(
+                    "at least one of mass, com, or inertia is required",
+                ));
+            }
         }
-        for (link, inertial) in inertials {
-            self.link_inertials.insert(link.clone(), *inertial);
+        self.trajopt
+            .update_links_inertial(updates)
+            .map_err(MotionPlannerError::from)?;
+        for (link, ..) in updates {
+            if let Some(updated) = self.trajopt.ik().link_inertial(link).copied() {
+                self.link_inertials.insert(link.clone(), updated);
+            }
         }
         Ok(())
     }
@@ -1324,6 +1992,16 @@ impl MotionPlanner {
         self.link_inertials.get(link)
     }
 
+    /// The attachment manager of the planner's model.
+    pub fn attachment_manager(&self) -> &AttachmentManager {
+        &self.attachment_manager
+    }
+
+    /// Mutable attachment manager of the planner's model.
+    pub fn attachment_manager_mut(&mut self) -> &mut AttachmentManager {
+        &mut self.attachment_manager
+    }
+
     /// Replace the tool-pose criteria on the shared optimizer.
     pub fn update_tool_criteria(
         &mut self,
@@ -1331,6 +2009,39 @@ impl MotionPlanner {
     ) -> Result<(), MotionPlannerError> {
         self.ensure_active()?;
         Ok(self.trajopt.update_tool_criteria(criteria)?)
+    }
+
+    /// Replace tool-pose criteria for named frames on the shared optimizer.
+    pub fn update_tool_pose_criteria(
+        &mut self,
+        updates: &[(String, ToolPoseCriteria)],
+    ) -> Result<(), MotionPlannerError> {
+        self.ensure_active()?;
+        self.trajopt
+            .update_tool_pose_criteria(updates)
+            .map_err(MotionPlannerError::from)
+    }
+
+    /// Replace relative-transform criteria for named tool frames.
+    pub fn update_tool_relative_transform_criteria(
+        &mut self,
+        updates: &[(String, ToolRelativeTransformCriteria)],
+    ) -> Result<(), MotionPlannerError> {
+        self.ensure_active()?;
+        self.trajopt
+            .update_tool_relative_transform_criteria(updates)
+            .map_err(MotionPlannerError::from)
+    }
+
+    /// Replace tool velocity-limit criteria for named tool frames.
+    pub fn update_tool_velocity_limit_criteria(
+        &mut self,
+        updates: &[(String, ToolVelocityLimitCriteria)],
+    ) -> Result<(), MotionPlannerError> {
+        self.ensure_active()?;
+        self.trajopt
+            .update_tool_velocity_limit_criteria(updates)
+            .map_err(MotionPlannerError::from)
     }
 
     /// Release solver-owned state and mark the planner unusable.
@@ -1344,5 +2055,91 @@ impl MotionPlanner {
     #[must_use]
     pub fn is_destroyed(&self) -> bool {
         self.destroyed
+    }
+}
+
+/// First reachable goal-set entry selected by the planner's owned IK.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoalsetSelection {
+    /// Whether any goal-set entry was reachable.
+    pub success: bool,
+    /// Index of the selected goal-set entry for the first tool link.
+    pub goalset_index: usize,
+    /// Joint configuration of the selected entry, in planner joint order.
+    pub solution: Vec<f32>,
+}
+
+fn normalize_quaternion(values: &[f32]) -> Result<[f32; 4], MotionPlannerError> {
+    if values.len() != 4 || values.iter().any(|value| !value.is_finite()) {
+        return Err(MotionPlannerError::InvalidInput(
+            "quaternions must be finite and nonzero",
+        ));
+    }
+    let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err(MotionPlannerError::InvalidInput(
+            "quaternions must be finite and nonzero",
+        ));
+    }
+    Ok([
+        values[0] / norm,
+        values[1] / norm,
+        values[2] / norm,
+        values[3] / norm,
+    ])
+}
+
+fn slerp(a: &[f32; 4], b: &[f32; 4], t: f32) -> [f32; 4] {
+    let mut target = *b;
+    let mut dot = a
+        .iter()
+        .zip(target.iter())
+        .map(|(left, right)| left * right)
+        .sum::<f32>();
+    if dot < 0.0 {
+        for value in &mut target {
+            *value = -*value;
+        }
+        dot = -dot;
+    }
+    let dot = dot.clamp(-1.0, 1.0);
+    let (first_weight, second_weight) = if dot > 1.0 - 1.0e-7 {
+        (1.0 - t, t)
+    } else {
+        let theta = dot.acos();
+        let sin = theta.sin();
+        (((1.0 - t) * theta).sin() / sin, (t * theta).sin() / sin)
+    };
+    let result = [
+        first_weight * a[0] + second_weight * target[0],
+        first_weight * a[1] + second_weight * target[1],
+        first_weight * a[2] + second_weight * target[2],
+        first_weight * a[3] + second_weight * target[3],
+    ];
+    let norm = result.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        [
+            result[0] / norm,
+            result[1] / norm,
+            result[2] / norm,
+            result[3] / norm,
+        ]
+    } else {
+        *a
+    }
+}
+
+fn round_div_half_even(numerator: usize, denominator: usize) -> usize {
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let twice = remainder * 2;
+    if twice < denominator {
+        quotient
+    } else if twice > denominator {
+        quotient + 1
+    } else if quotient.is_multiple_of(2) {
+        quotient
+    } else {
+        quotient + 1
     }
 }

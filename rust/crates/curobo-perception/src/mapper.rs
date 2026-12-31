@@ -31,12 +31,14 @@
 use crate::extractor_mesh::{
     MeshExtractionConfig, MeshExtractionWorkspace, MeshView, extract_mesh,
 };
-use crate::extractor_voxels::{ExtractionWorkspace, OccupiedVoxels, SurfaceVoxels, VoxelQuery};
+use crate::extractor_voxels::{
+    ExtractionWorkspace, OccupiedVoxels, PointQuery, SurfacePoints, SurfaceVoxels, VoxelQuery,
+};
 use crate::integrator_esdf::{EsdfConfig, EsdfIntegrator, MAX_ESDF_GRID_AXIS};
 use crate::integrator_tsdf::{DecayStats, IntegrationStats, IntegratorConfig, TsdfIntegrator};
-use crate::mapper_capacity::DEFAULT_ESDF_VOXEL_SIZE_M;
+use crate::mapper_capacity::{DEFAULT_ESDF_VOXEL_SIZE_M, block_empty_threshold};
 use crate::observation::{CameraObservationView, LidarRangeImage};
-use crate::storage::{BlockSparseStorage, StorageConfig};
+use crate::storage::{BlockSparseStorage, HashStats, StorageConfig, StorageStats};
 use crate::{MapperError, MapperResult};
 
 /// Default capacity of the reusable voxel-extraction output buffers.
@@ -490,5 +492,360 @@ impl Mapper {
             return;
         }
         self.reset();
+    }
+
+    /// Pool and hash-load statistics of the underlying block storage.
+    #[must_use]
+    pub fn stats(&self) -> StorageStats {
+        self.storage.stats()
+    }
+
+    /// Hash-table occupancy of the underlying block storage.
+    #[must_use]
+    pub fn hash_stats(&self) -> HashStats {
+        self.storage.hash_stats()
+    }
+
+    /// Bytes held by the storage pool, hash table, and bookkeeping buffers.
+    #[must_use]
+    pub fn memory_usage_bytes(&self) -> usize {
+        self.storage.memory_usage_bytes()
+    }
+
+    /// Clears dynamic TSDF voxels for explicit active pool indices.
+    ///
+    /// Blocks stay allocated in the hash table; only their dynamic voxels and
+    /// block weight sums are reset, so a later integration refills them in
+    /// place. Duplicate indices are cleared once per occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MapperError::InvalidIndex`] when an index names no live block
+    /// of this storage.
+    pub fn clear_blocks(&mut self, pool_indices: &[u32]) -> MapperResult<u32> {
+        let mut cleared = 0_u32;
+        for &pool_idx in pool_indices {
+            let voxels = self
+                .storage
+                .voxels_mut(pool_idx)
+                .map_err(|_| MapperError::InvalidIndex)?;
+            for voxel in voxels.iter_mut() {
+                *voxel = [0.0, 0.0];
+            }
+            cleared = cleared.saturating_add(1);
+        }
+        if cleared > 0 {
+            self.storage.refresh_weight_sums();
+            self.mesh_workspace.clear();
+        }
+        Ok(cleared)
+    }
+
+    /// Clears dynamic TSDF voxels for active blocks intersecting a world AABB.
+    ///
+    /// The conversion mirrors the Python `_world_aabb_to_block_bounds`: block
+    /// coordinates are centered on the grid midpoint, the bounds are reordered
+    /// so either corner order is accepted, and an epsilon keeps boundary-aligned
+    /// regions conservative. Cleared blocks stay allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MapperError::InvalidConfig`] for non-finite bounds or a
+    /// non-finite storage geometry.
+    pub fn clear_region(
+        &mut self,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    ) -> MapperResult<u32> {
+        if bounds_min
+            .iter()
+            .chain(bounds_max.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(MapperError::InvalidConfig);
+        }
+        let config = self.config.storage;
+        let [nz, ny, nx] = config.grid_shape;
+        if nx == 0 || ny == 0 || nz == 0 {
+            return Err(MapperError::InvalidConfig);
+        }
+        let block_size = config.block_size;
+        if block_size == 0 {
+            return Err(MapperError::InvalidConfig);
+        }
+        let max_grid = [
+            nx.div_ceil(block_size) as i32 - 1,
+            ny.div_ceil(block_size) as i32 - 1,
+            nz.div_ceil(block_size) as i32 - 1,
+        ];
+        if max_grid.iter().any(|&value| value < 0) {
+            return Ok(0);
+        }
+        let block_size_f = block_size as f32;
+        let origin = config.grid_center;
+        let voxel_size = config.voxel_size;
+        let half = [nx as f32 * 0.5, ny as f32 * 0.5, nz as f32 * 0.5];
+        let eps = 1.0e-6_f32;
+        let mut lo_key = [0_i32; 3];
+        let mut hi_key = [0_i32; 3];
+        for axis in 0..3 {
+            let lo = bounds_min[axis].min(bounds_max[axis]);
+            let hi = bounds_min[axis].max(bounds_max[axis]);
+            let v_lo = (lo - origin[axis]) / voxel_size + half[axis];
+            let v_hi = (hi - origin[axis]) / voxel_size + half[axis];
+            lo_key[axis] = ((v_lo - eps) / block_size_f).floor() as i32;
+            hi_key[axis] = ((v_hi + eps) / block_size_f).floor() as i32;
+        }
+        if (0..3).any(|axis| hi_key[axis] < 0 || lo_key[axis] > max_grid[axis]) {
+            return Ok(0);
+        }
+        let offsets = [
+            (max_grid[0] + 1) / 2,
+            (max_grid[1] + 1) / 2,
+            (max_grid[2] + 1) / 2,
+        ];
+        for axis in 0..3 {
+            let lo = lo_key[axis].max(0) - offsets[axis];
+            let hi = hi_key[axis].min(max_grid[axis]) - offsets[axis];
+            if lo > hi {
+                return Ok(0);
+            }
+            lo_key[axis] = lo;
+            hi_key[axis] = hi;
+        }
+        let active: Vec<u32> = self.storage.active_pool_indices().collect();
+        let mut cleared = 0_u32;
+        for pool_idx in active {
+            let coords = self.storage.active_coords(pool_idx);
+            let inside =
+                (0..3).all(|axis| coords[axis] >= lo_key[axis] && coords[axis] <= hi_key[axis]);
+            if !inside {
+                continue;
+            }
+            let voxels = self.storage.voxels_mut(pool_idx)?;
+            for voxel in voxels.iter_mut() {
+                *voxel = [0.0, 0.0];
+            }
+            cleared = cleared.saturating_add(1);
+        }
+        if cleared > 0 {
+            self.storage.refresh_weight_sums();
+            self.mesh_workspace.clear();
+        }
+        Ok(cleared)
+    }
+
+    /// Imports a checkpoint while optionally rescaling dynamic voxel weights.
+    ///
+    /// `import_weight` follows the Python checkpoint import policy: a finite
+    /// positive value at least the configured `minimum_tsdf_weight` rescales
+    /// every observed dynamic voxel to that confidence while preserving its
+    /// normalized SDF. Unobserved voxels stay zero. Imports whose blocks would
+    /// be immediately recyclable are rejected and leave the target empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MapperError::InvalidConfig`] for an invalid `import_weight`
+    /// or an immediately recyclable block, plus the errors of
+    /// [`Self::import_checkpoint_bytes`].
+    pub fn import_checkpoint_bytes_with_weight(
+        &mut self,
+        bytes: &[u8],
+        import_weight: Option<f32>,
+    ) -> MapperResult<()> {
+        if let Some(weight) = import_weight
+            && (!weight.is_finite()
+                || weight <= 0.0
+                || weight < self.config.storage.minimum_tsdf_weight)
+        {
+            return Err(MapperError::InvalidConfig);
+        }
+        self.import_checkpoint_bytes(bytes)?;
+        let Some(weight) = import_weight else {
+            return Ok(());
+        };
+        let threshold = block_empty_threshold(self.config.storage.block_size);
+        let active: Vec<u32> = self.storage.active_pool_indices().collect();
+        let mut recyclable = false;
+        for pool_idx in active {
+            let voxels = self.storage.voxels_mut(pool_idx)?;
+            let mut weight_sum = 0.0_f32;
+            for voxel in voxels.iter_mut() {
+                if voxel[1] > 0.0 {
+                    let sdf = voxel[0] / voxel[1];
+                    voxel[0] = sdf * weight;
+                    voxel[1] = weight;
+                    weight_sum += weight;
+                } else {
+                    voxel[0] = 0.0;
+                    voxel[1] = 0.0;
+                }
+            }
+            if weight_sum > 0.0 && weight_sum < threshold {
+                let static_count = self.storage.static_block_count(pool_idx).unwrap_or(0);
+                if static_count == 0 {
+                    recyclable = true;
+                }
+            }
+        }
+        if recyclable {
+            self.reset();
+            return Err(MapperError::InvalidConfig);
+        }
+        self.storage.refresh_weight_sums();
+        Ok(())
+    }
+
+    /// Computes the ESDF with optional origin and voxel-size overrides.
+    ///
+    /// An `origin` override applies to this call only (like the Python
+    /// integrator's sliding-window origin); a `voxel_size` override is kept for
+    /// later calls and replaces the ESDF integrator, matching the Python
+    /// integrator's persistent `esdf_voxel_size` write. A call without overrides
+    /// reuses the allocated ESDF buffers through [`Self::compute_esdf`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MapperError::InvalidConfig`] for a non-finite origin, a
+    /// non-positive or non-finite voxel size, or an override the ESDF stage
+    /// rejects.
+    #[must_use = "the returned distance field is the result of the call"]
+    pub fn compute_esdf_with(
+        &mut self,
+        origin: Option<[f32; 3]>,
+        voxel_size: Option<f32>,
+    ) -> MapperResult<Vec<f32>> {
+        if let Some(origin) = origin
+            && origin.iter().any(|value| !value.is_finite())
+        {
+            return Err(MapperError::InvalidConfig);
+        }
+        if let Some(voxel_size) = voxel_size
+            && (!voxel_size.is_finite() || voxel_size <= 0.0)
+        {
+            return Err(MapperError::InvalidConfig);
+        }
+        if let Some(voxel_size) = voxel_size
+            && voxel_size != self.config.esdf.voxel_size
+        {
+            let config = EsdfConfig {
+                voxel_size,
+                ..self.config.esdf
+            };
+            self.esdf = EsdfIntegrator::new(config)?;
+            self.config.esdf = config;
+        }
+        if let Some(origin) = origin
+            && origin != self.config.esdf.origin
+        {
+            let config = EsdfConfig {
+                origin,
+                ..self.config.esdf
+            };
+            let mut integrator = EsdfIntegrator::new(config)?;
+            return Ok(integrator.compute(&self.storage).to_vec());
+        }
+        Ok(self.compute_esdf().to_vec())
+    }
+
+    /// Samples surface points from TSDF zero-crossing faces.
+    ///
+    /// Wraps [`ExtractionWorkspace::extract_surface_points`] with this mapper's
+    /// storage and reusable extraction buffers, so repeated calls with a fixed
+    /// budget allocate nothing once the workspace capacity holds the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of
+    /// [`ExtractionWorkspace::extract_surface_points`]:
+    /// [`MapperError::InvalidConfig`] for an invalid query, geometry mismatch,
+    /// or selection mask length, and [`MapperError::Capacity`] when the budget
+    /// exceeds the extraction workspace capacity.
+    pub fn extract_occupied_points<'a>(
+        &'a mut self,
+        query: &PointQuery<'_>,
+    ) -> MapperResult<SurfacePoints<'a>> {
+        self.extraction.extract_surface_points(&self.storage, query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tsdf_geometry::VoxelGeometry;
+
+    fn small_mapper() -> Mapper {
+        let mut storage = StorageConfig::new([16, 8, 8]);
+        storage.voxel_size = 0.1;
+        storage.block_size = 4;
+        storage.max_blocks = 8;
+        storage.truncation_distance = 0.2;
+        let mut config = MapperConfig::from_storage(storage);
+        config.esdf = EsdfConfig::new([4, 2, 2]);
+        config.extraction_capacity = 64;
+        Mapper::new(config).unwrap()
+    }
+
+    #[test]
+    fn clear_blocks_zeroes_active_block_and_rejects_unknown_index() {
+        let mut mapper = small_mapper();
+        let pool_idx = mapper.storage.allocate_block([0, 0, 0]).unwrap();
+        mapper.storage.voxels_mut(pool_idx).unwrap()[0] = [1.5, 3.0];
+        mapper.storage.refresh_weight_sums();
+        assert_eq!(mapper.storage.block_weight_sum(pool_idx).unwrap(), 3.0);
+
+        assert_eq!(mapper.clear_blocks(&[pool_idx]).unwrap(), 1);
+        assert_eq!(mapper.storage.voxels(pool_idx).unwrap()[0], [0.0, 0.0]);
+        assert_eq!(mapper.storage.block_weight_sum(pool_idx).unwrap(), 0.0);
+        assert_eq!(mapper.clear_blocks(&[7]), Err(MapperError::InvalidIndex));
+    }
+
+    #[test]
+    fn clear_region_clears_only_intersecting_blocks() {
+        let mut mapper = small_mapper();
+        let inside = mapper.storage.allocate_block([0, 0, 0]).unwrap();
+        let outside = mapper.storage.allocate_block([-1, 0, 0]).unwrap();
+        mapper.storage.voxels_mut(inside).unwrap()[0] = [1.0, 2.0];
+        mapper.storage.voxels_mut(outside).unwrap()[0] = [1.0, 2.0];
+        mapper.storage.refresh_weight_sums();
+
+        let geometry = VoxelGeometry::from_config(mapper.storage.config());
+        let center = geometry.block_center([0, 0, 0]);
+        let bounds_min = [center[0] - 0.01, center[1] - 0.01, center[2] - 0.01];
+        let bounds_max = [center[0] + 0.01, center[1] + 0.01, center[2] + 0.01];
+        assert_eq!(mapper.clear_region(bounds_min, bounds_max).unwrap(), 1);
+        assert_eq!(mapper.storage.voxels(inside).unwrap()[0], [0.0, 0.0]);
+        assert_eq!(mapper.storage.voxels(outside).unwrap()[0], [1.0, 2.0]);
+        assert_eq!(
+            mapper.clear_region([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            Err(MapperError::InvalidConfig)
+        );
+    }
+
+    #[test]
+    fn import_with_weight_rescales_dynamic_voxels() {
+        let mut source = small_mapper();
+        let pool_idx = source.storage.allocate_block([0, 0, 0]).unwrap();
+        source.storage.voxels_mut(pool_idx).unwrap()[0] = [0.5, 2.0];
+        source.storage.voxels_mut(pool_idx).unwrap()[1] = [1.5, 3.0];
+        source.storage.refresh_weight_sums();
+        let bytes = source.checkpoint_bytes();
+
+        let mut target = small_mapper();
+        assert_eq!(
+            target.import_checkpoint_bytes_with_weight(&bytes, Some(0.01)),
+            Err(MapperError::InvalidConfig)
+        );
+        assert!(target.storage.is_empty());
+
+        target
+            .import_checkpoint_bytes_with_weight(&bytes, Some(1.5))
+            .unwrap();
+        let voxels = target.storage.voxels(pool_idx).unwrap();
+        assert!((voxels[0][0] - 0.375).abs() < 1e-6);
+        assert!((voxels[0][1] - 1.5).abs() < 1e-6);
+        assert!((voxels[1][0] - 0.75).abs() < 1e-6);
+        assert!((voxels[1][1] - 1.5).abs() < 1e-6);
+        assert_eq!(target.storage.block_weight_sum(pool_idx).unwrap(), 3.0);
     }
 }

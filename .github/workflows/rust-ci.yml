@@ -373,3 +373,113 @@ jobs:
             rust/artifacts/nvidia-smi.txt
             rust/artifacts/cuda-graph.txt
           if-no-files-found: warn
+
+  curobo-py:
+    name: curobo-py build, API contract and Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Create virtual environment and install maturin and numpy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv-curobo-py
+          source .venv-curobo-py/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1,<2" "numpy>=2,<3"
+
+      - name: Install PyYAML (dev-only workflow YAML parse, not a package dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          python -m pip install PyYAML
+
+      - name: Validate workflow YAML
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          python -c "import yaml; yaml.safe_load(open('.github/workflows/rust-ci.yml'))"
+
+      - name: Build curobo-py mixed package (maturin develop)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          cd rust/crates/curobo-py
+          maturin develop --features python
+
+      - name: API contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          python rust/crates/curobo-py/tests/api_contract.py --self-test
+          python rust/crates/curobo-py/tests/api_contract.py
+
+      - name: Python unittest suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          export PYTHONDONTWRITEBYTECODE=1
+          count=0
+          for test_file in rust/crates/curobo-py/tests/test_*.py; do
+            if [ "$(basename "$test_file")" = "test_wheel_install.py" ]; then
+              echo "SKIP test_wheel_install.py (covered by clean-wheel import check)"
+              continue
+            fi
+            python "$test_file"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "no Python unittest suites found" >&2
+            exit 1
+          fi
+
+      - name: Clean-wheel import check
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv-curobo-py/bin/activate
+          export PYTHONDONTWRITEBYTECODE=1
+          WHEEL_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WHEEL_TMP"' EXIT
+          WHEEL_DIR="$WHEEL_TMP/wheels"
+          WHEEL_VENV="$WHEEL_TMP/venv"
+          mkdir -p "$WHEEL_DIR"
+          maturin build -m rust/crates/curobo-py/Cargo.toml --out "$WHEEL_DIR"
+          wheel_count=0
+          wheel_path=""
+          for candidate in "$WHEEL_DIR"/curobo_py-*.whl; do
+            [ -f "$candidate" ] || continue
+            wheel_path="$candidate"
+            wheel_count=$((wheel_count + 1))
+          done
+          if [ "$wheel_count" -ne 1 ]; then
+            echo "expected one curobo_py wheel, found $wheel_count" >&2
+            exit 1
+          fi
+          python -m venv "$WHEEL_VENV"
+          "$WHEEL_VENV/bin/python" -m pip install --disable-pip-version-check --quiet --upgrade pip
+          "$WHEEL_VENV/bin/python" -m pip install --disable-pip-version-check --quiet "$wheel_path"
+          (cd "$WHEEL_TMP" && env -u PYTHONPATH -u CUROBO_CONTENT_ROOT "$WHEEL_VENV/bin/python" -c "import curobo_py, curobo_py._native, curobo_py.kinematics, importlib.metadata; assert importlib.metadata.version('curobo-py') == curobo_py.__version__; print('CUROBO_PY_CLEAN_WHEEL_IMPORT_OK', curobo_py.__version__, curobo_py.__file__)")

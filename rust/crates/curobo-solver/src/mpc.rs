@@ -56,6 +56,123 @@ pub enum MpcError {
     /// A Cartesian goal could not be converted to a fixed joint target.
     #[error("Cartesian MPC goal was rejected: {0}")]
     CartesianGoal(String),
+    /// A graph-seeded MPC operation is unavailable in this controller.
+    #[error("MPC graph seeding is unsupported: {0}")]
+    GraphSeedUnsupported(&'static str),
+}
+
+/// A validated group of relative tool-frame transforms.
+///
+/// Each entry is expressed relative to one moving reference tool frame, with
+/// position shape `[groups, tool_frames, 3]` and quaternion shape
+/// `[groups, tool_frames, 4]` in `wxyz` order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MpcRelativeTransformTarget {
+    /// Tool frame that defines the moving reference.
+    pub reference_tool_frame: String,
+    /// Ordered tool-frame names matching the link dimension.
+    pub tool_frames: Vec<String>,
+    /// Relative translations `[groups, links, 3]`.
+    pub position: Tensor,
+    /// Relative rotations `[groups, links, 4]` in `wxyz` order.
+    pub quaternion: Tensor,
+}
+
+impl MpcRelativeTransformTarget {
+    /// Build and validate a relative transform target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::InvalidInput`] for empty or repeated frame names, a
+    /// reference frame outside `tool_frames`, mismatched or non-finite tensors,
+    /// or a zero-norm quaternion.
+    pub fn new(
+        reference_tool_frame: String,
+        tool_frames: Vec<String>,
+        position: Tensor,
+        quaternion: Tensor,
+    ) -> Result<Self, MpcError> {
+        let target = Self {
+            reference_tool_frame,
+            tool_frames,
+            position,
+            quaternion,
+        };
+        target.validate()?;
+        Ok(target)
+    }
+
+    /// Validate frame metadata, tensor shapes, finiteness, and quaternion norms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::InvalidInput`] for any invalid field.
+    pub fn validate(&self) -> Result<(), MpcError> {
+        if self.tool_frames.is_empty() {
+            return Err(MpcError::InvalidInput(
+                "relative target requires at least one tool frame",
+            ));
+        }
+        if self.tool_frames.iter().any(|frame| frame.trim().is_empty()) {
+            return Err(MpcError::InvalidInput(
+                "relative target tool frames must be non-empty",
+            ));
+        }
+        for (index, frame) in self.tool_frames.iter().enumerate() {
+            if self.tool_frames[..index].contains(frame) {
+                return Err(MpcError::InvalidInput(
+                    "relative target tool frames must be unique",
+                ));
+            }
+        }
+        if !self.tool_frames.contains(&self.reference_tool_frame) {
+            return Err(MpcError::InvalidInput(
+                "relative target reference frame must be in tool_frames",
+            ));
+        }
+        let position_shape = self.position.shape();
+        let quaternion_shape = self.quaternion.shape();
+        if position_shape.len() != 3 || position_shape[2] != 3 {
+            return Err(MpcError::InvalidInput(
+                "relative target position must have shape [groups, tool_frames, 3]",
+            ));
+        }
+        if quaternion_shape.len() != 3 || quaternion_shape[2] != 4 {
+            return Err(MpcError::InvalidInput(
+                "relative target quaternion must have shape [groups, tool_frames, 4]",
+            ));
+        }
+        if position_shape[0] == 0 || position_shape[1] != self.tool_frames.len() {
+            return Err(MpcError::InvalidInput(
+                "relative target group or tool-frame dimension does not match metadata",
+            ));
+        }
+        if position_shape[..2] != quaternion_shape[..2] {
+            return Err(MpcError::InvalidInput(
+                "relative target position and quaternion shapes must agree",
+            ));
+        }
+        if self.position.data().iter().any(|value| !value.is_finite())
+            || self
+                .quaternion
+                .data()
+                .iter()
+                .any(|value| !value.is_finite())
+        {
+            return Err(MpcError::InvalidInput(
+                "relative target values must be finite",
+            ));
+        }
+        for quaternion in self.quaternion.data().chunks_exact(4) {
+            let norm_sq = quaternion.iter().map(|value| value * value).sum::<f32>();
+            if norm_sq <= 0.0 || !norm_sq.is_finite() {
+                return Err(MpcError::InvalidInput(
+                    "relative target quaternions must have nonzero norm",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Typed outcome of a finite-horizon optimization.
@@ -152,6 +269,10 @@ pub struct MpcConfig {
     pub acceleration_weight: f32,
     /// Largest objective value that may be accepted.
     pub cost_limit: f32,
+    /// Weight of the robot-vs-scene collision term in the owned optimizer.
+    pub scene_collision_weight: f32,
+    /// Weight of the robot self-collision term carried from the MPC config.
+    pub self_collision_weight: f32,
 }
 
 impl Default for MpcConfig {
@@ -165,6 +286,8 @@ impl Default for MpcConfig {
             velocity_weight: 0.02,
             acceleration_weight: 0.001,
             cost_limit: f32::INFINITY,
+            scene_collision_weight: 10_000.0,
+            self_collision_weight: 100_000.0,
         }
     }
 }
@@ -207,6 +330,15 @@ impl MpcConfig {
                 "cost_limit must be positive or infinite",
             ));
         }
+        if !self.scene_collision_weight.is_finite()
+            || self.scene_collision_weight < 0.0
+            || !self.self_collision_weight.is_finite()
+            || self.self_collision_weight < 0.0
+        {
+            return Err(MpcError::InvalidConfig(
+                "collision weights must be finite and non-negative",
+            ));
+        }
         Ok(())
     }
 }
@@ -236,6 +368,9 @@ pub struct MpcController {
     has_plan: bool,
     status: MpcStatus,
     accepted_candidate: Option<usize>,
+    relative_target: Option<MpcRelativeTransformTarget>,
+    graph_seed_warmup_requests: u64,
+    graph_seed_update_requests: u64,
     counters: MpcReuseCounters,
 }
 
@@ -259,7 +394,11 @@ impl MpcController {
                 "joint limit arrays do not match the model",
             ));
         }
-        let trajopt = TrajOptSolver::new(kinematics, TrajOptConfig::default())
+        let trajopt_cfg = TrajOptConfig {
+            collision_weight: cfg.scene_collision_weight,
+            ..TrajOptConfig::default()
+        };
+        let trajopt = TrajOptSolver::new(kinematics, trajopt_cfg)
             .map_err(|_| MpcError::InvalidConfig("the trajectory optimizer could not be built"))?;
 
         let rows = cfg.horizon + 1;
@@ -296,6 +435,9 @@ impl MpcController {
             has_plan: false,
             status: MpcStatus::Uninitialized,
             accepted_candidate: None,
+            relative_target: None,
+            graph_seed_warmup_requests: 0,
+            graph_seed_update_requests: 0,
             counters,
         })
     }
@@ -305,9 +447,34 @@ impl MpcController {
         self.lower.len()
     }
 
+    /// Active joint names in model order.
+    pub fn joint_names(&self) -> &[String] {
+        self.trajopt.joint_names()
+    }
+
+    /// Configured tool frame names in model order.
+    pub fn tool_frames(&self) -> &[String] {
+        self.trajopt.kinematics().tool_frames()
+    }
+
+    /// Configured robot-vs-scene collision weight.
+    pub fn scene_collision_weight(&self) -> f32 {
+        self.cfg.scene_collision_weight
+    }
+
+    /// Configured self-collision weight.
+    pub fn self_collision_weight(&self) -> f32 {
+        self.cfg.self_collision_weight
+    }
+
     /// Nominal step duration used by the velocity and acceleration penalties.
     pub fn dt(&self) -> f32 {
         self.cfg.dt
+    }
+
+    /// Number of controlled future states; the plan has `horizon + 1` rows.
+    pub fn horizon(&self) -> usize {
+        self.cfg.horizon
     }
 
     /// Candidate step durations, in configuration order.
@@ -353,6 +520,25 @@ impl MpcController {
     /// Fixed joint target currently tracked by the controller.
     pub fn goal(&self) -> Option<&[f32]> {
         (self.goal_source != MpcGoalSource::None).then_some(self.goal.as_slice())
+    }
+
+    /// Validated relative-transform target retained for parity with Python MPC.
+    ///
+    /// The fixed-target controller does not evaluate relative-transform targets
+    /// in its projected-gradient objective; callers can inspect this value and
+    /// clear it with [`MpcController::reset`].
+    pub fn tool_relative_transform_target(&self) -> Option<&MpcRelativeTransformTarget> {
+        self.relative_target.as_ref()
+    }
+
+    /// Count of unsupported graph-seed warmup requests recorded on this controller.
+    pub fn graph_seed_warmup_requests(&self) -> u64 {
+        self.graph_seed_warmup_requests
+    }
+
+    /// Count of unsupported graph-seed goal update requests recorded on this controller.
+    pub fn graph_seed_update_requests(&self) -> u64 {
+        self.graph_seed_update_requests
     }
 
     /// Last measured state in model order.
@@ -427,6 +613,279 @@ impl MpcController {
         self.goal_source = MpcGoalSource::Cartesian;
         self.refresh_initialization();
         Ok(())
+    }
+
+    /// Retains a validated relative tool-transform target without changing the
+    /// fixed joint goal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::InvalidInput`] for invalid target data or a frame
+    /// that is not a configured model tool frame.
+    pub fn update_tool_relative_transform_target(
+        &mut self,
+        target: &MpcRelativeTransformTarget,
+    ) -> Result<(), MpcError> {
+        target.validate()?;
+        let model_frames = self.trajopt.kinematics().tool_frames();
+        for frame in &target.tool_frames {
+            if !model_frames.iter().any(|candidate| candidate == frame) {
+                return Err(MpcError::InvalidInput(
+                    "relative target tool frame is not a configured model tool frame",
+                ));
+            }
+        }
+        self.relative_target = Some(target.clone());
+        Ok(())
+    }
+
+    /// Replaces the warm-start seed with the goal configuration repeated over
+    /// the horizon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::Uninitialized`] when no measured state is stored and
+    /// [`MpcError::InvalidInput`] or [`MpcError::StateLimitViolation`] for a
+    /// malformed or out-of-limit goal state.
+    pub fn update_seed_trajectory_from_goal_state(
+        &mut self,
+        goal_state: &JointState,
+    ) -> Result<(), MpcError> {
+        if !self.has_current {
+            return Err(MpcError::Uninitialized);
+        }
+        let values = read_single_state(goal_state, self.dof())?;
+        self.check_state_limits(&values)?;
+        let dof = self.dof();
+        let rows = self.cfg.horizon + 1;
+        for row in 0..rows {
+            let to = row * dof;
+            self.plan[to..to + dof].copy_from_slice(&values);
+        }
+        self.accepted_candidate = None;
+        self.has_seed = true;
+        self.has_plan = true;
+        self.status = MpcStatus::Uninitialized;
+        Ok(())
+    }
+
+    /// Warms the graph-seed pipeline used when Cartesian goals change.
+    ///
+    /// This controller has no graph-seed pipeline; the call is recorded and
+    /// reported as [`MpcError::GraphSeedUnsupported`] without claiming effects.
+    pub fn warmup_graph_seed(&mut self, num_warmup_iterations: usize) -> Result<(), MpcError> {
+        self.graph_seed_warmup_requests += 1;
+        if num_warmup_iterations == 0 {
+            return Err(MpcError::InvalidInput(
+                "num_warmup_iterations must be positive",
+            ));
+        }
+        Err(MpcError::GraphSeedUnsupported(
+            "graph-seed warmup is not implemented by the stage-1 Rust MpcController",
+        ))
+    }
+
+    /// Updates a Cartesian goal together with a graph/RRT MPC seed.
+    ///
+    /// The stage-1 Rust controller has no graph planner or B-spline seed
+    /// fitter, so this records the request and returns
+    /// [`MpcError::GraphSeedUnsupported`] without reporting a seed.
+    pub fn update_goal_tool_poses_with_graph_seed(
+        &mut self,
+        goal: &GoalToolPose,
+        current_state: Option<&JointState>,
+        use_joint_goal: bool,
+    ) -> Result<bool, MpcError> {
+        let _ = (goal, current_state, use_joint_goal);
+        self.graph_seed_update_requests += 1;
+        Err(MpcError::GraphSeedUnsupported(
+            "graph-seeded goal updates are not implemented by the stage-1 Rust MpcController",
+        ))
+    }
+
+    /// Builds a finite, joint-limit-bounded safe deceleration trajectory.
+    ///
+    /// The output has shape `[1, horizon, dof]` and starts at `current_state`.
+    /// A zero velocity, a disabled deceleration request, or a false failed-mask
+    /// entry produces a bounded hold trajectory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::InvalidInput`] for malformed state, mask, time, or
+    /// profile inputs.
+    pub fn prepare_safe_deceleration_trajectory(
+        &self,
+        current_state: &JointState,
+        failed_mask: &[bool],
+        deceleration_time: Option<f32>,
+        deceleration_profile: Option<&str>,
+        max_deceleration_time: f32,
+    ) -> Result<Tensor, MpcError> {
+        let dof = self.dof();
+        if failed_mask.len() != 1 {
+            return Err(MpcError::InvalidInput(
+                "failed_mask must have one entry for the single-batch MPC controller",
+            ));
+        }
+        if !max_deceleration_time.is_finite() || max_deceleration_time <= 0.0 {
+            return Err(MpcError::InvalidInput(
+                "max_deceleration_time must be finite and positive",
+            ));
+        }
+        let profile = deceleration_profile.unwrap_or("exponential");
+        if profile != "exponential" {
+            return Err(MpcError::InvalidInput(
+                "deceleration_profile must be exponential",
+            ));
+        }
+        let position_tensor = current_state.position();
+        let shape = position_tensor.shape();
+        let values = match shape {
+            [width] if *width == dof => position_tensor.data().to_vec(),
+            _ => read_single_state(current_state, dof)?,
+        };
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(MpcError::InvalidInput("state values must be finite"));
+        }
+        if values
+            .iter()
+            .enumerate()
+            .any(|(index, value)| *value < self.lower[index] || *value > self.upper[index])
+        {
+            return Err(MpcError::InvalidInput(
+                "state values must be inside the joint limits",
+            ));
+        }
+        let requested_time = match deceleration_time {
+            Some(value) if !value.is_finite() || value <= 0.0 => {
+                return Err(MpcError::InvalidInput(
+                    "deceleration_time must be finite and positive",
+                ));
+            }
+            Some(value) => Some(value.min(max_deceleration_time)),
+            None => None,
+        };
+        let velocity = match current_state.velocity() {
+            Some(tensor) => {
+                if tensor.shape() != shape || tensor.data().len() != values.len() {
+                    return Err(MpcError::InvalidInput(
+                        "current state velocity shape does not match position",
+                    ));
+                }
+                if tensor.data().iter().any(|value| !value.is_finite()) {
+                    return Err(MpcError::InvalidInput(
+                        "current state velocity must be finite",
+                    ));
+                }
+                tensor.data().iter().take(dof).copied().collect::<Vec<_>>()
+            }
+            None => vec![0.0; dof],
+        };
+        let moving = velocity.iter().any(|value| value.abs() > 1.0e-6);
+        let active = failed_mask[0] && moving;
+        let duration = if active {
+            requested_time
+                .unwrap_or(self.cfg.dt * self.cfg.horizon as f32)
+                .min(max_deceleration_time)
+        } else {
+            0.0
+        };
+        let horizon = self.cfg.horizon;
+        let mut output = Vec::with_capacity(horizon * dof);
+        for step in 1..=horizon {
+            let progress = step as f32 / horizon as f32;
+            let decay = if duration > 0.0 {
+                (1.0 - (-3.0 * progress).exp()) / 3.0
+            } else {
+                0.0
+            };
+            for joint in 0..dof {
+                let value = values[joint] + velocity[joint] * duration * decay;
+                output.push(value.clamp(self.lower[joint], self.upper[joint]));
+            }
+        }
+        Tensor::new(&[1, horizon, dof], output)
+            .map_err(|_| MpcError::InvalidInput("deceleration trajectory layout is invalid"))
+    }
+
+    /// Sets the Cartesian goal to the current state's forward-kinematics tool
+    /// poses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::Uninitialized`] before a measured state is stored,
+    /// or an input error for a malformed state or failed forward kinematics.
+    pub fn set_default_goal_from_current_state(
+        &mut self,
+        current_state: &JointState,
+    ) -> Result<(), MpcError> {
+        if !self.has_current {
+            return Err(MpcError::Uninitialized);
+        }
+        let values = read_single_state(current_state, self.dof())?;
+        self.check_state_limits(&values)?;
+        let state = JointState::from_position(
+            Tensor::new(&[1, self.dof()], values)
+                .map_err(|_| MpcError::InvalidInput("state layout is invalid"))?,
+            None,
+        )
+        .map_err(|_| MpcError::InvalidInput("state is invalid"))?;
+        let goal = {
+            let kinematics = self.trajopt.kinematics();
+            let kinematics_state = kinematics
+                .forward(&state)
+                .map_err(|_| MpcError::InvalidInput("forward kinematics failed"))?;
+            kinematics_state
+                .tool_poses()
+                .as_goal()
+                .map_err(|_| MpcError::InvalidInput("tool poses cannot form a goal"))?
+        };
+        self.update_goal_tool_poses(&goal)
+    }
+
+    /// Resets the measured state and plan for a new control episode while
+    /// keeping the active goal and allocated buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an input error for a malformed state or a state outside the
+    /// joint limits.
+    pub fn reset_robot(&mut self, current_state: &JointState) -> Result<(), MpcError> {
+        let values = read_single_state(current_state, self.dof())?;
+        self.check_state_limits(&values)?;
+        self.current.copy_from_slice(&values);
+        self.has_current = true;
+        self.has_seed = false;
+        self.accepted_candidate = None;
+        self.reset_horizon();
+        self.refresh_initialization();
+        Ok(())
+    }
+
+    /// Resets the selected robot slots, validating their indices.
+    ///
+    /// The fixed-target controller has one batch slot, index `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpcError::InvalidInput`] for an out-of-range robot index or
+    /// invalid state.
+    pub fn reset_robot_id(
+        &mut self,
+        current_state: &JointState,
+        robot_ids: &[usize],
+    ) -> Result<(), MpcError> {
+        for index in robot_ids {
+            if *index >= 1 {
+                return Err(MpcError::InvalidInput(
+                    "robot_ids contains an index outside the single-batch controller",
+                ));
+            }
+        }
+        if robot_ids.is_empty() {
+            return Ok(());
+        }
+        self.reset_robot(current_state)
     }
 
     /// Updates the measured state and refreshes a Cartesian joint target.
@@ -675,6 +1134,7 @@ impl MpcController {
         self.candidate_costs.fill(0.0);
         self.accepted_candidate = None;
         self.goal_pose = None;
+        self.relative_target = None;
         self.goal_source = MpcGoalSource::None;
         self.has_current = false;
         self.has_seed = false;
@@ -744,7 +1204,9 @@ impl MpcController {
     }
 
     fn check_goal_limits(&self, values: &[f32]) -> Result<(), MpcError> {
-        for (index, value) in values.iter().copied().enumerate() {
+        let dof = self.lower.len();
+        for (offset, value) in values.iter().copied().enumerate() {
+            let index = offset % dof;
             if !value.is_finite() {
                 return Err(MpcError::InvalidInput("goal values must be finite"));
             }
@@ -761,7 +1223,9 @@ impl MpcController {
     }
 
     fn check_state_limits(&self, values: &[f32]) -> Result<(), MpcError> {
-        for (index, value) in values.iter().copied().enumerate() {
+        let dof = self.lower.len();
+        for (offset, value) in values.iter().copied().enumerate() {
+            let index = offset % dof;
             if !value.is_finite() {
                 return Err(MpcError::InvalidInput("state values must be finite"));
             }

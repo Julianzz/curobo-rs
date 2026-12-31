@@ -439,6 +439,98 @@ fn reducer_golden_active_locked_mapping_matches_the_dump() {
 }
 
 #[test]
+fn reducer_reconstruct_interleaves_batched_rank_three_states() {
+    let (model, defaults) = model_and_defaults("franka.yml");
+    let reduction =
+        reduce_dof(&model, &["panda_hand".to_owned()], &defaults).expect("the Franka hand reduces");
+    assert_eq!(reduction.dof(), 7);
+    let locked = reduction.locked_joint_names().len();
+    assert_eq!(locked, 2);
+
+    let dof = reduction.dof();
+    let shape = [1, 2, dof];
+    let rows = 2;
+    let position =
+        Tensor::new(&shape, (0..rows * dof).map(|value| value as f32).collect()).unwrap();
+    let velocity = Tensor::new(
+        &shape,
+        (0..rows * dof).map(|value| 100.0 + value as f32).collect(),
+    )
+    .unwrap();
+    let reduced = JointState::new(
+        position.clone(),
+        Some(velocity.clone()),
+        Some(Tensor::zeros(&shape).unwrap()),
+        Some(Tensor::zeros(&shape).unwrap()),
+        None,
+        Some(reduction.joint_names().to_vec()),
+    )
+    .expect("the batched reduced state names its joints");
+
+    let full = reduction
+        .reconstruct(&reduced, None)
+        .expect("the batched state reconstructs");
+    let expected_names: Vec<String> = reduction
+        .joint_names()
+        .iter()
+        .chain(reduction.locked_joint_names())
+        .cloned()
+        .collect();
+    let mut expected_position = Vec::new();
+    let mut expected_velocity = Vec::new();
+    for row in 0..rows {
+        expected_position.extend_from_slice(&position.data()[row * dof..(row + 1) * dof]);
+        expected_velocity.extend_from_slice(&velocity.data()[row * dof..(row + 1) * dof]);
+        expected_position.extend_from_slice(reduction.locked_joint_positions());
+        expected_velocity.extend(std::iter::repeat_n(0.0, locked));
+    }
+    assert_eq!(full.position().shape(), [1, 2, dof + locked]);
+    assert_eq!(full.position().data(), expected_position.as_slice());
+    assert_eq!(full.velocity().unwrap().shape(), [1, 2, dof + locked]);
+    assert_eq!(
+        full.velocity().unwrap().data(),
+        expected_velocity.as_slice()
+    );
+    assert_eq!(full.joint_names().unwrap(), expected_names.as_slice());
+    assert_eq!(full.acceleration().unwrap().shape(), [1, 2, dof + locked]);
+    assert_eq!(full.jerk().unwrap().shape(), [1, 2, dof + locked]);
+
+    let target = model.joint_names();
+    let reordered = reduction
+        .reconstruct(&reduced, Some(target))
+        .expect("the batched state reorders to the model joints");
+    let mut reordered_position = Vec::new();
+    let mut reordered_velocity = Vec::new();
+    for row in 0..rows {
+        for name in target {
+            if let Some(index) = reduction
+                .joint_names()
+                .iter()
+                .position(|candidate| candidate == name)
+            {
+                reordered_position.push(position.data()[row * dof + index]);
+                reordered_velocity.push(velocity.data()[row * dof + index]);
+            } else {
+                let index = reduction
+                    .locked_joint_names()
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .expect("every model joint is reduced or locked");
+                reordered_position.push(reduction.locked_joint_positions()[index]);
+                reordered_velocity.push(0.0);
+            }
+        }
+    }
+    assert_eq!(reordered.position().shape(), [1, 2, target.len()]);
+    assert_eq!(reordered.position().data(), reordered_position.as_slice());
+    assert_eq!(
+        reordered.velocity().unwrap().data(),
+        reordered_velocity.as_slice()
+    );
+    assert_eq!(reordered.joint_names().unwrap(), target);
+}
+
+#[test]
 fn reducer_golden_filter_and_trajectory_match_the_dump() {
     let dump = Dump::load();
     let entry = dump.robot("franka");

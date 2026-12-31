@@ -22,7 +22,11 @@ mod urdf;
 mod value;
 mod xrdf;
 
-pub use authoring::{DebugReport, LiveModel, RobotBuilder, RobotDebugger};
+pub use authoring::{
+    CollisionCheck, CollisionMatrixStats, DebugReport, LinkFitMetrics, LiveModel, RobotBuilder,
+    RobotDebugger, check_collision_spheres, default_joint_position, kinematics_config_value,
+    write_robot_xrdf, write_robot_yaml, xrdf_config_value,
+};
 pub use error::{ConfigError, ModelError};
 pub use model::{JointLimit, KinematicsModel, LinkNode, LockedJoint, MimicJoint, Sphere};
 pub use robot::{
@@ -38,8 +42,8 @@ pub use task::{
     TransitionModelCfg,
 };
 pub use urdf::{
-    CuroboJointType, Joint, JointLimits, JointType, Link, LinkInertial, MeshRef, Mimic, Origin,
-    UrdfModel,
+    CuroboJointType, Joint, JointLimits, JointType, Link, LinkGeometry, LinkInertial, LinkShape,
+    MeshRef, Mimic, Origin, UrdfModel,
 };
 pub use value::ConfigValue;
 pub use xrdf::XrdfCfg;

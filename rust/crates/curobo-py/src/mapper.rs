@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 
 use crate::error::value_error;
 
-#[pyclass(module = "curobo_py")]
+#[pyclass(module = "curobo_py._native")]
 pub(crate) struct Mapper {
     mapper: PerceptionMapper,
 }

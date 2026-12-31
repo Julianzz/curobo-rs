@@ -244,6 +244,33 @@ impl KinematicsModel {
         &self.self_collision_pairs
     }
 
+    /// Copy locked-joint values and the folded link transforms they affect from
+    /// a freshly built model with the same layout.
+    ///
+    /// Only numeric values already stored by this model are overwritten, so
+    /// existing buffers keep their addresses and no topology is rebuilt. A
+    /// model that differs in link/joint/tool/sphere layout is rejected with
+    /// [`ModelError::TopologyChange`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::TopologyChange`] when layout differs.
+    pub fn copy_locked_state_from(&mut self, fresh: &KinematicsModel) -> Result<(), ModelError> {
+        if let Some(detail) = locked_layout_change(self, fresh) {
+            return Err(ModelError::TopologyChange {
+                surface: "the locked-joint model layout",
+                detail,
+            });
+        }
+        for (live, next) in self.links.iter_mut().zip(&fresh.links) {
+            live.transform = next.transform;
+        }
+        for (live, next) in self.locked_joints.iter_mut().zip(&fresh.locked_joints) {
+            live.value = next.value;
+        }
+        Ok(())
+    }
+
     /// Links of the built tree, for in-place value copies by the authoring layer.
     ///
     /// Layout-changing edits stay behind [`crate::LiveModel`]; this view only
@@ -256,6 +283,65 @@ impl KinematicsModel {
     pub(crate) fn locked_joints_mut(&mut self) -> &mut [LockedJoint] {
         &mut self.locked_joints
     }
+}
+
+/// First layout difference between `live` and `fresh`, if any.
+fn locked_layout_change(live: &KinematicsModel, fresh: &KinematicsModel) -> Option<String> {
+    if live.base_link != fresh.base_link {
+        return Some("base link changed".to_owned());
+    }
+    if live.links.len() != fresh.links.len() {
+        return Some(format!(
+            "link count {} became {}",
+            live.links.len(),
+            fresh.links.len()
+        ));
+    }
+    for (index, (live_link, fresh_link)) in live.links.iter().zip(&fresh.links).enumerate() {
+        if live_link.name != fresh_link.name {
+            return Some(format!("link {index} name changed"));
+        }
+        if live_link.parent != fresh_link.parent || live_link.joint != fresh_link.joint {
+            return Some(format!("link {} tree position changed", live_link.name));
+        }
+        if live_link.joint_type != fresh_link.joint_type
+            || live_link.joint_offset != fresh_link.joint_offset
+        {
+            return Some(format!("link {} joint mapping changed", live_link.name));
+        }
+    }
+    if live.joint_names != fresh.joint_names {
+        return Some("active joint names changed".to_owned());
+    }
+    let locked_names = |model: &KinematicsModel| -> Vec<String> {
+        model
+            .locked_joints
+            .iter()
+            .map(|joint| joint.name.clone())
+            .collect()
+    };
+    if locked_names(live) != locked_names(fresh) {
+        return Some("locked joint names changed".to_owned());
+    }
+    if live.non_fixed_joint_names != fresh.non_fixed_joint_names {
+        return Some("non-fixed joint names changed".to_owned());
+    }
+    if live.tool_frames != fresh.tool_frames || live.tool_frame_map != fresh.tool_frame_map {
+        return Some("tool frame map changed".to_owned());
+    }
+    if live.spheres.len() != fresh.spheres.len() {
+        return Some("collision sphere count changed".to_owned());
+    }
+    for (index, (live_sphere, fresh_sphere)) in live.spheres.iter().zip(&fresh.spheres).enumerate()
+    {
+        if live_sphere.link != fresh_sphere.link {
+            return Some(format!("collision sphere {index} link changed"));
+        }
+    }
+    if live.self_collision_pairs != fresh.self_collision_pairs {
+        return Some("self-collision pair layout changed".to_owned());
+    }
+    None
 }
 
 /// Link parameters as the loader builds them, before the tree is indexed.

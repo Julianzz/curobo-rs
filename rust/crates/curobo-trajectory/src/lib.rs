@@ -47,6 +47,7 @@ mod seed_fitter;
 mod spline;
 mod state_buffer;
 mod timeopt;
+mod timeopt_facade;
 mod timeopt_tables;
 mod timing;
 
@@ -75,6 +76,10 @@ pub use state_buffer::JointStateBuffer;
 pub use timeopt::{
     DEFAULT_TIMEOPT_INTERVALS, DEFAULT_TIMEOPT_ITERATIONS, TimeOptConfig, TimeOptLimits,
     TimeOptOutput, TimeOptRequest, TimeOptSolver,
+};
+pub use timeopt_facade::{
+    STATUS_FEASIBLE, STATUS_NO_FEASIBLE_INITIALIZER, STATUS_OUTPUT_VALIDATION_FAILED,
+    TimeOptResult, TimeOptSamples, TrajectoryTimeOpt,
 };
 pub use timeopt_tables::{
     CONSTRAINTS_PER_RECORD, MAX_TIMEOPT_INTERVALS, MIN_TIMEOPT_KNOTS, QUADRATURE_NODES,

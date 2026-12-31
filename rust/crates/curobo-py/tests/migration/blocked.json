@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "allowed_categories": [
+    "torch_cuda",
+    "hardware_asset"
+  ],
+  "flows": [
+    {
+      "name": "python_curobo_tests",
+      "category": "torch_cuda",
+      "reason": "The original Python curobo/tests tree (275 files) imports torch in conftest.py and targets the Python CUDA/Torch stack. It is not ported; the 15 migration flow scripts cover the explicit list with curobo_py and numpy only."
+    },
+    {
+      "name": "python_curobo_examples",
+      "category": "torch_cuda",
+      "reason": "The original Python curobo/examples/getting_started programs are Torch/CUDA cuRobo examples and cannot run without torch and CUDA; they are replaced by the curobo_py migration flow scripts."
+    },
+    {
+      "name": "cuda_stage6_parity",
+      "category": "torch_cuda",
+      "reason": "CUDA graph replay, CUDA-only kernels, and Python-oracle CUDA parity (stage 6, gate G3) require a CUDA/torch host that is unavailable on this machine; recorded blocked rather than skipped-as-pass."
+    },
+    {
+      "name": "examples/mujoco_replay",
+      "category": "hardware_asset",
+      "reason": "py_compile passes, but execution requires the optional mujoco package, external Piper URDF/STL assets (RoboTwin/assets/embodiments/piper by default), and a display for --viewer (mjpython); recorded blocked rather than skipped-as-pass."
+    },
+    {
+      "name": "examples/mujoco_stack",
+      "category": "hardware_asset",
+      "reason": "py_compile passes, but execution requires the optional mujoco package, external Piper URDF/STL assets for a dynamic MuJoCo replay, and a display for --viewer (mjpython); recorded blocked rather than skipped-as-pass."
+    }
+  ]
+}

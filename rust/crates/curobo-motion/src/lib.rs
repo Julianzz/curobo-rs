@@ -18,6 +18,7 @@ pub use batch::{
     BATCH_CAPACITY_LIMIT, BatchMotionPlanner, BatchPlanResult, BatchProblem, BatchProblemOutcome,
 };
 pub use planner::{
-    AttemptKind, MotionPlanner, MotionPlannerConfig, MotionPlannerError, MotionPlannerResult,
-    MotionPlannerStatus, PlannerError, PlannerTelemetry,
+    AttemptKind, GoalsetSelection, GraphCallTelemetry, MotionPlanner, MotionPlannerConfig,
+    MotionPlannerError, MotionPlannerResult, MotionPlannerStatus, PlannerError, PlannerTelemetry,
+    WaypointPlanOptions,
 };
