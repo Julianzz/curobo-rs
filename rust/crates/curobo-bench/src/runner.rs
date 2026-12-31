@@ -35,7 +35,14 @@ pub fn run(config: &BenchmarkConfig) -> Result<PerformanceReport, BenchmarkError
         }
     }
     criterion.final_summary();
-    let portable = portable::compare(config);
+    let portable = if config.portable {
+        portable::compare(config)
+    } else {
+        // Skipping the portable route on a host without a GPU must be visible in
+        // the report, not inferred: the gate stays blocked with its own reason.
+        eprintln!("portable comparison skipped: CUROBO_BENCH_PORTABLE disabled it");
+        None
+    };
     Ok(report::build(config, &problems, measurements, portable))
 }
 

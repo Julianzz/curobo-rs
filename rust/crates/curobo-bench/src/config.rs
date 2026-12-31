@@ -191,6 +191,8 @@ pub struct BenchmarkConfig {
     pub cuda_device: Option<String>,
     /// Evidence text from device discovery.
     pub cuda_evidence: String,
+    /// Whether the paired portable-kernel comparison runs (`CUROBO_BENCH_PORTABLE`).
+    pub portable: bool,
 }
 
 impl BenchmarkConfig {
@@ -209,6 +211,7 @@ impl BenchmarkConfig {
             limits.samples = parse_usize("CUROBO_BENCH_SAMPLES", &raw)?;
         }
         limits.graph_policy = graph;
+        let portable = parse_portable(env::var("CUROBO_BENCH_PORTABLE").ok().as_deref())?;
         let (cuda_device, cuda_evidence) = discover_cuda_device();
         if backend.is_cuda() && !is_rtx5090(cuda_device.as_deref()) {
             return Err(BenchmarkError::CudaRunnerUnavailable {
@@ -247,6 +250,7 @@ impl BenchmarkConfig {
             limits,
             cuda_device,
             cuda_evidence,
+            portable,
         })
     }
 
@@ -273,6 +277,7 @@ impl BenchmarkConfig {
             limits: Limits::default(),
             cuda_device: None,
             cuda_evidence: "configuration parsing failed before device discovery".to_owned(),
+            portable: true,
         }
     }
 }
@@ -284,6 +289,25 @@ pub fn repo_root() -> PathBuf {
 
 fn env_path(key: &str, fallback: PathBuf) -> PathBuf {
     env::var_os(key).map_or(fallback, PathBuf::from)
+}
+
+fn parse_bool(key: &str, raw: &str) -> Result<bool, BenchmarkError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(BenchmarkError::InvalidSetting {
+            key: key.to_owned(),
+            reason: format!("expected a boolean, got {raw:?}"),
+        }),
+    }
+}
+
+/// Whether the portable comparison runs; unset keeps the historical default.
+fn parse_portable(raw: Option<&str>) -> Result<bool, BenchmarkError> {
+    match raw {
+        None | Some("") => Ok(true),
+        Some(value) => parse_bool("CUROBO_BENCH_PORTABLE", value),
+    }
 }
 
 fn parse_usize(key: &str, raw: &str) -> Result<usize, BenchmarkError> {
@@ -316,4 +340,24 @@ fn discover_cuda_device() -> (Option<String>, String) {
 
 fn is_rtx5090(device: Option<&str>) -> bool {
     device.is_some_and(|name| name.to_ascii_lowercase().contains("5090"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool;
+
+    #[test]
+    fn portable_switch_accepts_booleans_and_rejects_garbage() {
+        for value in ["1", "true", "YES", "on"] {
+            assert!(parse_bool("CUROBO_BENCH_PORTABLE", value).expect("a boolean"));
+        }
+        for value in ["0", "false", "No", "off"] {
+            assert!(!parse_bool("CUROBO_BENCH_PORTABLE", value).expect("a boolean"));
+        }
+        let error = parse_bool("CUROBO_BENCH_PORTABLE", "maybe").expect_err("garbage is rejected");
+        assert!(
+            error.to_string().contains("CUROBO_BENCH_PORTABLE"),
+            "{error}"
+        );
+    }
 }

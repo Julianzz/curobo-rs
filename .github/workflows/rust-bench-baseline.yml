@@ -78,9 +78,10 @@ jobs:
         with:
           workspaces: rust -> target
 
-      - name: Install lavapipe for the portable comparison
-        continue-on-error: true
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+      - name: Record the portable policy
+        shell: bash
+        run: |
+          echo 'Portable comparison disabled on the hosted CPU runner (`CUROBO_BENCH_PORTABLE=0`); the gate stays blocked.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run the benchmark
         shell: bash
@@ -93,6 +94,7 @@ jobs:
           CUROBO_BENCH_GRAPH=eager \
           CUROBO_BENCH_SAMPLES="$SAMPLES" \
           CUROBO_BENCH_HARDWARE_ID="github-ubuntu-latest" \
+          CUROBO_BENCH_PORTABLE=0 \
           CUROBO_BENCH_REPORT="artifacts/report-cpu-warm.json" \
             cargo bench -p curobo-bench -- --test > artifacts/bench.log 2>&1
           code=$?

@@ -24,6 +24,18 @@ pub fn compare(config: &BenchmarkConfig) -> Option<PortableMeasurements> {
 
 /// Typed paired measurements for the gate and the retained legacy fixture.
 pub fn try_compare(config: &BenchmarkConfig) -> Result<PortableMeasurements, BenchmarkError> {
+    // `cubecl-wgpu` panics inside its runtime when the host has no adapter for
+    // the requested graphics API (observed on the GitHub ubuntu runner), and the
+    // panic happens on a CubeCL worker thread, so `catch_unwind` around this
+    // call would not keep the benchmark alive. Probe the adapters without
+    // building a client first and turn a missing adapter into the typed blocker
+    // the report already knows how to record.
+    let probe = curobo_gpu::probe_portable_adapters();
+    if probe.reports.is_empty() {
+        return Err(BenchmarkError::Backend {
+            reason: format!("no portable adapter was probed: {:?}", probe.failures),
+        });
+    }
     let client = client_for(BackendKind::CubeClWgpu).map_err(|error| BenchmarkError::Backend {
         reason: format!("{error:?}"),
     })?;
