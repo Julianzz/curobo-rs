@@ -20,15 +20,16 @@ use curobo_cost::{
     SceneCollisionCostCfg, SelfCollisionCost, SelfCollisionCostCfg, ToolPoseCost, ToolPoseCostCfg,
     ToolPoseCriteria, ToolPoseOutput,
 };
-use curobo_kinematics::{Kinematics, KinematicsState, KinematicsWorkspace};
+use curobo_kinematics::{Dynamics, Kinematics, KinematicsState, KinematicsWorkspace};
 use curobo_optim::{LbfgsB, LbfgsBWorkspace, LbfgsConfig};
 use curobo_trajectory::{
-    InterpolationPlan, InterpolationRequest, InterpolationWorkspace, JointStateBuffer,
+    BoundaryState, InterpolationPlan, InterpolationRequest, InterpolationWorkspace,
+    JointStateBuffer, TimeOptConfig, TimeOptLimits, TimeOptRequest, TimeOptSolver,
     interpolate_into,
 };
 use curobo_types::{
-    GoalToolPose, JointState, Pose, ShapeError, SplineTrajectory, Tensor, TrajectoryTiming,
-    TypeError, UniformTiming,
+    GoalToolPose, JointState, Pose, ShapeError, SplineTrajectory, Tensor, TimeOptTiming,
+    TrajectoryTiming, TypeError, UniformTiming,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -134,6 +135,9 @@ pub enum TrajOptError {
     /// Spline construction or dense interpolation failed.
     #[error("trajectory failure: {0}")]
     Trajectory(String),
+    /// TimeOpt rejected the fixed path during retiming.
+    #[error("retiming failure: {0}")]
+    TimeOpt(#[from] curobo_trajectory::TrajectoryError),
     /// A failed or no-solution result was consumed as a trajectory.
     #[error("the result has no usable trajectory (cost {cost}, reason: {reason})")]
     UnsuccessfulResult {
@@ -242,11 +246,19 @@ pub struct TrajOptConfig {
     /// linear seed: multi-seed selection lands with T5 and does not change any
     /// result until then.
     pub num_seeds: usize,
-    /// Whether to retime the optimized path with TimeOpt.
+    /// Whether to retime the optimized path with `TimeOptSolver`.
     ///
-    /// Accepted and validated now, but inactive: the port still emits
-    /// `UniformTiming` from `knot_dt`/`max_dt`, so this flag must not change
-    /// behaviour until the retiming card (T6) wires `TimeOptSolver` in.
+    /// When true (the upstream default) `solve_cspace`/`solve_pose` replace the
+    /// uniform knot schedule with the optimized time table: the result carries
+    /// its `TimeOptTiming` and `duration` equals that table's last node while
+    /// dense sampling still honors `max_dt`. When false the result keeps the
+    /// previous `UniformTiming` exactly. A path TimeOpt rejects is a typed
+    /// [`TrajOptError::TimeOpt`], never a silent uniform fallback.
+    ///
+    /// The warmed, allocation-free `solve_cspace_values` path stays uniform:
+    /// `TimeOptSolver::retime` allocates per request, and the planner's
+    /// zero-allocation gate forbids that. Retiming therefore applies to the
+    /// allocating solve path only.
     pub retime: bool,
     /// Relative improvement below which the bounded solve is considered
     /// converged.
@@ -415,6 +427,7 @@ pub struct TrajOptResult {
     joint_names: Vec<String>,
     positions: Option<Tensor>,
     control_points: Option<Tensor>,
+    time_opt_timing: Option<TimeOptTiming>,
     failure: Option<NoSolutionFailure>,
     reason: Option<String>,
 }
@@ -454,6 +467,7 @@ impl TrajOptResult {
             joint_names: Vec::new(),
             positions: None,
             control_points: None,
+            time_opt_timing: None,
             reason: Some(failure.to_string()),
             failure: Some(failure),
         }
@@ -483,6 +497,7 @@ impl TrajOptResult {
             joint_names: Vec::new(),
             positions: None,
             control_points: None,
+            time_opt_timing: None,
             failure: None,
             reason: None,
         }
@@ -636,6 +651,18 @@ impl TrajOptResult {
         self.control_points.as_ref()
     }
 
+    /// Retimed schedule of the result, when `retime` was active.
+    ///
+    /// The schedule is the `[1, 32]` squared-speed law plus its integrated
+    /// `[1, G]` time table at uniform progress nodes; `None` means the result
+    /// was sampled with `UniformTiming` from [`TrajOptResult::knot_dt`]. The
+    /// dense samples always respect `max_dt` regardless of which timing was
+    /// used, and [`TrajOptResult::duration`] equals the time table's last node
+    /// for a retimed result.
+    pub fn time_opt_timing(&self) -> Option<&TimeOptTiming> {
+        self.time_opt_timing.as_ref()
+    }
+
     /// Convert a successful, unpadded result into a joint state.
     ///
     /// # Errors
@@ -739,6 +766,8 @@ pub struct TrajOptSolver {
     lower: Vec<f32>,
     upper: Vec<f32>,
     ik: IkSolver,
+    dynamics: Dynamics,
+    time_opt: Option<TimeOptSolver>,
     sphere_columns: Vec<Vec<(usize, usize)>>,
     optimizer: Option<LbfgsB>,
     optimizer_workspace: Option<LbfgsBWorkspace>,
@@ -841,6 +870,17 @@ impl TrajOptSolver {
         let ik = IkSolver::new(kinematics.clone(), IkSolverCfg::default())?;
         let dof = lower.len();
         let controls = cfg.trajectory_steps + 1;
+        let dynamics = Dynamics::new(kinematics.model().clone())
+            .map_err(|error| TrajOptError::Kinematics(error.to_string()))?;
+        let time_opt = if cfg.retime {
+            let effort_lower = effort.iter().map(|value| -*value).collect::<Vec<_>>();
+            let limits =
+                TimeOptLimits::new(&velocity, &acceleration, &jerk, &effort_lower, &effort)?;
+            let config = TimeOptConfig::new(controls, 1, dof)?.with_reference(true)?;
+            Some(TimeOptSolver::new(config, limits)?)
+        } else {
+            None
+        };
         let samples = cfg.max_samples().map_err(TrajOptError::InvalidConfig)?;
         let sphere_count = kinematics.num_spheres();
         let sphere_columns = sphere_joint_columns(kinematics.model());
@@ -920,6 +960,8 @@ impl TrajOptSolver {
             lower,
             upper,
             ik,
+            dynamics,
+            time_opt,
             sphere_columns,
             optimizer: Some(optimizer),
             optimizer_workspace: Some(optimizer_workspace),
@@ -1038,12 +1080,59 @@ impl TrajOptSolver {
                 .controls
                 .clone(),
         )?;
-        let positions = self.dense_positions(&controls)?;
-        let plan = self.plan_for(&controls, self.cfg.max_dt)?;
-        let samples = plan.samples();
-        let dt = plan.dt().ok_or(TrajOptError::Trajectory(
-            "the dense plan has no uniform time step".to_owned(),
-        ))?;
+        // Retiming replaces the uniform knot schedule with TimeOpt's own time
+        // table when `retime` is active. A rejected path is a typed error, not a
+        // silent fallback: the caller must see that the retimed solve failed.
+        let (positions, samples, dt, duration, time_opt_timing) = if self.cfg.retime {
+            let time_opt = self.time_opt.as_ref().ok_or(TrajOptError::InvalidInput(
+                "the retiming solver is unavailable",
+            ))?;
+            let velocity = start.velocity().map(|tensor| tensor.data());
+            let acceleration = start.acceleration().map(|tensor| tensor.data());
+            let start_states = start_values
+                .iter()
+                .enumerate()
+                .map(|(joint, position)| BoundaryState {
+                    position: *position,
+                    velocity: velocity
+                        .and_then(|values| values.get(joint))
+                        .copied()
+                        .unwrap_or(0.0),
+                    acceleration: acceleration
+                        .and_then(|values| values.get(joint))
+                        .copied()
+                        .unwrap_or(0.0),
+                    jerk: 0.0,
+                })
+                .collect::<Vec<_>>();
+            let knot_dt = [self.cfg.knot_dt];
+            let request = TimeOptRequest {
+                controls: &controls,
+                start: &start_values,
+                goal: &goal_values,
+                start_state: Some(&start_states),
+                knot_dt: Some(&knot_dt),
+                dynamics: &self.dynamics,
+            };
+            let output = time_opt.retime(&request)?;
+            let timing = TimeOptTiming::new(output.timing().clone(), output.time().clone())?;
+            let (positions, samples, dt, duration) = self.timed_positions(&controls, &timing)?;
+            (positions, samples, dt, duration, Some(timing))
+        } else {
+            let positions = self.dense_positions(&controls)?;
+            let plan = self.plan_for(&controls, self.cfg.max_dt)?;
+            let samples = plan.samples();
+            let dt = plan.dt().ok_or(TrajOptError::Trajectory(
+                "the dense plan has no uniform time step".to_owned(),
+            ))?;
+            (
+                positions,
+                samples,
+                dt,
+                (samples.saturating_sub(1)) as f32 * dt,
+                None,
+            )
+        };
         let terminal = samples.saturating_sub(1);
         let joint_goal_error = positions
             .data()
@@ -1067,7 +1156,7 @@ impl TrajOptSolver {
             goal: TrajectoryGoal::Joint,
             position_tolerance: self.cfg.position_tolerance,
             rotation_tolerance: self.cfg.rotation_tolerance,
-            duration: (samples.saturating_sub(1)) as f32 * dt,
+            duration,
             valid_steps: samples,
             total_steps: samples,
             dt,
@@ -1076,6 +1165,7 @@ impl TrajOptSolver {
             joint_names: self.kinematics.joint_names().to_vec(),
             positions: Some(positions),
             control_points: Some(controls),
+            time_opt_timing,
             failure: None,
             reason: None,
         })
@@ -1086,6 +1176,11 @@ impl TrajOptSolver {
     /// The solver reuses its spline, interpolation, and cost buffers. A warmed
     /// call performs no heap allocation as long as `positions` has enough
     /// capacity for the dense trajectory.
+    ///
+    /// This path keeps uniform knot timing even when [`TrajOptConfig::retime`]
+    /// is true: `TimeOptSolver::retime` allocates per request, which the warmed
+    /// planner path cannot do. Retiming is applied by the allocating
+    /// [`Self::solve_cspace`] and [`Self::solve_pose`] paths.
     pub fn solve_cspace_values(
         &mut self,
         start: &[f32],
@@ -1516,6 +1611,41 @@ impl TrajOptSolver {
         let spline = self.spline(controls, self.cfg.knot_dt)?;
         InterpolationPlan::new(&spline, InterpolationRequest::new(max_dt))
             .map_err(|error| TrajOptError::Trajectory(format!("{error:?}")))
+    }
+
+    /// Dense positions on a retimed schedule, honoring `max_dt`.
+    ///
+    /// Returns the positions, the sample count, the physical interval between
+    /// dense samples, and the retimed duration. A stationary retimed path has
+    /// no interval and one sample, exactly as `InterpolationPlan` documents.
+    fn timed_positions(
+        &self,
+        controls: &Tensor,
+        timing: &TimeOptTiming,
+    ) -> Result<(Tensor, usize, f32, f32), TrajOptError> {
+        let spline = SplineTrajectory::new(
+            controls.clone(),
+            self.kinematics.joint_names().to_vec(),
+            TrajectoryTiming::TimeOpt(timing.clone()),
+        )?;
+        let plan = InterpolationPlan::new(&spline, InterpolationRequest::new(self.cfg.max_dt))
+            .map_err(|error| TrajOptError::Trajectory(error.to_string()))?;
+        let mut buffer = plan
+            .allocate()
+            .map_err(|error| TrajOptError::Trajectory(error.to_string()))?;
+        let mut workspace = InterpolationWorkspace::new(plan.dof())
+            .map_err(|error| TrajOptError::Trajectory(error.to_string()))?;
+        interpolate_into(&spline, plan, &mut buffer, &mut workspace)
+            .map_err(|error| TrajOptError::Trajectory(error.to_string()))?;
+        let samples = plan.samples();
+        let duration = plan.duration();
+        let dt = plan.dt().unwrap_or(0.0);
+        let positions = buffer
+            .into_joint_state(None)
+            .map_err(|error| TrajOptError::Trajectory(error.to_string()))?
+            .position()
+            .clone();
+        Ok((positions, samples, dt, duration))
     }
 
     fn dense_positions(&self, controls: &Tensor) -> Result<Tensor, TrajOptError> {

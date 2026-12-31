@@ -668,8 +668,34 @@ fn trajopt_golden_bounded_descent_reduces_cost_and_tool_pose_residual() {
         dense_offset <= 0.05,
         "the dense endpoint must stay near the goal knot, offset {dense_offset}"
     );
+    // Timing invariant. Until retiming landed this guard was
+    // `dt ∈ (0, knot_dt]` with `dt = max_dt = 0.05`, 29 samples, duration 1.4 s
+    // for the uniform schedule. This fixture retimes to a duration of 1.887 s
+    // over 39 samples at `dt = 0.049667` s. A retimed result states its own knot
+    // table instead: the duration must equal that table's last node, and dense
+    // sampling still honors `max_dt`.
+    let timing = result
+        .time_opt_timing()
+        .expect("a retimed solve carries its schedule");
+    let last = *timing
+        .time()
+        .data()
+        .last()
+        .expect("the time table has nodes");
+    eprintln!(
+        "T6D duration={} last={} dt={} samples={}",
+        result.duration(),
+        last,
+        result.dt(),
+        result.valid_steps()
+    );
+    assert!(
+        (result.duration() - last).abs() <= 1e-4 * last.abs().max(1.0),
+        "duration {} must equal the retimed last knot {last}",
+        result.duration()
+    );
     let dt = result.dt();
-    assert!(dt > 0.0 && dt <= TrajOptConfig::default().knot_dt);
+    assert!(dt > 0.0 && dt <= TrajOptConfig::default().max_dt);
 }
 
 #[test]
@@ -768,8 +794,35 @@ fn trajopt_golden_bounded_descent_escapes_a_blocked_straight_line() {
         dense_offset <= 0.05,
         "the dense endpoint must stay near the goal knot, offset {dense_offset}"
     );
+    // Timing invariant. Until retiming landed this guard was
+    // `dt ∈ (0, knot_dt]` with `dt = max_dt = 0.05`, 29 samples, duration 1.4 s
+    // for the uniform schedule. This fixture retimes to a duration of 22.021 s
+    // over 442 samples at `dt = 0.049934` s, because the detour needs far more
+    // acceleration and jerk time. A retimed result states its own knot table
+    // instead: the duration must equal that table's last node, and dense
+    // sampling still honors `max_dt`.
+    let timing = result
+        .time_opt_timing()
+        .expect("a retimed solve carries its schedule");
+    let last = *timing
+        .time()
+        .data()
+        .last()
+        .expect("the time table has nodes");
+    eprintln!(
+        "T6D duration={} last={} dt={} samples={}",
+        result.duration(),
+        last,
+        result.dt(),
+        result.valid_steps()
+    );
+    assert!(
+        (result.duration() - last).abs() <= 1e-4 * last.abs().max(1.0),
+        "duration {} must equal the retimed last knot {last}",
+        result.duration()
+    );
     let dt = result.dt();
-    assert!(dt > 0.0 && dt <= TrajOptConfig::default().knot_dt);
+    assert!(dt > 0.0 && dt <= TrajOptConfig::default().max_dt);
 }
 
 #[test]
@@ -1170,7 +1223,7 @@ fn trajopt_golden_sphereless_model_skips_self_collision() {
 }
 
 #[test]
-fn trajopt_golden_config_surface_is_validated_and_inactive() {
+fn trajopt_golden_config_surface_is_validated_and_retime_keeps_the_solve() {
     let default = TrajOptConfig::default();
     assert_eq!(default.num_seeds, 1);
     assert_eq!(default.self_collision_weight, 1.0e4);
@@ -1211,8 +1264,7 @@ fn trajopt_golden_config_surface_is_validated_and_inactive() {
         assert_eq!(cfg.validate(), Err(expected));
     }
 
-    // `retime` is accepted but inactive: it must not change the solved
-    // trajectory until the retiming card wires `TimeOptSolver`.
+    // `retime` is active: it changes the physical schedule, not the solve.
     let kinematics = two_link_kinematics(false);
     let mut with_retime =
         TrajOptSolver::new(kinematics.clone(), default.clone()).expect("the solver builds");
@@ -1226,14 +1278,96 @@ fn trajopt_golden_config_surface_is_validated_and_inactive() {
     .expect("the solver builds");
     let start = joint_state(&[0.0, 0.0]);
     let goal = joint_state(&[0.6, -0.4]);
-    let a = with_retime
+    let retimed = with_retime
         .solve_cspace(&start, &goal)
-        .expect("the solve runs");
-    let b = without_retime
+        .expect("the retimed solve runs");
+    let uniform = without_retime
         .solve_cspace(&start, &goal)
-        .expect("the solve runs");
-    assert!(a.is_success() && b.is_success());
-    assert_eq!(a.cost().to_bits(), b.cost().to_bits());
-    assert_eq!(a.dt().to_bits(), b.dt().to_bits());
-    assert_eq!(a.control_points(), b.control_points());
+        .expect("the uniform solve runs");
+    assert!(retimed.is_success() && uniform.is_success());
+    // The optimization itself is identical: same controls, same cost.
+    assert_eq!(retimed.control_points(), uniform.control_points());
+    assert_eq!(retimed.cost().to_bits(), uniform.cost().to_bits());
+    assert_eq!(retimed.iterations(), uniform.iterations());
+    // Only the schedule differs. `retime = false` reproduces the previous
+    // uniform schedule exactly: `dt = max_dt` and no time-opt table.
+    assert!(uniform.time_opt_timing().is_none());
+    assert_eq!(uniform.dt().to_bits(), default.max_dt.to_bits());
+    let retimed_timing = retimed
+        .time_opt_timing()
+        .expect("the retimed solve carries its schedule");
+    let last = *retimed_timing
+        .time()
+        .data()
+        .last()
+        .expect("the time table has nodes");
+    assert!(
+        (retimed.duration() - last).abs() <= 1e-4 * last.abs().max(1.0),
+        "duration {} must equal the retimed last knot {last}",
+        retimed.duration()
+    );
+    assert!(retimed.dt() > 0.0 && retimed.dt() <= default.max_dt);
+}
+
+#[test]
+fn trajopt_golden_retimed_schedule_is_nonuniform() {
+    // A path with speed variation retimes into a squared-speed law whose
+    // integrated time table is not uniform in progress. `retime = false` keeps
+    // the previous uniform schedule exactly.
+    let kinematics = two_link_kinematics(false);
+    let mut retimed = TrajOptSolver::new(kinematics.clone(), TrajOptConfig::default())
+        .expect("the solver builds");
+    let mut uniform = TrajOptSolver::new(
+        kinematics,
+        TrajOptConfig {
+            retime: false,
+            ..TrajOptConfig::default()
+        },
+    )
+    .expect("the solver builds");
+    let start = joint_state(&[0.1, 0.2]);
+    let goal = joint_state(&[0.6, -0.4]);
+    let result = retimed
+        .solve_cspace(&start, &goal)
+        .expect("the retimed solve runs");
+    assert!(result.is_success(), "{:?}", result.reason());
+    let timing = result
+        .time_opt_timing()
+        .expect("the retimed solve carries its schedule");
+    let nodes = timing.time().data();
+    assert!(nodes.len() >= 2);
+    let duration = nodes[nodes.len() - 1];
+    assert!(
+        (result.duration() - duration).abs() <= 1e-4 * duration.abs().max(1.0),
+        "duration {} must equal the schedule's last node {duration}",
+        result.duration()
+    );
+    let mut smallest = f32::INFINITY;
+    let mut largest = 0.0f32;
+    for pair in nodes.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap >= 0.0, "the time table must be nondecreasing");
+        smallest = smallest.min(gap);
+        largest = largest.max(gap);
+    }
+    eprintln!(
+        "T6 nonuniform: duration={} min_gap={smallest} max_gap={largest} ratio={}",
+        result.duration(),
+        largest / smallest
+    );
+    assert!(
+        largest > 1.05 * smallest,
+        "the retimed schedule must space progress nodes unevenly, min {smallest} max {largest}"
+    );
+    assert!(result.dt() > 0.0 && result.dt() <= TrajOptConfig::default().max_dt);
+
+    let baseline = uniform
+        .solve_cspace(&start, &goal)
+        .expect("the uniform solve runs");
+    assert!(baseline.time_opt_timing().is_none());
+    assert_eq!(
+        baseline.dt().to_bits(),
+        TrajOptConfig::default().max_dt.to_bits()
+    );
+    assert_eq!(result.control_points(), baseline.control_points());
 }

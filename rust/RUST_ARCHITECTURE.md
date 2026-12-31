@@ -740,7 +740,11 @@ waypoint 仍是主机循环（见 §17）。
 （`cspace_target_weight`，默认 1.0，补齐关节目标吸引）、scene collision、
 self collision（`self_collision_weight`，默认 1e4，经
 `RobotCostManagerCfg::build` 注册，无球模型自动跳过）、终端 tool pose。不是 §5.6
-的全部 9 类：STATE 速度/加速度/jerk 正则、retiming、多 seed 仍未接（T4/T5/T6）。
+的全部 9 类：STATE 速度/加速度/jerk 正则与多 seed 仍未接（T4/T5）。`retime`
+（默认 true）已经接上：`solve_cspace`/`solve_pose` 的结果改用 `TimeOptTiming`，`duration`
+等于时间表末节点，稠密采样仍受 `max_dt` 约束；TimeOpt 拒绝路径时返回
+`TrajOptError::TimeOpt`，不回退。热路径 `solve_cspace_values` 保持 uniform（TimeOpt
+每次请求会分配，零分配门禁不允许）。
 
 #### 7.2.1 优化器结构与上游差异
 
@@ -780,15 +784,14 @@ retiming → 结果标量与插值计划回读主机。代价与约束是五组�
 | 层 | 事实 | 后果 |
 | --- | --- | --- |
 | **端口定位** | CPU 参考 + 语义/接口 parity；GPU 数值 parity 由门禁 G3 标记 blocked | Python 为固定形状 CUDA graph 与发射摊薄而设计的批量种子、`inner_iters` 块、metrics rollout 不照搬——CPU 上只会变成 N 倍串行 |
-| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose） | STATE 五维正则、retiming/能量/jerk 权重未接线（T4/T6） |
+| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose） | STATE 五维正则与能量/jerk 权重未接线（T4） |
 | **种子** | 单 seed（`num_seeds = 1`），`SeedFitter` 已实现但零调用 | 上游默认 4 个种子 + `BestTracker` 选优（T5） |
 | **可验证性** | 无 CUDA 宿主时“对齐上游数值”的改动无法被证明 | 轨迹质量 parity 仍属 Tier 2（G3 blocked），没有门禁因此变红 |
 
 剩余收敛路径（全部在 `curobo-solver` 内）：
 
 1. `SeedFitter` + `BestTracker` 多 seed（T5）；
-2. `TimeOptSolver` 出 `TimeOptTiming`，dt 由动作增量推导（T6）；
-3. STATE cspace 五维权重 + 三阶导数伴随（T4）。
+2. STATE cspace 五维权重 + 三阶导数伴随（T4）。
 
 完成之前，bench 的 `trajopt` / `planning` 两行仍是**不同算法**的对比：上游那一列包含
 批量种子、自碰撞与 retiming，不能读成“同一算法在两种硬件上的差距”。
@@ -1074,7 +1077,7 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | 网格体素化的 SAT 容差有 1 µm 绝对下限 | `separated_along` 的 `scale.max(1.0)` 让亚毫米网格的投影容差不再随尺度缩小，壳层偏厚（保守，不会漏覆盖） | 与 `ROUNDING_GUARD` 一并可调 |
 | `MotionPlannerError::Graph(String)` | 丢失 `GraphError` 结构，测试匹配 Debug 文本 | 需要类型化变体 |
 | 大网格分配不可失败 | `cluster_fit_mesh` 的 `MAX_GRID_POINTS` 上限内用 infallible `vec!` | 可加 `try_reserve` 或下调上限 |
-| `TrajOptSolver` 的代价覆盖与种子策略仍小于上游 | 已是梯度型有界 L-BFGS-B（knot 伴随、零分配、5 组代价），但缺 STATE 五维正则、retiming 与多 seed | 原因与剩余收敛路径见 §7.2.1；轨迹质量 parity 仍待 Tier 2（G3） |
+| `TrajOptSolver` 的代价覆盖与种子策略仍小于上游 | 已是梯度型有界 L-BFGS-B（knot 伴随、零分配、5 组代价），但缺 STATE 五维正则与多 seed | 原因与剩余收敛路径见 §7.2.1；轨迹质量 parity 仍待 Tier 2（G3） |
 
 ### 17.1 上游 Python 同步记录（`origin/main` 至 `6ff3042`）
 
