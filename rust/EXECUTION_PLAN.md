@@ -18,10 +18,13 @@
 - CI 基线对比：`.github/workflows/rust-bench-baseline.yml` + `rust/tools/compare_bench_reports.py`，
   三次运行实测（参考 → 参考 → 对比表 `0.77–0.89`，硬件门禁保持 blocked）。
 - `curobo-bench` 的 portable panic 修复、`CUROBO_BENCH_PORTABLE` 开关、报告绝对路径。
+- **第 1 轮执行（`0a8c372`/`ab47802`/`c9c8fee`）**：E0-1…E0-9 全部；T1 knot 伴随
+  （FD 最差 7.9e-4）与 T2 有界 L-BFGS-B（4 组代价、零分配保持 0、判别性用例通过）；
+  E3-3/4/5/6/9；E4-2…E4-6。工作区 761 测试全绿。
 
 **未开工**
-- ROADMAP 的 B1（轨迹优化重构）、B2–B6（契约与其余 T 项）、B7/B8（parity/facade）、
-  B9 剩余、B10 清理。
+- T3/T4/T5/T6/T7/T8（自碰撞、STATE 正则、多 seed、retiming、结果契约、配置面）；
+  B7/B8（parity/facade，等 D1）；B9 剩余（E3-7/8/10）；B10 剩余（E4-1/7/8）。
 
 **blocked（不伪造）**
 - Tier 2 Python-CUDA oracle parity（G3）。
@@ -53,16 +56,16 @@
 
 | 阶段 | 批次 | 内容 | 依赖 | 量 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | B6 | 契约与资源安全：P0-2/4/5/6/7/9/10 | — | S–M | 未开始 |
-| 1 | B1 | T1 伴随 + T2 有界 L-BFGS + P0-8 | — | L | 未开始（关键路径） |
+| 0 | B6 | 契约与资源安全：P0-2/4/5/6/7/9/10 | — | S–M | **完成**（`0a8c372`/`ab47802`） |
+| 1 | B1 | T1 伴随 + T2 有界 L-BFGS + P0-8 | — | L | **完成**（FD/判别性/零分配全绿） |
 | 1 | B2 | T7 结果契约 + T8 配置面 + P0-3 | B1 | M | 未开始 |
 | 1 | B3 | T3 自碰撞 + 代价管理器 | B1 | M | 未开始 |
 | 1 | B4 | T6 TimeOpt retiming | B1 | M | 未开始 |
 | 1 | B5 | T5 多 seed、T4 STATE cspace | B1、B3 | M/L | 未开始 |
 | 2 | B7 | parity 分支桥接 | — | M | 未开始（等 D1） |
 | 2 | B8 | facade 批次 A–D、MPC 范围、§17.1 纠偏 | B7 | M/项 | 未开始 |
-| 3 | B9 | 证据/性能剩余 | — | M | 部分完成 |
-| 4 | B10 | 清理与 panic 类 | — | S | 未开始 |
+| 3 | B9 | 证据/性能剩余 | — | M | **进行中**（E3-1…6、9 完成；E3-7/8/10 未） |
+| 4 | B10 | 清理与 panic 类 | — | S | **进行中**（E4-2…6 完成；E4-1/7/8 未） |
 
 并行约束：B6 内部多数可并行，但 E0-1/E0-2/E0-8 都改 `planner.rs`，须串行；E0-2 必须先于
 E0-3（后者依赖 `Solver(#[from] TrajOptError)`）；E0-8 与 E1-2 都改 `trajopt.rs::validate`，
