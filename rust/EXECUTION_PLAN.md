@@ -66,11 +66,11 @@
 | 1 | B2 | T7 结果契约 + T8 配置面 + P0-3 | B1 | M | **完成** |
 | 1 | B3 | T3 自碰撞 + 代价管理器 | B1 | M | **完成** |
 | 1 | B4 | T6 TimeOpt retiming | B1 | M | **完成** |
-| 1 | B5 | T5 多 seed、T4 STATE cspace | B1、B3 | M/L | 进行中（T5） |
+| 1 | B5 | T5 多 seed、T4 STATE cspace | B1、B3 | M/L | **完成**（T4 以 `cspace_state` opt-in 交付，默认关） |
 | 2 | B7 | parity 分支桥接 | — | M | **完成**（`5c0121f`，D1 取默认） |
-| 2 | B8 | facade 批次 A–D、MPC 范围、§17.1 纠偏 | B7 | M/项 | 进行中（A–C 部分随分支到位；薄名字与球拟合在补） |
-| 3 | B9 | 证据/性能剩余 | — | M | **进行中**（E3-1…6、9 完成；E3-7/8/10 未） |
-| 4 | B10 | 清理与 panic 类 | — | S | **进行中**（E4-2…6 完成；E4-1/7/8 未） |
+| 2 | B8 | facade 批次 A–D、MPC 范围、§17.1 纠偏 | B7 | M/项 | **完成**（薄名字/球拟合/异常映射已绑；E2-6 多帧目标已验证，multi-env MPC 记债务） |
+| 3 | B9 | 证据/性能剩余 | — | M | **完成**（E3-1…9 落地；E3-10 blocked，需授权 CUDA 主机） |
+| 4 | B10 | 清理与 panic 类 | — | S | **完成**（E4-1…8） |
 
 并行约束：B6 内部多数可并行，但 E0-1/E0-2/E0-8 都改 `planner.rs`，须串行；E0-2 必须先于
 E0-3（后者依赖 `Solver(#[from] TrajOptError)`）；E0-8 与 E1-2 都改 `trajopt.rs::validate`，
@@ -282,9 +282,14 @@ E0-8 先落地。B7 与阶段 1 可并行；B8 必须等 B7；B8 的绑定批次
 - 验收：maturin 构建后（`error.rs` 与 `smoke.py` 本地已有，改动落在本地文件上），逐类触发
   错误，断言异常类型与 `status` 字符串。
 
-**E2-6（MPC 范围）** — M
-- Rust `MpcConfig` 8 字段（`mpc.rs:138-155`）vs 上游 20 字段/37 参数；无 `tool_frames`、
-  无 multi-env。先做 `tool_frames`，再评估 multi-env；§17.1 的 `#784`/`#790` 从 N/A 改债务。
+**E2-6（MPC 范围）** — M（**部分完成**：tool-frame 目标面已核实，multi-env 仍为债务）
+- 已核实：`MpcController::update_goal_tool_poses` 接受 `GoalToolPose`，多帧目标经 IK 端点
+  逐帧求值（两帧模型回归测试：两帧位置/四元数误差 ~1e-7）；模型为多帧但 goal 只覆盖部分帧时
+  返回 `MpcError::CartesianGoal`，不静默退化为第一帧。`MpcRelativeTransformTarget` 已带
+  `tool_frames`，planner 侧 `update_tool_relative_transform_criteria` 可用。
+- 未完成：`MpcConfig` 仍无上游 `tool_frames` 字段（不能把模型帧裁成绝对 goal 子集，也无
+  每帧权重）；`MpcController` 仍单环境单 batch，`BatchMotionPlanner` 是规划专用、不产生
+  控制序列。§17.1 的 `#784`/`#790` 已从 N/A 改成债务行。
 
 ### 阶段 3 · 证据与性能（B9，部分已完成）
 

@@ -51,18 +51,22 @@ wgpu path uses software capture.
   conditional CUDA graph path is not shipped.
 - Only the committed Franka fixture is supported by the examples. Mapping and
   collision examples use synthetic in-memory inputs.
-- The `curobo-py` shim still exports the legacy surface: `ClusterSphereFitter`,
-  `MotionPlanner::check_samples_feasibility`, and the named voxel accessors are
-  available from the Rust crates but not yet bound in the Python facade.
+- The Python facade now binds `ClusterSphereFitter`/`cluster_fit_mesh`,
+  `MotionPlanner::check_samples_feasibility(_with_env)` and the named scene
+  accessors, with a typed exception split (RuntimeError for state, ValueError
+  for requests, TypeError for marshalling) instead of one blanket ValueError.
 - Cluster sphere fit, obstacle-frame attachment, and sample feasibility carry
   Tier 1 analytical/self-consistency evidence only; their Python-oracle and CUDA
   parity remain blocked under gate G3.
-- The trajectory optimizer now descends with a workspace-ized bounded L-BFGS-B
-  over a knot-space analytic adjoint, but still covers four cost groups (c-space
-  bounds, terminal c-space target, scene collision, terminal tool pose). Self
-  collision, the five-dimensional STATE regularization, retiming and multi-seed
-  ranking remain unported, so trajectory quality parity with the upstream
-  batched B-spline pipeline is still unmeasured. `RUST_ARCHITECTURE.md` §7.2.1
-  records the remaining path and the blocked Tier 2 evidence.
+- The trajectory optimizer descends with a workspace-ized bounded L-BFGS-B over
+  a knot-space analytic adjoint and covers five cost groups (c-space bounds,
+  terminal target, scene collision, self collision, terminal tool pose), with
+  retiming wired and deterministic multi-seed ranking. The five-component STATE
+  c-space cost is implemented and FD-checked but ships opt-in (`cspace_state`)
+  because the upstream l2 weights assume action-space derivatives and dominate
+  the pose/collision terms at port scale (measured in section 7.2). Multi-env
+  MPC and a `return_seeds`-style trajectory ranking surface remain unimplemented,
+  so trajectory quality parity with the upstream batched pipeline is still
+  unmeasured.
 - A Metal or CUDA job without a configured matching runner records an explicit
   blocked artifact. It does not silently pass and does not block CPU-only PRs.

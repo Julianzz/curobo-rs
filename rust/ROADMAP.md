@@ -118,13 +118,15 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 
 ### 4.3 MPC 与 §17.1 登记纠偏（复核新增）
 
-- Rust `MpcConfig` 只有 8 个字段（`mpc.rs:138-155`，其中 `candidate_dts` 是向量），无 `tool_frames`、无 multi-env、
+- Rust `MpcConfig` 只有 8 个字段（`mpc.rs:138-155`，其中 `candidate_dts` 是向量），无 `tool_frames` 字段、无 multi-env、
   单固定关节目标；上游 `MPCSolverCfg` 有 20 个 dataclass 字段 / 37 个 `__init__` 参数，`MPCSolver` 有 58 个方法/属性。这是**仅次于轨迹优化的
   用户可见差距**。
-- §17.1 把上游 `#784`（MPC multi_env/max_batch_size）与 `#790`（MPC tool_frames 子集校验）
-  标成 N/A，理由是"Rust 无该用户输入面"——那正是缺口本身，不是等价性。改为"债务"行。
-- 动作：先做 `tool_frames`（Rust 已有 `MultiEnvScene`/`BatchMotionPlanner` 做 multi-env
-  的基础），再评估 multi-env 的公开面；两行 §17.1 同步改写，`N/A` 必须带真实理由。
+- 复核结论（E2-6）：tool-frame **目标**面并非缺失——多帧 `GoalToolPose` 经 IK 端点逐帧求值
+  （两帧模型回归测试两帧误差 ~1e-7），部分帧 goal 会被 `MpcError::CartesianGoal` 拒绝；
+  `MpcRelativeTransformTarget`/planner 的相对变换接口已带 `tool_frames`。真正的债务是
+  `MpcConfig` 没有上游的 `tool_frames` 子集/每帧权重面，以及 MPC 仍是单环境单 batch。
+- §17.1 的 `#784`（MPC multi_env/max_batch_size）与 `#790`（MPC tool_frames 子集校验）
+  已从 N/A 改为债务行，分别写明单环境限制与已核实的 tool-frame 目标面。
 
 ### 4.4 上游同步流程化
 
