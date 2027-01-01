@@ -130,6 +130,54 @@ multi-env 未实现（§17.1 已从 N/A 改为债务行）。
 | 批处理加速 | 不分层 | 32,768 状态自碰撞：CPU 191.3 ms → wgpu 0.95 ms（**200.6×**，max_abs_diff 2.3e-10，A100 Vulkan） |
 | CUDA 图 | 有 | 无（条件 CUDA 图仍 blocked；`reset_cuda_graph` 在 CPU 路径重建 RRT） |
 
+### 4.1 为什么没有 CPU-only 的对照
+
+这里有三件事，别混在一起：
+
+1. **Python 侧没有可用的 CPU 路径**。cuRobo 的 `DeviceCfg`、`curobolib` 内核与
+   CUDA graph 执行器都以 CUDA 张量为前提；Warp 本身支持 CPU 设备，但 cuRobo 的
+   内核/图执行没有为 CPU 接线。实测报错就是证据：在 CPU 上初始化会得到
+   `q is not on cuda: cpu`。要做 CPU-only 对照，等于把 Python 侧的 cuRobo 也移植到
+   CPU 后端——不是本仓库的范围。
+2. **Rust 侧有 CPU 路径，而且它就是参考实现**：`BackendKind::NativeCpu`
+   （`crates/curobo-gpu/src/backend.rs:37`，文档写明"executes kernels serially on
+   the host"）。所有算法（FK/IK/碰撞/规划/trajopt/MPC/映射）在 CPU 上完整执行，
+   这是 T1 证据的来源。
+3. **因此对照口径只能是"Rust CPU vs Python CUDA"**，或者"批处理内核 CPU vs
+   CubeCL GPU"。前者含发射开销与算法差异（§5 已标注），后者是唯一同算法对照
+   （32,768 状态自碰撞 200.6×、输出差 2.3e-10）。想要 CPU-vs-CPU 的同算法对照，
+   需要先有 Python CPU 实现，当前不存在。
+
+### 4.2 为什么 CubeCL 没有替代 CUDA
+
+CubeCL 是**可移植内核语言/运行时**（wgpu/Metal/CUDA/ROCm），不是 cuRobo 那套
+CUDA 流水线的等价物。本仓库的证据：
+
+- `cubecl-cuda` 是**声明过的依赖**（`crates/curobo-gpu/Cargo.toml:20` 的 optional
+  `cuda` feature，含 `cudarc`），`BackendKind::CubeClCuda` 也在能力表里出现
+  （`crates/curobo-kernels/src/catalog.rs:553`），但 **`client_for` 只有 wgpu 分支**
+  （`crates/curobo-kernels/src/device.rs:91-99`），没有任何 crate 启用 `cuda` feature。
+- CUDA graph 只有**契约**：`CaptureDevice` trait + `CapturedGraph`
+  （`crates/curobo-gpu/src/graph.rs:252/289`），具体实现只存在于测试里的
+  `PortableDevice`/`FakeDevice`；CUDA 捕获设备没有实现。
+- 因此 `cuda_1_5x` 是"代码未接线 + 夹具缺失"双重 blocked，不是缺一台 5090。
+
+为什么"不直接换"而不是"没想过"：
+
+| 障碍 | 具体后果 |
+| --- | --- |
+| 运行时不完整 | 需要 CUDA client、stream/事件、显存参数与 `cudarc` 互操作；CubeCL 的 wgpu runtime 不提供 CUDA graph 捕获 |
+| 内核能力差异 | Vulkan/wgpu 侧共享内存上限 48 KB（A100 探测值）远低于 CUDA 的可调上限；f32 atomic、subgroup 能力逐适配器不同（探测显示 `f32_atomic_add=true` 但 `f32_atomic_min_max=false`） |
+| 库生态 | 上游 Python 依赖 cuBLAS/cuDNN/Warp 调优内核；CubeCL 内核无法直接调用这些库，换过去等于重写内核并重新调优 |
+| 数值语义 | 归约顺序、原子序不同 → 与 CUDA 逐位 parity 不可能；批处理内核能证明到 2.3e-10，是因为它只比较输出校验和，不是整条流水线 |
+| 门禁定义 | `cuda_1_5x` 明确要求 `cubecl_cuda` + 设备名含 5090；没有实现、没有 5090 都 blocked，A100 不能替代 |
+
+换 CUDA 的实际路径（不是改个名字）：实现 `cubecl-cuda` client + 具体
+`CaptureDevice`（stream/graph + 显存池）→ 在 5090 主机上跑 `cuda_1_5x` 契约 →
+才有意义讨论"替代"。在此之前，CubeCL 的角色是**可移植批处理加速器**
+（自碰撞/链式 FK 等），CPU 的角色是**参考实现**，CUDA 的角色是**上游基线**，
+三者不能互相顶替。
+
 ---
 
 ## 5. 性能面（同语料、不同算法，只能读趋势）
