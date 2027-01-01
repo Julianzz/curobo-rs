@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | **接口面** | `api_contract.py` 对 T1 面（`api_surface.json`）逐成员探测 | 已测，见 §2 |
 | **行为面** | 同一语料上 FK/IK/planning/trajopt 的成功与端点残差对比 | 探针本轮刚落地，结果见 §6 |
-| **数值面** | 逐位/容差内的输出比对 | **未做**（行为面不等价于数值面） |
+| **数值面** | 同一输入的组件张量（FK/位姿/Jacobian/球心）逐元素比对 | **组件级已测**（§6.1，1e-5 容差内，最差 1.8e-7）；端到端轨迹逐点不做 |
 | **性能面** | `curobo-bench` 与 Python 探针的毫秒中位数 | 见 §5，注意算法不同 |
 | **硬件门禁** | `cuda_1_5x`、`baseline_present`、条件 CUDA 图 | **blocked** |
 
@@ -221,15 +221,38 @@ FK 工具位姿、IK 端点/残差、planning 端点、trajopt 端点与成功�
 | 成功一致性 | 逐题必须一致 |
 
 状态：**探针实现与对比工具已落地，A100 运行结果待回填**（两路 lane 执行中）。
-在结果写入 `fixtures/bench/parity/` 之前，本文不声称任何 parity 结论；
+在结果写入 `fixtures/bench/parity/` 之前，本文不声称任何行为 parity 结论；
 逐位数值 parity（T2）仍整体 `blocked`。
+
+### 6.1 组件级 golden（数值面的主证据）
+
+行为面回答"同一个请求会不会成功、终点落在哪"；组件面回答"同一输入上中间量
+是否一致"。后者才是"同一算法"的可证明部分，因为它绕开了优化器差异：
+
+- **fixture**：`rust/fixtures/golden/oracle/franka_kinematics.json`，由
+  `rust/tools/export_oracle_components.py` 在授权 CUDA 主机上用真实 `curobo`
+  （A100-SXM4-80GB、torch 2.7.1+cu126、warp 1.20.1）导出 5 个固定构型上的
+  tool pose、tool Jacobian（`[1,1,1,6,7]`，线速度在前）与 65 个碰撞球
+  （`[1,1,65,4]`，含上游 `r=-100` 的 4 个填充槽）。
+- **断言**：`rust/crates/curobo-kinematics/tests/oracle_components.rs`
+  先断言关节顺序、tool frame、dof、球数一致，再逐元素比对；四元数按 `q/-q`
+  等价比较。容差写在 fixture 的 `tolerance` 字段（每分量 `1e-5` 绝对），
+  不是拟合出来的阈值。
+- **实测最差误差**（Rust CPU f32 vs A100 CUDA f32）：位置 `5.96e-8`、
+  四元数 `1.19e-7`、Jacobian `1.84e-7`、球心 `1.19e-7` —— 量级即 float32
+  舍入，比容差低约 50×。
+- **导出拒绝**：缺 `torch`/CUDA/设备/`curobo` 时导出器退出 `3` 且不写文件，
+  所以无 GPU 主机不可能伪造 fixture。
+- **缺口**：`robot_com` 未导出（Rust `KinematicsState` 没有该字段，已记在
+  fixture 的 `notes`）；代价/梯度/插值/TimeOpt 的组件 golden 尚未导出。
 
 ---
 
 ## 7. 差异清单（按影响排序）
 
 1. **无 CUDA 计算路径**：整条规划流水线没有 GPU 后端；只有批处理内核有 wgpu/Vulkan/Metal。
-2. **数值 parity 未证明**：本轮只测行为/端点；逐位比对不存在。
+2. **数值 parity 只在组件面成立**：FK/位姿/Jacobian/球心 5 个固定构型在 1e-5
+   内一致（实测 1.8e-7，§6.1）；代价/梯度/插值尚无 golden，端到端逐位不存在。
 3. **轨迹代价与权重口径不同**：5 组 vs Python 5 组但量级差 5–6 个数量级，cost 不能互比。
 4. **STATE 正则默认关**（有实测理由）。
 5. **retiming 只作用于分配路径**；`duration` 随请求形状不同（已文档化）。
@@ -253,6 +276,11 @@ CUROBO_BENCH_BACKEND=cpu CUROBO_BENCH_SAMPLES=10 cargo bench -p curobo-bench -- 
 python3 rust/tools/render_bench_table.py \
   rust/fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json \
   rust/target/curobo-bench/report-native_cpu-warm.json
+
+# 组件级 golden（§6.1）
+cargo test -p curobo-kinematics --test oracle_components
+# 重新导出（授权 CUDA 主机，PYTHONPATH 指向 curobo checkout）
+python rust/tools/export_oracle_components.py --out franka_kinematics.json --device cuda:0
 
 # 行为 parity
 cargo run -p curobo-bench --bin parity_dump -- --out /tmp/parity_rust.json
