@@ -1062,7 +1062,8 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 
 ## 17. 已知差距与路线
 
-分阶段、带验收标准的改进计划见 [`ROADMAP.md`](ROADMAP.md)。
+分阶段、带验收标准的改进计划见 [`ROADMAP.md`](ROADMAP.md)；与上游 Python 的
+接口/算法/性能/parity 差异与证据见 [`PARITY.md`](PARITY.md)。
 
 | 差距 | 影响 | 现状 |
 | --- | --- | --- |

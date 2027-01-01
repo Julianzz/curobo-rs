@@ -11,7 +11,10 @@ function-by-function trace of one planning request is
 [`RUST_PLANNING_WALKTHROUGH.md`](RUST_PLANNING_WALKTHROUGH.md). The prioritized
 follow-up plan is [`ROADMAP.md`](ROADMAP.md), and its executable form — task
 cards, commands, dependencies and decision gates — is
-[`EXECUTION_PLAN.md`](EXECUTION_PLAN.md).
+[`EXECUTION_PLAN.md`](EXECUTION_PLAN.md). The measured differences against
+the upstream Python implementation — interface coverage, algorithm and backend
+gaps, tolerances and how to reproduce each claim — are in
+[`PARITY.md`](PARITY.md).
 
 ## Build and run
 
