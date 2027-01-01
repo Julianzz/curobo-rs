@@ -56,7 +56,7 @@ pub use trajectory_objective::{TrajectoryObjective, TrajectoryObjectiveValue};
 pub use trajopt::{
     DEFAULT_SCENE_CAPACITY, MAX_TRAJECTORY_STEPS, MIN_MAX_DT, NoSolutionFailure, SeedEvaluation,
     TrajOptConfig, TrajOptError, TrajOptResult, TrajOptScratch, TrajOptSeed, TrajOptSolver,
-    TrajectoryGoal,
+    TrajectoryGoal, state_l2_weights,
 };
 
 pub use curobo_optim::{SeedInput, SeedWindow};

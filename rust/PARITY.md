@@ -94,10 +94,13 @@ goal 覆盖模型**全部** tool frame（对齐 Python `reorder_links`），不�
 | duration/dt | 由动作增量推导并夹在 [0.002,0.2] | retimed 路径取时间表末节点；uniform 路径取 `max_dt` |
 | 权重量级 | 1e6/1e5 | 10/5（两套权重不可直接比） |
 
-**T4 为什么默认关**：上游 l2 权重按**动作空间**导数标定；端口用物理二阶差分，
-加速度项天然差 `1/knot_dt²`（knot 0.1 s ⇒ 100×）。实测在 `cspace_state=true` 时
-Franka 终端误差 `5.9e-5 → 0.1247 rad`、绕障残留碰撞 `7.0e-5 m`；只把 l2 缩到 1e-2
-仍不够，因此以 opt-in 交付而不是把默认压坏。数字见 `RUST_ARCHITECTURE.md` §7.2.1。
+**T4 为什么默认关**：上游 l2 权重按**动作空间**导数标定；端口算的是物理导数，
+平方惩罚因此带 `knot_dt^(2n)`。现在已按此推导 `w_eff[n] = w_upstream[n]·knot_dt^(2n)`
+（velocity `10`、acceleration `1`、jerk `5e-6`，`state_l2_weights`），取代固定 `1e-2`：
+Franka 终端关节误差从 `0.125 rad` 收到 `1.09e-3 rad`（≤0.05 通过）、自碰撞修复
+`200.5 → 0` 通过，但 4b cuboid 绕障在 117 次迭代后停在 `2.42` 场景碰撞代价
+（position-only 为精确 0）。因此仍以 opt-in 交付，默认 position-only 语义不变。
+数字见 `RUST_ARCHITECTURE.md` §7.2/§7.2.1。
 
 **零分配承诺**：`plan_pose` 1000 次调用 = 0 次分配；`solve_cspace_values` 200 次 = 0，
 迭代 ≤ `(initial+finetune)×outer`。该承诺**仅对 `num_seeds == 1`**成立（多种子摘要会分配）。

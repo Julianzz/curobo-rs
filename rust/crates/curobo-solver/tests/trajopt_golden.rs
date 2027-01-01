@@ -1782,6 +1782,7 @@ fn trajopt_golden_position_only_knot_gradient_matches_finite_difference() {
         TrajOptConfig {
             trajectory_steps: 11,
             collision_weight: 1.0,
+            cspace_state: false,
             ..TrajOptConfig::default()
         },
     )

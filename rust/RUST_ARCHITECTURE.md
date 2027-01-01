@@ -743,10 +743,12 @@ self collision（`self_collision_weight`，默认 1e4，经
 `TrajOptConfig::cspace_state`（默认 false）可选接上五维 STATE 项（上游权重
 `[1e4,1e4,1e2,50,1e2]`、activation 0.01、l2 `[1e3,1e4,5,0,1e4]`），并带
 velocity/acceleration/jerk 行的解析伴随（`accumulate_control_gradient` 用
-`B0 + B1/knot_dt + B2/knot_dt² + B3/knot_dt³`）。默认关闭的原因：上游 l2 是按
-action-space 导数标定的，本端口在 `knot_dt=0.1` 上的物理二阶差分开销大 `1/knot_dt²`，
-实测会把 Franka 终端关节误差从 5.9e-5 rad 推到 0.125 rad，并让 4b 的绕障求解停在
-7e-5 的残余碰撞；在导数标定问题解决前 STATE 仅作为 opt-in。`retime`
+`B0 + B1/knot_dt + B2/knot_dt² + B3/knot_dt³`）。l2 不再用固定常数，而是按 knot
+间隔推导：`w_eff[n] = w_upstream[n] · knot_dt^(2n)`（velocity n=1、acceleration n=2、
+jerk n=3；`state_l2_weights`）。默认仍是 false：用该推导尺度后，Franka 终端关节
+golden（1.1e-3 rad ≤ 0.05）与自碰撞修复（种子 200.5 → 0，18 次迭代）都通过，但 4b
+的 cuboid 绕障在 117 次迭代后停在 2.42 的场景碰撞代价，未达到 position-only 的精确 0。
+因此 STATE 保持 opt-in，position-only 仍是默认且语义未变。`retime`
 （默认 true）已经接上：`solve_cspace`/`solve_pose` 的结果改用 `TimeOptTiming`，`duration`
 等于时间表末节点，稠密采样仍受 `max_dt` 约束；TimeOpt 拒绝路径时返回
 `TrajOptError::TimeOpt`，不回退。热路径 `solve_cspace_values` 保持 uniform（TimeOpt
@@ -790,13 +792,13 @@ retiming → 结果标量与插值计划回读主机。代价与约束是五组�
 | 层 | 事实 | 后果 |
 | --- | --- | --- |
 | **端口定位** | CPU 参考 + 语义/接口 parity；GPU 数值 parity 由门禁 G3 标记 blocked | Python 为固定形状 CUDA graph 与发射摊薄而设计的批量种子、`inner_iters` 块、metrics rollout 不照搬——CPU 上只会变成 N 倍串行 |
-| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose）；五维 STATE 项已接线但默认关闭（`cspace_state`，l2 按 `STATE_CSPACE_L2_SCALE = 1e-2` 缩放） | effort/energy 两个分量仍未接（稠密pass无 torque）；STATE 默认关闭的导数标定原因见 §7.2（开发测量，未被测试钉住） |
+| **成本覆盖** | 5 组代价（边界 / 终端目标 / 场景 / 自碰撞 / tool pose）；五维 STATE 项已接线但默认关闭（`cspace_state`，l2 按 `knot_dt^(2n)` 推导） | effort/energy 两个分量仍未接（稠密 pass 无 torque）；STATE 默认关闭的唯一原因是 4b 绕障 fixture 在 STATE 下停在 2.42 残余场景碰撞（见 §7.2） |
 | **种子** | `num_seeds`（默认 1）已接线：lane 0 是线性多边形，其余为闭式抛物线鼓包（幅度 0.25·⌈s/2⌉ 的 start→goal 增量，奇正偶负，无 RNG），逐 lane 复用同一 `LbfgsB` 工作区，按最终可行代价选优；`SeedFitter` 仍零调用 | 上游默认 4 个种子，用 `SeedFitter` 拟合 graph 路径并用 `BestTracker` 选优；IK 端点仍是 1 个（`solve_pose` 的第四参数是 `return_seeds`，不是种子数） |
 | **可验证性** | 无 CUDA 宿主时“对齐上游数值”的改动无法被证明 | 轨迹质量 parity 仍属 Tier 2（G3 blocked），没有门禁因此变红 |
 
 剩余收敛路径（全部在 `curobo-solver` 内）：
 
-1. STATE cspace 的导数标定（`cspace_state` 默认仍为 position-only，见 §7.2）。
+1. STATE cspace 下 4b 绕障 fixture 的局部极小（`cspace_state` 默认仍为 position-only，见 §7.2）。
 
 完成之前，bench 的 `trajopt` / `planning` 两行仍是**不同算法**的对比：上游那一列包含
 批量种子、自碰撞与 retiming，不能读成“同一算法在两种硬件上的差距”。

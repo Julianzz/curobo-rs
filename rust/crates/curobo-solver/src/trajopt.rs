@@ -349,17 +349,29 @@ pub const STATE_CSPACE_WEIGHTS: [f32; 5] = [1.0e4, 1.0e4, 1.0e2, 50.0, 1.0e2];
 /// velocity, acceleration, jerk, torque, energy.
 pub const STATE_CSPACE_L2_WEIGHTS: [f32; 5] = [1.0e3, 1.0e4, 5.0, 0.0, 1.0e4];
 
-/// Scale applied to the STATE l2 block.
+/// Derivative order of each upstream l2 entry.
 ///
-/// The port evaluates physical spline derivatives at `knot_dt` with the same
-/// `max_dt` dense grid, while the upstream term is evaluated on action-space
-/// derivatives. At a 0.1 s knot the physical second difference is `1/knot_dt^2`
-/// larger, so the raw upstream l2 values (`1e4` on acceleration) outweigh the
-/// port's tool-pose (`10`) and terminal-target weights by orders of magnitude
-/// and move the optimum away from the goal. The bound weights keep their
-/// upstream values; only the regularization block is scaled so the port's
-/// existing pose/collision balance is preserved.
-pub const STATE_CSPACE_L2_SCALE: f32 = 1.0e-2;
+/// Velocity is order 1, acceleration order 2, jerk order 3; the torque and
+/// energy entries are inert because `compute_effort` is `false`.
+const STATE_CSPACE_L2_ORDERS: [u32; 5] = [1, 2, 3, 0, 0];
+
+/// Effective STATE squared-l2 weights for one knot interval.
+///
+/// The upstream weights `[1e3, 1e4, 5, 0, 1e4]` are tuned against action-space
+/// differences `Δq`. This port evaluates physical spline derivatives
+/// `d^n q / dt^n = Δq / knot_dt^n`, and a squared penalty on that derivative
+/// carries `knot_dt^(2n)`: `w_eff[n] = w_upstream[n] * knot_dt^(2n)`. At the
+/// default 0.1 s knot that is velocity `1e3 * 1e-2 = 10`, acceleration
+/// `1e4 * 1e-4 = 1`, jerk `5 * 1e-6 = 5e-6`, which is the principled form of
+/// the previously hand-tuned uniform `1e-2`.
+#[must_use]
+pub fn state_l2_weights(knot_dt: f32) -> [f32; 5] {
+    let mut weights = STATE_CSPACE_L2_WEIGHTS;
+    for (weight, order) in weights.iter_mut().zip(STATE_CSPACE_L2_ORDERS) {
+        *weight *= knot_dt.powi(2 * order as i32);
+    }
+    weights
+}
 
 /// Upstream STATE activation distances, as a fraction of each bound range.
 pub const STATE_CSPACE_ACTIVATION: [f32; 5] = [0.01; 5];
@@ -967,9 +979,7 @@ impl TrajOptSolver {
         .with_cspace_non_terminal_weight_factor(0.0)
         .with_compute_effort(false);
         cspace_cfg.squared_l2_regularization_weight = if cfg.cspace_state {
-            STATE_CSPACE_L2_WEIGHTS
-                .map(|weight| weight * STATE_CSPACE_L2_SCALE)
-                .to_vec()
+            state_l2_weights(cfg.knot_dt).to_vec()
         } else {
             vec![0.0; 5]
         };
