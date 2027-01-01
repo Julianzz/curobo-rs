@@ -139,6 +139,34 @@ a real run must never be added.
 
 ## Measured cross-implementation comparison (2026-12)
 
+The same 20-problem corpus is reported in two tables that answer two different
+questions. **Algorithm quality** asks whether the two implementations solve the
+same problems to the same endpoints; it is independent of hardware speed.
+**Throughput** asks how long each call takes; it compares different algorithms
+on different backends and can only be read as a trend.
+
+### Algorithm quality (same inputs, not hardware speed)
+
+Measured 2027-01-01 on `rust/fixtures/bench/parity/` (behaviour) and
+`rust/fixtures/golden/oracle/` (component golden), A100-SXM4-80GB with
+`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1. Differences are between
+the two sides; tolerances are the committed contracts.
+
+| metric | Rust CPU | Python CUDA A100 | difference / contract |
+| --- | --- | --- | --- |
+| FK tool pose (20 goal states) | — | — | `8.8e-8 m`, quaternion `1.2e-7` (`1e-3`) |
+| FK + Jacobian + 65 spheres (5 fixed configs) | — | — | worst `1.8e-7`, tolerance `1e-5` |
+| IK success | 20/20 | 20/20 | must agree |
+| IK endpoint residual | ~`1e-7 m` / `0` | ~`1e-7 m` / `1.2e-3 rad` | diff `6.8e-7 m` / `1.22e-3 rad` (`5e-3` / `5e-2`) |
+| planning success and endpoint | 20/20 | 20/20 | diff `2.16e-4 m` / `4.39e-4` (`5e-2` / `1e-1`) |
+| trajopt success and endpoint | 20/20 | 20/20 | diff `2.16e-4 m` / `4.39e-4` (`1e-1` / `2e-1`) |
+
+The residual and endpoint differences are the distance between two different
+optimizers converging to the same goal, not bitwise equality; bitwise
+trajectory parity remains blocked (see `rust/PARITY.md` §6 and §6.1).
+
+### Throughput (medians in milliseconds; different algorithms)
+
 Same robot (`franka.yml`), same 20-problem corpus, warm medians; `native_cpu` on
 both Rust hosts, CUDA on the A100 host. The Python column is the SHA-matched
 reference (`curobo f492df22`, torch 2.7.1+cu126, warp 1.20.1) on `cuda:0` of an

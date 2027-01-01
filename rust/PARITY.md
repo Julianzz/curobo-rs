@@ -189,7 +189,9 @@ CUDA 流水线的等价物。本仓库的证据：
 ## 5. 性能面（同语料、不同算法，只能读趋势）
 
 毫秒，median of per-problem medians；Python 是新测的 A100 文件
-`fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json`（七套，0 失败）：
+`fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json`（七套，0 失败）。
+`fixtures/bench/README.md` 已把"算法质量"（成功率与端点差异，§6/§6.1）与
+"吞吐"（下表）拆成两张表；本节的毫秒只属于吞吐表：
 
 | workload | Rust CPU x86 | Rust CPU M1 Max | Python CUDA A100 |
 | --- | --- | --- | --- |
