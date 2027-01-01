@@ -23,6 +23,14 @@ pub enum MpcError {
     /// A control step was requested before a goal and a measured state were set.
     #[error("MPC controller is not initialized")]
     Uninitialized,
+    /// A requested batch capacity exceeds the multi-environment limit.
+    #[error("MPC batch capacity {value} exceeds the maximum {maximum}")]
+    CapacityTooLarge {
+        /// Rejected environment count.
+        value: usize,
+        /// Largest supported environment count.
+        maximum: usize,
+    },
     /// The controller configuration is not usable.
     #[error("invalid MPC configuration: {0}")]
     InvalidConfig(&'static str),

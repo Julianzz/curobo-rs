@@ -26,10 +26,15 @@
 //! `update_world` replaces the collision scene of a live solver while keeping its
 //! buffers, and the solver is constructed once and reused: the motion planner
 //! owns one and reuses it, it never builds a solver per request.
+//!
+//! [`BatchMpcController`] is the multi-environment face of [`MpcController`]:
+//! one complete controller per environment plus a batch step, mirroring the
+//! isolated-slot design of `BatchMotionPlanner`. It is not a batched optimizer.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod batch_mpc;
 mod config;
 mod error;
 mod geometry;
@@ -44,6 +49,7 @@ mod trajopt;
 #[cfg(test)]
 mod test_support;
 
+pub use batch_mpc::{BATCH_MPC_CAPACITY_LIMIT, BatchMpcController};
 pub use config::IkSolverCfg;
 pub use error::IkError;
 pub use mpc::{

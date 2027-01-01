@@ -1102,7 +1102,7 @@ workspace 测试、docs、基准冒烟与打包内容检查；Linux 用 lavapipe
 | #775 CUDA 设备属性统一 | N/A：无 CUDA 后端；`curobo-gpu::DeviceProperties` 是 CubeCL adapter 限制 |
 | #780/#781 Pose 单位置构造 / squeeze 后同步 batch | N/A：`Pose` 恒持 position + quaternion，`from_position` 已支持任意 batch |
 | #779 camera resolution clone | N/A：`CameraObservation` 无 resolution 元数据，`Clone` 即深拷贝 |
-| #784 MPC `multi_env` / `max_batch_size` | **债务**：Rust `MpcController` 是单 batch、单环境（`horizon` 固定形状）；`BatchMotionPlanner` 只做规划，不提供多环境 MPC。上游的 `multi_env` 选择、`max_batch_size` 校验与每环境 goal/joint 目标在 Rust 无对等面。后果：多环境 MPC 请求无法表达，也不能把 `BatchMotionPlanner` 当成 MPC 的替代（它不产生控制序列） |
+| #784 MPC `multi_env` / `max_batch_size` | **已实现为控制器向量**：`BatchMpcController`（`crates/curobo-solver/src/batch_mpc.rs`）为每个环境各持一个完整 `MpcController`，容量上限 `BATCH_MPC_CAPACITY_LIMIT = 1024`（超出以 `MpcError::CapacityTooLarge` 在构建前拒绝、空批次直接拒绝），`step_all(&[JointState])` 逐环境返回 `Vec<Result<MpcStatus, MpcError>>`，`next_action(env_idx)` 借用不拷贝，失败/变异只留在本环境。与 `BatchMotionPlanner` 同构：不重写批量优化器。**仍缺**（相对上游 `MpcSolver`）：无共享 lane 权重（每环境只有自己的 `MpcConfig`）、无 per-frame 权重、无 CUDA graph seed；每环境目标是固定关节/Cartesian 目标而非上游每环境 goal 张量。Python 绑定（`curobo-py`）尚未暴露批量 MPC 门面，目前只有 Rust 面；构造是按环境计费（各持一个 trajopt 优化器与碰撞缓冲），必须一次构建、复用 |
 | #790 MPC `tool_frames` 子集校验 | **部分等价 + 债务**：tool-frame **目标**面存在——`MpcController::update_goal_tool_poses` 接收 `GoalToolPose`，多帧 goal 经 IK 端点校验并逐帧求值（两帧模型实测两帧位置/四元数误差 ~1e-7）；模型有两帧而 goal 只给一帧时以 `MpcError::CartesianGoal` 拒绝，不会静默只用第一帧。`MpcRelativeTransformTarget` 已带 `tool_frames`，`MotionPlanner::update_tool_relative_transform_criteria` 也可用。**债务**：`MpcConfig` 没有上游的 `tool_frames` 字段（不能把模型帧裁成一个子集作为绝对 goal；只能靠相对变换目标），也没有每帧权重/启用开关 |
 | #778 无 Triton 关闭 `torch.compile`、#805 文档构建 | N/A：纯 Python/CI |
 
