@@ -260,6 +260,28 @@ python3 rust/tools/compare_parity.py /tmp/parity_rust.json /tmp/parity_python.js
 
 ---
 
+## 9. 产品定位与路线（2027-01 决策）
+
+**定位：可移植 Rust 栈优先（portable-first），CUDA 作为可选后端而非等价目标。**
+
+这条决策的含义：
+
+1. **性能承诺分层**：CPU 参考实现（`native_cpu`）+ wgpu/Metal 批处理内核 + 逐步把
+   整条流水线内核化（逐个 kernel，配 CPU 参考容差）。**不承诺**与 CUDA 上游逐位或
+   延迟逐项等价。
+2. **验证以组件级 golden 为主**：Python 在授权 GPU 主机导出固定输入上的中间张量
+   （FK/球心/Jacobian/代价与梯度/插值），Rust 用显式容差断言。这绕开了"优化器不同"
+   这一不可消除差异，比端到端毫秒或逐点轨迹更能证明"同一算法"。
+3. **行为 parity 作为补充**：同一语料的成功一致性与端点残差（§6），不是数值等价。
+4. **CUDA 路径只做可选**：需要时用 `cudarc` 实现 stream/graph 与 vendor 库，
+   `cubecl-cuda` 只保留为可移植内核目标；`cuda_1_5x` 在 5090 与实现到位前保持
+   `blocked`，不再投入"用 CubeCL 假装替代 CUDA"。
+5. **功能缺口按此优先级**：multi-env MPC 用"每 env 一个控制器 + 批量编排"
+   （与 `BatchMotionPlanner` 同构，避免重写批量优化器）；STATE 正则改为按
+   `knot_dt^(2n)` 归一，目标是与上游默认对齐；端到端表拆成"算法质量"与"吞吐"两张。
+6. **运维**：A100 从手工 SSH 变为夜间任务（`oracle_nightly.sh` + 门控 workflow），
+   产物进 `measured/`；算法变更用 `reference: true` 重置基线 epoch。
+
 ## 9. 文档边界
 
 - 本文只描述**差异**；为什么这样设计见 `RUST_ARCHITECTURE.md` §2/§7.2.1。

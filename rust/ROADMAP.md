@@ -10,6 +10,13 @@
 
 ---
 
+## 0. 方向决策（2027-01）
+
+**可移植优先**：CPU 参考 + wgpu/Metal 内核，CUDA 作为可选 `cudarc` 后端；
+验证以"组件级 golden（Python 导出中间张量、Rust 显式容差断言）"为主，
+行为 parity 为辅；`cuda_1_5x`/`baseline_present` 在 5090 与实现到位前保持 blocked。
+细节与理由见 [`PARITY.md`](PARITY.md) §9。
+
 ## 1. 对 v1 的勘误（先读这一节）
 
 | v1 说法 | 复核结果 | 证据 |
