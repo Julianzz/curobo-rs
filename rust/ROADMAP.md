@@ -177,6 +177,20 @@ P2-8（原 P2-9）oracle 套件：**已完成**（A100 授权主机，七套 0 �
 球心在 1e-5 内（最差 1.8e-7，`fixtures/golden/oracle/`）；逐位轨迹 parity 仍 `blocked`。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
 T2 完成后补 trajopt 的迭代/分配预算。
 
+**可移植内核化（P2-10，未开始，下一步）**：`curobo-kernels` 已有 12 个
+`CoreKernel` + 6 个 trajectory kernel 的 CubeCL 源、host 参考实现
+（`run_reference`）与 `cubecl-wgpu` 一致性测试（`core_conformance.rs`，portable 2×
+容差），批处理自碰撞在 32,768 状态上实测 200.6×（§4 的 200× 数字）。**但流水线
+crate 尚未派发到这些内核**：`curobo-kinematics` / `curobo-solver` / `curobo-motion`
+都不依赖 `curobo-kernels`，`native_cpu` 参考路径与内核是两套并行实现，只有
+`curobo-bench::portable` 在跑批处理比较。渐进顺序（每步都以 `run_reference` 为
+oracle、以 conformance 容差验收、保持 CPU 参考默认路径不变，并带"无 GPU 主机跳过"守卫）：
+1. FK / Jacobian / 球心（`FkChain`、`JointJacobian`、`SpherePositions`）接到
+   `Kinematics::forward` 的可选后端；
+2. 碰撞度量（`SelfCollisionMetric` + 场景球-体距离）；3. 代价与 `LbfgsTwoLoop`；
+4. 轨迹插值与 `TimeOptTiming`；5. 上述批处理自碰撞的流水线出口（规划 API 的批量查询）。
+不承诺 CUDA 图捕获（`cuda_1_5x` 仍 blocked）。
+
 ---
 
 ## 6. P3 · 清理（其中 3 项是复核新增的真实 panic 风险）
