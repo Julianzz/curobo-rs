@@ -131,9 +131,14 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 - 复核结论（E2-6）：tool-frame **目标**面并非缺失——多帧 `GoalToolPose` 经 IK 端点逐帧求值
   （两帧模型回归测试两帧误差 ~1e-7），部分帧 goal 会被 `MpcError::CartesianGoal` 拒绝；
   `MpcRelativeTransformTarget`/planner 的相对变换接口已带 `tool_frames`。真正的债务是
-  `MpcConfig` 没有上游的 `tool_frames` 子集/每帧权重面，以及 MPC 仍是单环境单 batch。
-- §17.1 的 `#784`（MPC multi_env/max_batch_size）与 `#790`（MPC tool_frames 子集校验）
-  已从 N/A 改为债务行，分别写明单环境限制与已核实的 tool-frame 目标面。
+  `MpcConfig` 没有上游的 `tool_frames` 子集/每帧权重面。
+- 单环境单 batch 已按 `PARITY.md` §8 第 5 条的决策落地为控制器向量：`BatchMpcController`
+  （`crates/curobo-solver/src/batch_mpc.rs`，`BATCH_MPC_CAPACITY_LIMIT = 1024`）为每环境
+  各持一个完整 `MpcController` 并逐环境返回结果，与 `BatchMotionPlanner` 同构，不重写批量
+  优化器。仍缺（相对上游 `MpcSolver`）：无共享 lane 权重、无 per-frame 权重、无 CUDA graph
+  seed；Python 绑定未暴露批量 MPC 门面。构造按环境计费，必须一次构建、复用。
+- §17.1 的 `#784`（MPC multi_env/max_batch_size）已从债务行改为"已实现为控制器向量"，
+  `#790`（MPC tool_frames 子集校验）仍为债务行，写明已核实的 tool-frame 目标面。
 
 ### 4.4 上游同步流程化
 
@@ -167,7 +172,9 @@ gap matrix 在 `rust/crates/curobo-py/docs/api_gap_matrix.{json,md}`（2102 行�
 上每次推送都产生红色运行。
 
 P2-8（原 P2-9）oracle 套件：**已完成**（A100 授权主机，七套 0 失败，落盘
-`measured/python-f492df2-a100-0-cuda-warm.json`）；只声称计时，数值 parity 仍 `blocked`。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
+`measured/python-f492df2-a100-0-cuda-warm.json`）。行为 parity 与组件 golden 也已在
+该主机测出：20 题成功标志一致、端点最差 2.2e-4 m（`fixtures/bench/parity/`），FK/Jacobian/
+球心在 1e-5 内（最差 1.8e-7，`fixtures/golden/oracle/`）；逐位轨迹 parity 仍 `blocked`。P2-9 分配回归：`planner_allocation_stability.rs:160-214` 已覆盖 `plan_pose`，
 T2 完成后补 trajopt 的迭代/分配预算。
 
 ---
@@ -217,7 +224,8 @@ B1 是唯一"高风险且不可跳过"的一批；若 B1 的 ±0.02 与 telemetr
 ## 8. blocked、需授权、明确不做
 
 **blocked（不伪造）**
-- G3 的 Python-oracle / CUDA 数值 parity：需授权 CUDA 主机。
+- G3 的逐位轨迹 / CUDA 数值 parity：行为 parity（20/20、2.2e-4 m）与组件 golden（1e-5 内）
+  已在授权 A100 上测出，逐位轨迹比对仍不做且 gate 保持 `blocked`。
 - `cuda_1_5x`、`baseline_present`：需 RTX 5090 夹具，仓库里**故意没有**。
 - 条件 CUDA 图（waypoint 规划）在捕获后仍是主机循环：需 NVIDIA runner + 图捕获契约。
 

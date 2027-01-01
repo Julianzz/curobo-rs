@@ -108,14 +108,13 @@ it refuses (exit 3, exact reason) unless `torch.cuda.is_available()` is true and
 `curobo` is importable from `--curobo-src`, then runs `probe_python.py` (timing)
 and `parity_python_dump.py` (behaviour) with that interpreter, filing
 `<impl>-<sha7>-<hw>-<backend>-<mode>.json` under `--out-dir` (default
-`measured/`). Names come from `git rev-parse --short HEAD`, a device label
+`measured/`); the behaviour document goes under `parity/` next to it. Names come from `git rev-parse --short HEAD`, a device label
 derived from the nvidia-smi/torch name plus the device index, and the document's
 own `backend`/`mode`; no row, SHA, or host label is ever rewritten. It exits
 non-zero when any probe does, and prints a summary of rows, failed samples, and
-gate statuses. `--skip-parity` records only the timing document; until
-`parity_python_dump.py` lands, that is the only runnable form, and asking for
-the behaviour stage without it is a configuration error (exit 2), never a
-silent downgrade.
+gate statuses. `--skip-parity` records only the timing document; asking for the behaviour
+stage without a `parity_python_dump.py` next to the script is a configuration
+error (exit 2), never a silent downgrade.
 
 `.github/workflows/oracle-nightly.yml` runs it weekly and on dispatch, but only
 when the repository variable `ORACLE_RUNNER_LABELS` is a JSON label array
@@ -134,8 +133,9 @@ Cross-implementation runs are filed one per run under `measured/`, named
 document (a normal `PerformanceReport` plus `implementation`,
 `probe_repeat_policy`, `host_fingerprint`), and the draft-07 schema are
 documented in `measured/README.md` and `measured/schema.json`. That directory
-holds no measurement yet: the A100 probe needs the authorized CUDA host, and a
-file without a real run must never be added.
+holds one measurement (`python-f492df2-a100-0-cuda-warm.json`); the behaviour
+parity documents live under `parity/` (see `parity/README.md`). A file without
+a real run must never be added.
 
 ## Measured cross-implementation comparison (2026-12)
 

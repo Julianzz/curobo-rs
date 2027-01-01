@@ -56,6 +56,16 @@ def position_delta(a: list[float], b: list[float]) -> float:
     return math.dist(a, b)
 
 
+def endpoint_deltas(a: dict | None, b: dict | None) -> tuple[float, float] | None:
+    """Endpoint distance between two `{position, quaternion}` records."""
+    if a is None or b is None:
+        return None
+    return (
+        position_delta(a["position"], b["position"]),
+        quat_delta(a["quaternion"], b["quaternion"]),
+    )
+
+
 def summarize(rows: list[dict], implementation: str) -> dict:
     return {
         "implementation": implementation,
@@ -101,23 +111,43 @@ def main() -> int:
         ik_pos_p = p["ik"]["position_error"]
         ik_rot_r = r["ik"]["rotation_error"]
         ik_rot_p = p["ik"]["rotation_error"]
-        plan_pos = position_delta(r["planning"]["endpoint_position"], p["planning"]["endpoint_position"])
-        plan_quat = quat_delta(r["planning"]["endpoint_quaternion"], p["planning"]["endpoint_quaternion"])
-        traj_pos = position_delta(r["trajopt"]["endpoint_position"], p["trajopt"]["endpoint_position"])
-        traj_quat = quat_delta(r["trajopt"]["endpoint_quaternion"], p["trajopt"]["endpoint_quaternion"])
+        plan = endpoint_deltas(
+            r["planning"]["endpoint_position"], p["planning"]["endpoint_position"]
+        )
+        traj = endpoint_deltas(
+            r["trajopt"]["endpoint_position"], p["trajopt"]["endpoint_position"]
+        )
+        plan_pos, plan_quat = plan if plan is not None else (float("nan"), float("nan"))
+        traj_pos, traj_quat = traj if traj is not None else (float("nan"), float("nan"))
         worst["fk_pos"] = max(worst["fk_pos"], fk_pos)
         worst["fk_quat"] = max(worst["fk_quat"], fk_quat)
-        worst["ik_pos"] = max(worst["ik_pos"], abs(ik_pos_r - ik_pos_p))
-        worst["ik_rot"] = max(worst["ik_rot"], abs(ik_rot_r - ik_rot_p))
-        worst["plan_pos"] = max(worst["plan_pos"], plan_pos)
-        worst["plan_quat"] = max(worst["plan_quat"], plan_quat)
-        worst["traj_pos"] = max(worst["traj_pos"], traj_pos)
-        worst["traj_quat"] = max(worst["traj_quat"], traj_quat)
-        success = f"{int(r['ik']['success'])}/{int(p['ik']['success'])} ik"
+        if ik_pos_r is not None and ik_pos_p is not None:
+            worst["ik_pos"] = max(worst["ik_pos"], abs(ik_pos_r - ik_pos_p))
+            worst["ik_rot"] = max(worst["ik_rot"], abs(ik_rot_r - ik_rot_p))
+        elif (ik_pos_r is None) != (ik_pos_p is None):
+            failures.append(f"{pid}: IK residual present on only one side")
+        if plan is not None:
+            worst["plan_pos"] = max(worst["plan_pos"], plan_pos)
+            worst["plan_quat"] = max(worst["plan_quat"], plan_quat)
+        elif r["planning"]["success"] and p["planning"]["success"]:
+            failures.append(f"{pid}: planning endpoint missing on a successful solve")
+        if traj is not None:
+            worst["traj_pos"] = max(worst["traj_pos"], traj_pos)
+            worst["traj_quat"] = max(worst["traj_quat"], traj_quat)
+        elif r["trajopt"]["success"] and p["trajopt"]["success"]:
+            failures.append(f"{pid}: trajopt endpoint missing on a successful solve")
+        success = (
+            f"{int(r['ik']['success'])}/{int(p['ik']['success'])} ik "
+            f"{int(r['planning']['success'])}/{int(p['planning']['success'])} plan "
+            f"{int(r['trajopt']['success'])}/{int(p['trajopt']['success'])} traj"
+        )
+        def fmt(value: float | None) -> str:
+            return "n/a" if value is None else f"{value:.2e}"
+
         lines.append(
-            f"| {pid} | {fk_pos:.2e} | {fk_quat:.2e} | {ik_pos_r:.2e}/{ik_pos_p:.2e} "
-            f"({ik_rot_r:.2e}/{ik_rot_p:.2e}) | {plan_pos:.2e}/{plan_quat:.2e} | "
-            f"{traj_pos:.2e}/{traj_quat:.2e} | {success} |"
+            f"| {pid} | {fk_pos:.2e} | {fk_quat:.2e} | {fmt(ik_pos_r)}/{fmt(ik_pos_p)} "
+            f"({fmt(ik_rot_r)}/{fmt(ik_rot_p)}) | {fmt(plan_pos)}/{fmt(plan_quat)} | "
+            f"{fmt(traj_pos)}/{fmt(traj_quat)} | {success} |"
         )
         if r["ik"]["success"] != p["ik"]["success"]:
             failures.append(f"{pid}: IK success differs")

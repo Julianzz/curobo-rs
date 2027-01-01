@@ -15,7 +15,7 @@
 | 层 | 证明方式 | 现状 |
 | --- | --- | --- |
 | **接口面** | `api_contract.py` 对 T1 面（`api_surface.json`）逐成员探测 | 已测，见 §2 |
-| **行为面** | 同一语料上 FK/IK/planning/trajopt 的成功与端点残差对比 | 探针本轮刚落地，结果见 §6 |
+| **行为面** | 同一语料上 FK/IK/planning/trajopt 的成功与端点残差对比 | **已测**，20/20 全通过，见 §6 |
 | **数值面** | 同一输入的组件张量（FK/位姿/Jacobian/球心）逐元素比对 | **组件级已测**（§6.1，1e-5 容差内，最差 1.8e-7）；端到端轨迹逐点不做 |
 | **性能面** | `curobo-bench` 与 Python 探针的毫秒中位数 | 见 §5，注意算法不同 |
 | **硬件门禁** | `cuda_1_5x`、`baseline_present`、条件 CUDA 图 | **blocked** |
@@ -107,9 +107,12 @@ Franka 终端关节误差从 `0.125 rad` 收到 `1.09e-3 rad`（≤0.05 通过�
 
 ### 3.6 MPC
 Python：20 个 dataclass 字段 / 37 个构造参数、multi-env、`max_batch_size`、per-frame
-权重与 tool-frame 子集。Rust：10 个字段、**单环境** `MpcController`；多帧 `GoalToolPose`
+权重与 tool-frame 子集。Rust：10 个字段、单环境 `MpcController` + 多环境控制器向量
+`BatchMpcController`（每环境一个完整控制器，容量上限 `BATCH_MPC_CAPACITY_LIMIT = 1024`，
+`step_all` 逐环境返回 `Vec<Result<MpcStatus, MpcError>>`）；多帧 `GoalToolPose`
 已被逐帧验证（两帧 FK 误差 1.19e-7 m，断言容差 5e-2 m），但**没有 per-frame 权重/子集选择**，
-multi-env 未实现（§17.1 已从 N/A 改为债务行）。
+也没有共享 lane 权重与 CUDA graph seed。multi-env 只以"每环境一个控制器"落地，不是批量求解器
+（§17.1 的 `#784` 已记为已实现为控制器向量）。
 
 ### 3.7 映射 / 感知
 - 映射：同一 TSDF/ESDF 语义；Rust 示例与基准用 **16×16 合成深度**，无相机/仿真器 I/O。
@@ -220,9 +223,20 @@ FK 工具位姿、IK 端点/残差、planning 端点、trajopt 端点与成功�
 | trajopt 端点 | 0.1 m / 0.2 rad |
 | 成功一致性 | 逐题必须一致 |
 
-状态：**探针实现与对比工具已落地，A100 运行结果待回填**（两路 lane 执行中）。
-在结果写入 `fixtures/bench/parity/` 之前，本文不声称任何行为 parity 结论；
-逐位数值 parity（T2）仍整体 `blocked`。
+**结果（2027-01-01，证据在 `rust/fixtures/bench/parity/`）**：20 题的成功标志两侧
+完全一致（IK 20/20、planning 20/20、trajopt 20/20）；最差差异全部在容差内：
+
+| 检查 | 最差 | 容差 | 结论 |
+| --- | --- | --- | --- |
+| FK 位置 / 四元数 | `8.8e-8 m` / `1.2e-7` | `1e-3` / `1e-3` | ok |
+| IK 残差（位置 / 旋转） | `6.8e-7 m` / `1.22e-3 rad` | `5e-3` / `5e-2` | ok |
+| planning 端点（位置 / 四元数） | `2.16e-4 m` / `4.39e-4` | `5e-2` / `1e-1` | ok |
+| trajopt 端点（位置 / 四元数） | `2.16e-4 m` / `4.39e-4` | `1e-1` / `2e-1` | ok |
+
+读法： kinematics 一致到 float32 舍入；轨迹端点的 `~0.2 mm` 是两个不同优化器
+（L-BFGS-B vs 多阶段 L-BFGS）收敛到同一目标的结果，不是逐位相等。规划器配置
+`always_run_trajopt`，所以两侧 planning 与 trajopt 的端点逐题相同。逐位数值 parity
+（T2）仍整体 `blocked`；`rust/tools/oracle_nightly.sh` 可重复产出该结果。
 
 ### 6.1 组件级 golden（数值面的主证据）
 
@@ -257,7 +271,8 @@ FK 工具位姿、IK 端点/残差、planning 端点、trajopt 端点与成功�
 4. **STATE 正则默认关**（有实测理由）。
 5. **retiming 只作用于分配路径**；`duration` 随请求形状不同（已文档化）。
 6. **多 seed 默认 1**（上游默认 4）；`num_seeds>1` 时热路径分配。
-7. **multi-env MPC** 未实现；MPC 无 per-frame 权重/子集。
+7. **multi-env MPC** 只以控制器向量落地（每环境一个 `MpcController`，上限 1024，
+   无共享 lane 权重、无 CUDA graph seed）；MPC 无 per-frame 权重/子集。
 8. **planning 无 rollout 种子直通**、无 `goal_query_idx`。
 9. **感知 SDF 检测器 / 重定向语义 / rollout crate**：明确范围外或 `DIVERGENT`。
 10. **硬件门禁**：`cuda_1_5x`、`baseline_present`、条件 CUDA 图 blocked（代码缺口，不是夹具问题）。
@@ -308,7 +323,8 @@ python3 rust/tools/compare_parity.py /tmp/parity_rust.json /tmp/parity_python.js
    `cubecl-cuda` 只保留为可移植内核目标；`cuda_1_5x` 在 5090 与实现到位前保持
    `blocked`，不再投入"用 CubeCL 假装替代 CUDA"。
 5. **功能缺口按此优先级**：multi-env MPC 用"每 env 一个控制器 + 批量编排"
-   （与 `BatchMotionPlanner` 同构，避免重写批量优化器）；STATE 正则改为按
+   （已按此落地 `BatchMpcController`，与 `BatchMotionPlanner` 同构，避免重写批量优化器）；
+   STATE 正则改为按
    `knot_dt^(2n)` 归一，目标是与上游默认对齐；端到端表拆成"算法质量"与"吞吐"两张。
 6. **运维**：A100 从手工 SSH 变为夜间任务（`oracle_nightly.sh` + 门控 workflow），
    产物进 `measured/`；算法变更用 `reference: true` 重置基线 epoch。

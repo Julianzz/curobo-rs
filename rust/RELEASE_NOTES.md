@@ -42,11 +42,15 @@ wgpu path uses software capture.
 
 ### Known gaps
 
-- Tier 2 numeric parity remains blocked by gate G3: there is no RTX 5090
-  runner and no trajectory-output comparison. Python *timings* are now measured
-  on an A100 (`fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json`,
-  curobo f492df22 / torch 2.7.1+cu126 / warp 1.20.1, seven suites, 0 failed
-  samples), which is a benchmark document, not a parity claim.
+- Tier 2 bitwise trajectory parity remains blocked by gate G3: there is no RTX
+  5090 runner and no trajectory-output comparison. What *is* measured on an A100
+  (curobo f492df22 / torch 2.7.1+cu126 / warp 1.20.1): Python timings
+  (`fixtures/bench/measured/python-f492df2-a100-0-cuda-warm.json`, seven suites,
+  0 failed samples); behaviour parity on the same 20-problem corpus
+  (`fixtures/bench/parity/`, 20/20 success on both sides for IK, planning and
+  trajopt, worst endpoint difference 2.2e-4 m); and component-level golden
+  (`fixtures/golden/oracle/franka_kinematics.json`, FK pose, Jacobian and 65
+  collision spheres within the exporter's 1e-5 contract, worst observed 1.8e-7).
 - CUDA absolute benchmarks and the Metal-first baseline have no hardware
   measurements; the benchmark report records those gates as blocked.
 - Waypoint planning keeps the host loop across CUDA graph replays; the
@@ -67,9 +71,14 @@ wgpu path uses software capture.
   c-space cost is implemented and FD-checked but ships opt-in (`cspace_state`)
   because the upstream l2 weights assume action-space derivatives and dominate
   the pose/collision terms at port scale (measured in section 7.2). Multi-env
-  MPC and a `return_seeds`-style surface that returns the best N trajectories
-  rather than only the winner remain unimplemented, so trajectory quality parity
-  with the upstream batched pipeline is still unmeasured.
+  MPC now exists as a Rust-only controller vector (`BatchMpcController` in
+  `curobo-solver`: one fully isolated `MpcController` per environment, capacity
+  `BATCH_MPC_CAPACITY_LIMIT = 1024`, per-environment outcomes from `step_all`);
+  shared-lane weights, per-frame weights, and a CUDA graph seed are still
+  missing, Python does not expose a batched MPC facade yet, and a
+  `return_seeds`-style surface that returns the best N trajectories rather than
+  only the winner remains unimplemented, so trajectory quality parity with the
+  upstream batched pipeline is still unmeasured.
 - Timing is not uniform across request shapes: a `plan_pose` request that fits
   the allocation-free values path reports uniform timing, while attempts >= 2 or
   a goal rewrite go through the retimed path; `MotionPlannerResult` exposes
