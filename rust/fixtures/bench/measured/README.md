@@ -21,6 +21,13 @@ actual run on an actual host.
 Examples: `rust-f492df2-m1max-native_cpu-warm.json`,
 `python-f492df2-a100-0-cubecl_cuda-warm.json`.
 
+## How a new file arrives
+
+A file gets here only by being copied from the JSON a real authorized run wrote
+— the nightly oracle uploads it as the `oracle-documents` artifact and CI
+commits nothing — and it is then never edited, averaged, or renamed to a SHA it
+was not measured at.
+
 ## Content: a `PerformanceReport` superset
 
 The document is the ordinary `cargo bench -p curobo-bench` report

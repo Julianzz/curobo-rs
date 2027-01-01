@@ -101,6 +101,32 @@ Failure conditions are a workload median above `baseline × threshold` or new
 failing samples; a workload missing from either report is reported as
 incomparable rather than counted as a pass.
 
+## Nightly oracle
+
+`rust/tools/oracle_nightly.sh` is the repeatable form of the manual A100 run:
+it refuses (exit 3, exact reason) unless `torch.cuda.is_available()` is true and
+`curobo` is importable from `--curobo-src`, then runs `probe_python.py` (timing)
+and `parity_python_dump.py` (behaviour) with that interpreter, filing
+`<impl>-<sha7>-<hw>-<backend>-<mode>.json` under `--out-dir` (default
+`measured/`). Names come from `git rev-parse --short HEAD`, a device label
+derived from the nvidia-smi/torch name plus the device index, and the document's
+own `backend`/`mode`; no row, SHA, or host label is ever rewritten. It exits
+non-zero when any probe does, and prints a summary of rows, failed samples, and
+gate statuses. `--skip-parity` records only the timing document; until
+`parity_python_dump.py` lands, that is the only runnable form, and asking for
+the behaviour stage without it is a configuration error (exit 2), never a
+silent downgrade.
+
+`.github/workflows/oracle-nightly.yml` runs it weekly and on dispatch, but only
+when the repository variable `ORACLE_RUNNER_LABELS` is a JSON label array
+(`ORACLE_PYTHON` / `ORACLE_CURobo_SRC` name the runner's interpreter and
+checkout). Without that runner the `probe` job is skipped and the summary says
+`ORACLE_BLOCKED` with the reason — a skipped job is never a pass. The workflow
+uploads the produced JSON as the `oracle-documents` artifact, renders the table
+with `render_bench_table.py`, refuses any `baseline-*.json`, and **commits
+nothing**: a file reaches `measured/` only when a human moves it there from an
+authorized run.
+
 ## Where measured results live
 
 Cross-implementation runs are filed one per run under `measured/`, named

@@ -1,0 +1,188 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Nightly rerun of the Python oracle (`rust/tools/oracle_nightly.sh`).
+#
+# The oracle needs a real CUDA host, so this workflow cannot run on a
+# GitHub-hosted runner. It runs only when the repository variable
+# `ORACLE_RUNNER_LABELS` is a JSON label array (for example
+# '["self-hosted","gpu","a100"]'). Without it the `gate` job writes
+# `enabled=false` to its step output, the `probe` job is skipped, and the run
+# summary says `ORACLE_BLOCKED` with the reason - a skipped job is never
+# reported as a pass.
+#
+# Inputs from repository variables:
+#   ORACLE_RUNNER_LABELS  JSON array of self-hosted runner labels (required)
+#   ORACLE_PYTHON         interpreter on the runner (default: python3)
+#   ORACLE_CURobo_SRC     curobo checkout for PYTHONPATH + revision
+#                         (default: the checked-out workspace)
+#
+# The workflow produces artifacts only. It never commits a measured file, and
+# it refuses to upload or leave behind a `baseline-*.json`, because the oracle
+# owns no baseline.
+
+name: Oracle Nightly
+
+on:
+  schedule:
+    # Weekly, Monday 04:17 UTC.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Oracle runner gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Decide whether an authorized CUDA runner is configured
+        id: gate
+        shell: bash
+        env:
+          ORACLE_RUNNER_LABELS: ${{ vars.ORACLE_RUNNER_LABELS }}
+        run: |
+          set -euo pipefail
+          labels="${ORACLE_RUNNER_LABELS:-}"
+          if [ -z "$labels" ]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            {
+              echo 'ORACLE_BLOCKED'
+              echo 'status: blocked'
+              echo 'reason: `ORACLE_RUNNER_LABELS` is unset, so no authorized CUDA runner is configured; nothing was measured and no file was written.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert isinstance(v,list) and v and all(isinstance(x,str) and x.strip() for x in v)' "$labels" 2>/dev/null; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            {
+              echo 'ORACLE_BLOCKED'
+              echo 'status: blocked'
+              echo 'reason: `ORACLE_RUNNER_LABELS` is not a JSON label array; nothing was measured and no file was written.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          {
+            echo 'ORACLE_ENABLED'
+            echo "runner labels: \`$labels\`"
+            echo 'The oracle runs only on that runner; this gate does not measure anything.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  probe:
+    name: Python oracle (self-hosted CUDA)
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ${{ fromJSON(vars.ORACLE_RUNNER_LABELS) }}
+    timeout-minutes: 120
+    env:
+      ORACLE_OUT: ${{ runner.temp }}/oracle-measured
+      ORACLE_LOG: ${{ runner.temp }}/oracle.log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Record the host
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '```'
+            nvidia-smi --query-gpu=name,driver_version --format=csv || true
+            python3 --version || true
+            echo '```'
+          } | tee "$RUNNER_TEMP/gpu.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the oracle
+        shell: bash
+        env:
+          ORACLE_PYTHON: ${{ vars.ORACLE_PYTHON }}
+          ORACLE_CUROBO_SRC: ${{ vars.ORACLE_CURobo_SRC }}
+        run: |
+          set -euo pipefail
+          python_path="${ORACLE_PYTHON:-python3}"
+          curobo_src="${ORACLE_CUROBO_SRC:-$GITHUB_WORKSPACE}"
+          mkdir -p "$ORACLE_OUT"
+          set +e
+          bash rust/tools/oracle_nightly.sh \
+            --python "$python_path" \
+            --curobo-src "$curobo_src" \
+            --out-dir "$ORACLE_OUT" > "$ORACLE_LOG" 2>&1
+          code=$?
+          set -e
+          {
+            echo '### oracle_nightly.sh'
+            echo '```'
+            cat "$ORACLE_LOG"
+            echo '```'
+            echo "exit: $code"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -ne 0 ]; then
+            echo "oracle_nightly.sh failed with exit $code" >&2
+            exit "$code"
+          fi
+
+      - name: Refuse a baseline file and a dirty tree
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find "$ORACLE_OUT" -name 'baseline-*.json' -print -quit 2>/dev/null | grep -q .; then
+            echo 'refusing: the oracle must never produce baseline-*.json' >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain -- rust/fixtures/bench/measured)" ]; then
+            echo 'refusing: a measured file was written into the repository; CI must not commit one' >&2
+            git status --porcelain -- rust/fixtures/bench/measured >&2
+            exit 1
+          fi
+
+      - name: Render the workload table
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          mapfile -t files < <(find "$ORACLE_OUT" -maxdepth 1 -name '*.json' -type f 2>/dev/null | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            {
+              echo '### workload table'
+              echo 'no timing document was produced, so no table is rendered; this is not a pass.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '### workload table'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          python3 rust/tools/render_bench_table.py "${files[@]}" >> "$GITHUB_STEP_SUMMARY" 2>&1
+          render_rc=$?
+          set -e
+          {
+            echo '```'
+            echo "render_bench_table exit: $render_rc"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$render_rc" -ne 0 ]; then
+            echo "render_bench_table.py failed with exit $render_rc" >&2
+            exit "$render_rc"
+          fi
+
+      - name: Upload the documents
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-documents
+          path: |
+            ${{ runner.temp }}/oracle-measured/**/*.json
+            ${{ env.ORACLE_LOG }}
+            ${{ runner.temp }}/gpu.txt
+          if-no-files-found: warn
+          retention-days: 90
